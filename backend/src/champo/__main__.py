@@ -30,6 +30,7 @@ from champo.voice import (
     PiperTTSEngine,
     PipeWireDucker,
     PipeWireRecorder,
+    SoundEffectsPlayer,
     STTManager,
     VoiceController,
     WhisperCppSTTEngine,
@@ -107,6 +108,7 @@ def build_runtime(
         session_store=session_store,
         confirmation_gate=confirmation_gate,
         voice_controller=voice_controller,
+        sfx_player=SoundEffectsPlayer(enabled=cfg.sfx_enabled),
     )
     server = ChampoIPCServer(
         orchestrator=orchestrator,

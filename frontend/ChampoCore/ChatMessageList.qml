@@ -37,12 +37,23 @@ Item {
         function onActiveToolsChanged() { root.scrollToBottom(); }
     }
 
-    // Empty state
+    // Empty state with animated Siamese cat butler + 1-click quick-action chips
     ColumnLayout {
         anchors.centerIn: parent
-        width: Math.min(parent.width - 32, 320)
-        spacing: 6
+        width: Math.min(parent.width - 24, 360)
+        spacing: 10
         visible: root.displayMessages.length === 0 && !client.busy && client.streamingText.length === 0
+
+        ChampoMascot {
+            Layout.alignment: Qt.AlignHCenter
+            implicitWidth: 68
+            implicitHeight: 68
+            state: client.state
+            connected: client.connected
+            listening: client.listening
+            speaking: client.speaking
+            theme: root.theme
+        }
 
         Text {
             Layout.alignment: Qt.AlignHCenter
@@ -64,7 +75,14 @@ Item {
                 ? "Daemon offline. Start champo.service to connect."
                 : (!client.activeProviderHasKey
                     ? ("No API key configured for " + client.activeProvider + ". Add it to your keyring or ~/.config/champo/secrets.env.")
-                    : "Ask a question, check system status, or switch providers above.")
+                    : "Speak with Super+Space, type below, or pick a quick action.")
+        }
+
+        QuickActionChips {
+            Layout.fillWidth: true
+            visible: client.connected && client.activeProviderHasKey
+            client: root.client
+            theme: root.theme
         }
     }
 

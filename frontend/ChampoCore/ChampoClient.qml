@@ -34,6 +34,7 @@ Item {
     property bool hasMoreMessages: false
     property var oldestSeq: null
     property var pendingConfirmations: []
+    property var sessions: []
     property var usageSession: ({ requests: 0, prompt_tokens: 0, completion_tokens: 0 })
 
     // Phase 2 Voice / TTS state
@@ -532,6 +533,29 @@ Item {
 
     function setVoice(patch, callback) {
         return send("voice.set", patch || {}, callback);
+    }
+
+    function fetchSessions(limit, callback) {
+        return send("session.list", { limit: Number(limit || 20) }, function(ok, data, err, errCode) {
+            if (ok && data && Array.isArray(data.sessions)) {
+                root.sessions = data.sessions;
+            }
+            if (callback) callback(ok, data, err, errCode);
+        });
+    }
+
+    function loadSession(sessionId, callback) {
+        return send("session.load", { session_id: String(sessionId || "") }, function(ok, data, err, errCode) {
+            if (ok) fetchSessions();
+            if (callback) callback(ok, data, err, errCode);
+        });
+    }
+
+    function deleteSession(sessionId, callback) {
+        return send("session.delete", { session_id: String(sessionId || "") }, function(ok, data, err, errCode) {
+            if (ok) fetchSessions();
+            if (callback) callback(ok, data, err, errCode);
+        });
     }
 
     function statusJson() {

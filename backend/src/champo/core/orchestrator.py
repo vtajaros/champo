@@ -37,6 +37,7 @@ from champo.tools.base import ConfirmationRequest, ToolStatusUpdate
 from champo.tools.registry import ConfirmationGate, ToolRegistry
 from champo.voice.base import STTMode, TranscriptResult
 from champo.voice.manager import VoiceController
+from champo.voice.sfx import SoundEffectsPlayer
 
 DEFAULT_SYSTEM_PROMPT: str = (
     "You are Champo, a composed, attentive desktop assistant styled after a refined "
@@ -170,6 +171,7 @@ class Orchestrator:
         confirmation_gate: ConfirmationGate,
         event_sink: OrchestratorEventSink | None = None,
         voice_controller: VoiceController | None = None,
+        sfx_player: SoundEffectsPlayer | None = None,
         system_prompt: str = DEFAULT_SYSTEM_PROMPT,
         now_ms: Callable[[], int] = _default_now_ms,
     ) -> None:
@@ -181,6 +183,7 @@ class Orchestrator:
         self._confirmation_gate = confirmation_gate
         self._event_sink = event_sink
         self._voice_controller = voice_controller
+        self._sfx_player = sfx_player
         self._system_prompt = system_prompt
         self._now_ms = now_ms
 
@@ -276,6 +279,8 @@ class Orchestrator:
         turn_id: str,
         request: ConfirmationRequest,
     ) -> None:
+        if self._sfx_player is not None:
+            self._sfx_player.play_async("confirm")
         if self._event_sink is not None:
             await self._event_sink.on_confirm_request(turn_id=turn_id, request=request)
 
@@ -653,6 +658,8 @@ class Orchestrator:
             reason="barge_in" if was_speaking else "ptt_started",
         )
         await self._emit_voice_updated(await vc.status_dict())
+        if self._sfx_player is not None:
+            self._sfx_player.play_async("listen")
         await self._stop_ptt_partial_task()
         self._ptt_partial_task = asyncio.create_task(self._ptt_partial_loop(vc))
         return {"listening": True}

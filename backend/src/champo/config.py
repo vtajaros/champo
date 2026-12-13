@@ -77,6 +77,7 @@ class ChampoConfig(BaseSettings):
     socket_path: Path = Field(default_factory=_default_socket_path)
     db_path: Path = Field(default_factory=_default_db_path)
     tts_enabled: bool = True
+    sfx_enabled: bool = True
     stt_mode: STTMode = STTMode.AUTO
     ducking_enabled: bool = True
     piper_model_path: Path | None = None

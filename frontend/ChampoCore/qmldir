@@ -6,4 +6,7 @@ ProviderBar 1.0 ProviderBar.qml
 Tier2ConfirmCard 1.0 Tier2ConfirmCard.qml
 ContextTransferBanner 1.0 ContextTransferBanner.qml
 UsageStrip 1.0 UsageStrip.qml
+ChampoMascot 1.0 ChampoMascot.qml
+QuickActionChips 1.0 QuickActionChips.qml
+SessionHistoryPanel 1.0 SessionHistoryPanel.qml
 ChampoChatView 1.0 ChampoChatView.qml

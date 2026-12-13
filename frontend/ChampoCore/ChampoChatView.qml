@@ -40,21 +40,19 @@ ColumnLayout {
         client.sendChat(txt);
     }
 
-    // Header: state indicator + title + New Chat action
+    // Header: animated Siamese cat butler + title + Voice/History/New Chat actions
     RowLayout {
         Layout.fillWidth: true
         spacing: 8
 
-        Rectangle {
-            width: 9
-            height: 9
-            radius: 5
-            color: !client.connected ? theme.muted
-                : (client.state === "ERROR" ? theme.critical
-                : (client.listening ? "#ef4444"
-                : (client.speaking ? theme.accent
-                : (client.state === "PROCESSING" || client.state === "EXECUTING" ? theme.warning
-                : "#68b684"))))
+        ChampoMascot {
+            implicitWidth: 32
+            implicitHeight: 32
+            state: client.state
+            connected: client.connected
+            listening: client.listening
+            speaking: client.speaking
+            theme: root.theme
         }
 
         Text {
@@ -73,6 +71,36 @@ ColumnLayout {
         }
 
         Item { Layout.fillWidth: true }
+
+        // Session history toggle pill
+        Rectangle {
+            Layout.preferredHeight: 24
+            implicitWidth: histLabel.implicitWidth + 12
+            radius: 6
+            color: sessionHistory.open ? theme.alpha(theme.accent, 0.18) : theme.alpha(theme.surface, 0.9)
+            border.width: 1
+            border.color: sessionHistory.open ? theme.accent : theme.alpha(theme.border, 0.5)
+            opacity: !client.connected ? 0.5 : 1.0
+
+            Text {
+                id: histLabel
+                anchors.centerIn: parent
+                text: "History"
+                color: sessionHistory.open ? theme.fg : theme.muted
+                font.family: theme.fontFamily
+                font.pixelSize: Math.max(10, theme.fontSize - 2)
+            }
+
+            MouseArea {
+                anchors.fill: parent
+                enabled: client.connected
+                cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                onClicked: {
+                    sessionHistory.open = !sessionHistory.open;
+                    if (sessionHistory.open) client.fetchSessions(20);
+                }
+            }
+        }
 
         // TTS mute/unmute toggle pill
         Rectangle {
@@ -129,6 +157,13 @@ ColumnLayout {
                 onClicked: client.resetChat()
             }
         }
+    }
+
+    SessionHistoryPanel {
+        id: sessionHistory
+        Layout.fillWidth: true
+        client: root.client
+        theme: root.theme
     }
 
     ProviderBar {

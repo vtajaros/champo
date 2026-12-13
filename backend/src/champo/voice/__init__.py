@@ -14,6 +14,7 @@ from champo.voice.capture import PipeWireRecorder, pcm16_to_wav
 from champo.voice.ducking import PipeWireDucker
 from champo.voice.manager import VoiceController
 from champo.voice.sentence_buffer import SentenceBuffer, strip_markdown_for_speech
+from champo.voice.sfx import SoundEffectsPlayer
 from champo.voice.stt import GroqWhisperSTTEngine, STTManager, WhisperCppSTTEngine
 from champo.voice.tts import (
     DEFAULT_EDGE_TTS_VOICE,
@@ -41,6 +42,7 @@ __all__ = [
     "STTManager",
     "STTMode",
     "SentenceBuffer",
+    "SoundEffectsPlayer",
     "TranscriptResult",
     "VoiceController",
     "WhisperCppSTTEngine",
