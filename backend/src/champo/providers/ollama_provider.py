@@ -28,11 +28,12 @@ from champo.core.models import (
 from champo.providers.base import BaseAIProvider, ProviderCapabilities
 
 OLLAMA_DEFAULT_BASE_URL = "http://127.0.0.1:11434"
-OLLAMA_DEFAULT_MODEL = "qwen3:8b"
+OLLAMA_DEFAULT_MODEL = "qwen3:4b"
 _OLLAMA_DEFAULT_MODELS: tuple[str, ...] = (
-    "qwen3:8b",
+    "qwen3:4b",
     "llama3.2:3b",
     "gemma3:4b",
+    "qwen3:8b",
 )
 
 

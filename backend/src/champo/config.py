@@ -79,7 +79,7 @@ class ChampoConfig(BaseSettings):
     default_groq_model: str = "openai/gpt-oss-20b"
     default_gemini_model: str = "gemini-3.5-flash-lite"
     ollama_base_url: str = "http://127.0.0.1:11434"
-    default_ollama_model: str = "qwen3:8b"
+    default_ollama_model: str = "qwen3:4b"
     routing_mode: RoutingMode = RoutingMode.MANUAL
     fallback_enabled: bool = True
     context_transfer_policy: ContextTransferPolicy = ContextTransferPolicy.ASK
