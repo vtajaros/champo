@@ -218,12 +218,6 @@ ColumnLayout {
         theme: root.theme
     }
 
-    UsageStrip {
-        Layout.fillWidth: true
-        client: root.client
-        theme: root.theme
-    }
-
     ContextTransferBanner {
         Layout.fillWidth: true
         client: root.client

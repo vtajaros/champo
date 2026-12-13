@@ -150,14 +150,15 @@ ColumnLayout {
         }
     }
 
-    // Row 2: Active model chip + optional Gemini thinking_level chip
+    // Row 2: Compact model selector pill (left) + optional Think chip + merged Groq/Gemini usage bar (right)
     RowLayout {
         Layout.fillWidth: true
         spacing: 6
 
         Rectangle {
-            Layout.fillWidth: true
-            Layout.preferredHeight: 26
+            Layout.preferredHeight: 28
+            Layout.maximumWidth: 210
+            implicitWidth: Math.min(210, modelRow.implicitWidth + 16)
             radius: 7
             color: theme.alpha(theme.surface, 0.85)
             border.width: 1
@@ -165,10 +166,11 @@ ColumnLayout {
             opacity: client.busy ? 0.55 : 1.0
 
             RowLayout {
+                id: modelRow
                 anchors.fill: parent
-                anchors.leftMargin: 10
-                anchors.rightMargin: 8
-                spacing: 6
+                anchors.leftMargin: 8
+                anchors.rightMargin: 7
+                spacing: 5
 
                 Text {
                     Layout.fillWidth: true
@@ -176,11 +178,11 @@ ColumnLayout {
                     color: theme.fg
                     elide: Text.ElideRight
                     font.family: theme.fontFamily
-                    font.pixelSize: Math.max(11, theme.fontSize - 1)
+                    font.pixelSize: Math.max(10, theme.fontSize - 2)
                 }
 
                 Text {
-                    text: "Switch"
+                    text: "▾"
                     color: theme.muted
                     font.family: theme.fontFamily
                     font.pixelSize: Math.max(10, theme.fontSize - 2)
@@ -200,8 +202,8 @@ ColumnLayout {
             readonly property var modelObj: root._activeModelObj()
             readonly property bool supported: Boolean(modelObj && modelObj.supported_thinking_levels && modelObj.supported_thinking_levels.length > 0)
             visible: supported
-            Layout.preferredHeight: 26
-            implicitWidth: thinkText.implicitWidth + 16
+            Layout.preferredHeight: 28
+            implicitWidth: thinkText.implicitWidth + 12
             radius: 7
             color: client.thinkingLevel ? theme.alpha(theme.accent, 0.18) : theme.alpha(theme.surface, 0.85)
             border.width: 1
@@ -214,7 +216,7 @@ ColumnLayout {
                 text: "Think: " + (client.thinkingLevel ? String(client.thinkingLevel) : "default")
                 color: client.thinkingLevel ? theme.fg : theme.muted
                 font.family: theme.fontFamily
-                font.pixelSize: Math.max(11, theme.fontSize - 2)
+                font.pixelSize: Math.max(10, theme.fontSize - 2)
             }
 
             MouseArea {
@@ -223,6 +225,12 @@ ColumnLayout {
                 cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
                 onClicked: root._cycleThinkingLevel()
             }
+        }
+
+        UsageStrip {
+            Layout.fillWidth: true
+            client: root.client
+            theme: root.theme
         }
     }
 }

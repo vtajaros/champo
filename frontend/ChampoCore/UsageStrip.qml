@@ -32,8 +32,8 @@ Rectangle {
         return String(v);
     }
 
-    implicitHeight: mainCol.implicitHeight + 12
-    radius: 8
+    implicitHeight: Math.max(28, mainCol.implicitHeight + 8)
+    radius: 7
     color: theme.alpha(theme.surface, 0.78)
     border.width: 1
     border.color: theme.alpha(theme.border, 0.42)
@@ -47,48 +47,48 @@ Rectangle {
     ColumnLayout {
         id: mainCol
         anchors.fill: parent
-        anchors.leftMargin: 10
-        anchors.rightMargin: 10
-        anchors.topMargin: 6
-        anchors.bottomMargin: 6
-        spacing: 5
+        anchors.leftMargin: 8
+        anchors.rightMargin: 8
+        anchors.topMargin: 4
+        anchors.bottomMargin: 4
+        spacing: 3
 
         // Top summary line: Groq vs Gemini requests & total tokens
         RowLayout {
             Layout.fillWidth: true
-            spacing: 8
+            spacing: 6
 
             RowLayout {
-                spacing: 5
+                spacing: 4
                 Rectangle {
-                    width: 6
-                    height: 6
+                    width: 5
+                    height: 5
                     radius: 3
                     color: theme.accent
                 }
                 Text {
-                    text: "Groq " + Number(root.groqStats.requests || 0) + " req · " + root.formatTokens(root.groqTotal) + " tok"
+                    text: "Groq " + Number(root.groqStats.requests || 0) + "·" + root.formatTokens(root.groqTotal)
                     color: root.groqTotal > 0 ? theme.fg : theme.muted
                     font.family: theme.fontFamily
-                    font.pixelSize: Math.max(10, theme.fontSize - 2)
+                    font.pixelSize: Math.max(9, theme.fontSize - 3)
                 }
             }
 
             Item { Layout.fillWidth: true }
 
             RowLayout {
-                spacing: 5
+                spacing: 4
                 Rectangle {
-                    width: 6
-                    height: 6
+                    width: 5
+                    height: 5
                     radius: 3
                     color: "#68b684"
                 }
                 Text {
-                    text: "Gemini " + Number(root.geminiStats.requests || 0) + " req · " + root.formatTokens(root.geminiTotal) + " tok"
+                    text: "Gem " + Number(root.geminiStats.requests || 0) + "·" + root.formatTokens(root.geminiTotal)
                     color: root.geminiTotal > 0 ? theme.fg : theme.muted
                     font.family: theme.fontFamily
-                    font.pixelSize: Math.max(10, theme.fontSize - 2)
+                    font.pixelSize: Math.max(9, theme.fontSize - 3)
                 }
             }
         }
@@ -96,7 +96,7 @@ Rectangle {
         // Dual-segment proportional usage bar
         Rectangle {
             Layout.fillWidth: true
-            Layout.preferredHeight: 4
+            Layout.preferredHeight: 3
             radius: 2
             color: theme.alpha(theme.bg, 0.75)
             clip: true

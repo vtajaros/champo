@@ -1,6 +1,14 @@
-# CHAMPO
+<p align="center">
+  <img src="frontend/ChampoCore/assets/champo-mascot.png" alt="CHAMPO Mascot" width="140" />
+</p>
 
-**CHAMPO** is a lightweight, modular, privacy-conscious AI desktop assistant (mascot: a Siamese cat butler) built for **Arch Linux + Hyprland + Quickshell (QML)**.
+<h1 align="center">CHAMPO</h1>
+
+<p align="center">
+  <strong>Lightweight, privacy-first AI desktop butler for Arch Linux, Hyprland &amp; Quickshell</strong>
+</p>
+
+**CHAMPO** is a modular, open-source AI desktop assistant (mascot: a Siamese cat butler) built for **Arch Linux + Hyprland + Quickshell (QML)**.
 
 It separates a pure-view Wayland/Quickshell overlay from a single-source-of-truth Python `asyncio` daemon (`champo-daemon`) communicating over a local Unix Domain Socket (`$XDG_RUNTIME_DIR/champo.sock`) with NDJSON v1 streaming.
 
