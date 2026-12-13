@@ -28,6 +28,7 @@ from champo.storage.session import InMemorySessionStore
 from champo.tools.base import ConfirmationRequest, ToolStatusUpdate
 from champo.tools.builtin import register_builtin_tools
 from champo.tools.registry import ConfirmationGate, ToolRegistry
+from champo.voice.base import TranscriptResult
 from tests.conftest import FakeAIProvider, ScriptedResponse
 
 
@@ -41,6 +42,9 @@ class RecordingEventSink:
     confirm_requests: list[tuple[str, ConfirmationRequest]] = field(default_factory=list)
     turn_dones: list[dict[str, Any]] = field(default_factory=list)
     errors: list[dict[str, Any]] = field(default_factory=list)
+    voice_transcripts: list[TranscriptResult] = field(default_factory=list)
+    tts_speakings: list[dict[str, Any]] = field(default_factory=list)
+    voice_updates: list[dict[str, Any]] = field(default_factory=list)
 
     first_chunk_event: asyncio.Event = field(default_factory=asyncio.Event)
     confirm_requested_event: asyncio.Event = field(default_factory=asyncio.Event)
@@ -138,6 +142,26 @@ class RecordingEventSink:
                 "turn_id": turn_id,
             }
         )
+
+    async def on_voice_transcript(self, result: TranscriptResult) -> None:
+        self.voice_transcripts.append(result)
+
+    async def on_tts_speaking(
+        self,
+        turn_id: str | None,
+        speaking: bool,
+        sentence: str,
+    ) -> None:
+        self.tts_speakings.append(
+            {
+                "turn_id": turn_id,
+                "speaking": speaking,
+                "sentence": sentence,
+            }
+        )
+
+    async def on_voice_updated(self, voice_status: dict[str, Any]) -> None:
+        self.voice_updates.append(voice_status)
 
 
 def _build_orchestrator(

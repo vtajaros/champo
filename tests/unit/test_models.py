@@ -35,6 +35,7 @@ from champo.core.models import (
     TurnCompleteEvent,
     Usage,
 )
+from champo.voice.base import STTMode
 
 
 def test_enums_match_contract_values() -> None:
@@ -347,3 +348,47 @@ def test_config_load_toml_and_env_precedence(
     assert missing.default_provider == "groq"
     assert missing.max_tool_rounds == 8
     assert missing.routing_mode is RoutingMode.MANUAL
+
+
+def test_config_voice_defaults_toml_and_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for key in list(os.environ):
+        if key.startswith("CHAMPO_"):
+            monkeypatch.delenv(key, raising=False)
+
+    cfg = ChampoConfig()
+    assert cfg.tts_enabled is True
+    assert cfg.stt_mode is STTMode.AUTO
+    assert cfg.ducking_enabled is True
+    assert cfg.piper_model_path is None
+    assert cfg.whisper_model_path is None
+    assert cfg.whisper_binary == "whisper-cli"
+
+    toml_file = tmp_path / "voice.toml"
+    toml_file.write_text(
+        "\n".join(
+            [
+                "tts_enabled = false",
+                'stt_mode = "local"',
+                "ducking_enabled = false",
+                f'piper_model_path = "{tmp_path / "voice.onnx"}"',
+                f'whisper_model_path = "{tmp_path / "ggml-base.bin"}"',
+                'whisper_binary = "whisper-cpp"',
+            ]
+        ),
+        encoding="utf-8",
+    )
+    loaded = ChampoConfig.load(toml_file)
+    assert loaded.tts_enabled is False
+    assert loaded.stt_mode is STTMode.LOCAL
+    assert loaded.ducking_enabled is False
+    assert loaded.piper_model_path == tmp_path / "voice.onnx"
+    assert loaded.whisper_model_path == tmp_path / "ggml-base.bin"
+    assert loaded.whisper_binary == "whisper-cpp"
+
+    monkeypatch.setenv("CHAMPO_STT_MODE", "groq")
+    monkeypatch.setenv("CHAMPO_TTS_ENABLED", "true")
+    overridden = ChampoConfig.load(toml_file)
+    assert overridden.stt_mode is STTMode.GROQ
+    assert overridden.tts_enabled is True

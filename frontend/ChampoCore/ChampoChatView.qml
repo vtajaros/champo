@@ -36,8 +36,10 @@ ColumnLayout {
             radius: 5
             color: !client.connected ? theme.muted
                 : (client.state === "ERROR" ? theme.critical
+                : (client.listening ? "#ef4444"
+                : (client.speaking ? theme.accent
                 : (client.state === "PROCESSING" || client.state === "EXECUTING" ? theme.warning
-                : "#68b684"))
+                : "#68b684"))))
         }
 
         Text {
@@ -56,6 +58,36 @@ ColumnLayout {
         }
 
         Item { Layout.fillWidth: true }
+
+        // TTS mute/unmute toggle pill
+        Rectangle {
+            Layout.preferredHeight: 24
+            implicitWidth: ttsToggleLabel.implicitWidth + 14
+            radius: 6
+            color: client.ttsEnabled ? theme.alpha(theme.accent, 0.16) : theme.alpha(theme.surface, 0.9)
+            border.width: 1
+            border.color: client.ttsEnabled ? theme.alpha(theme.accent, 0.5) : theme.alpha(theme.border, 0.5)
+            opacity: !client.connected ? 0.5 : 1.0
+
+            Text {
+                id: ttsToggleLabel
+                anchors.centerIn: parent
+                text: client.speaking ? "Stop TTS" : (client.ttsEnabled ? "Voice: On" : "Voice: Off")
+                color: client.speaking ? theme.warning : (client.ttsEnabled ? theme.fg : theme.muted)
+                font.family: theme.fontFamily
+                font.pixelSize: Math.max(10, theme.fontSize - 2)
+            }
+
+            MouseArea {
+                anchors.fill: parent
+                enabled: client.connected
+                cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                onClicked: {
+                    if (client.speaking) client.stopTts();
+                    else client.setVoice({ tts_enabled: !client.ttsEnabled });
+                }
+            }
+        }
 
         Rectangle {
             Layout.preferredHeight: 24
@@ -194,6 +226,39 @@ ColumnLayout {
                             root.closeRequested();
                         }
                     }
+                }
+            }
+
+            // Push-to-talk Mic / Listening button (Super+Space)
+            Rectangle {
+                Layout.preferredWidth: 32
+                Layout.preferredHeight: 28
+                Layout.alignment: Qt.AlignBottom
+                radius: 7
+                color: client.listening
+                    ? theme.alpha(theme.critical, 0.9)
+                    : (client.speaking
+                        ? theme.alpha(theme.warning, 0.25)
+                        : theme.alpha(theme.elevated, 0.85))
+                border.width: 1
+                border.color: client.listening
+                    ? theme.critical
+                    : (client.speaking ? theme.warning : theme.alpha(theme.border, 0.55))
+                opacity: (!client.connected || (client.busy && !client.listening)) ? 0.45 : 1.0
+
+                Text {
+                    anchors.centerIn: parent
+                    text: client.listening ? "■" : "󰍬"
+                    color: client.listening ? "#ffffff" : (client.speaking ? theme.warning : theme.fg)
+                    font.family: theme.fontFamily
+                    font.pixelSize: Math.max(12, theme.fontSize)
+                }
+
+                MouseArea {
+                    anchors.fill: parent
+                    enabled: client.connected && (!client.busy || client.listening)
+                    cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                    onClicked: client.togglePtt()
                 }
             }
 

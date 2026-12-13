@@ -36,6 +36,16 @@ Item {
     property var pendingConfirmations: []
     property var usageSession: ({ requests: 0, prompt_tokens: 0, completion_tokens: 0 })
 
+    // Phase 2 Voice / TTS state
+    property bool ttsEnabled: true
+    property string sttMode: "auto"
+    property bool duckingEnabled: true
+    property bool listening: false
+    property bool speaking: false
+    property bool ttsAvailable: false
+    property var sttEngines: ({ local: false, groq: false })
+    property string speakingSentence: ""
+
     // Live streaming state (bound separately from messages to avoid ListView thrash)
     property string streamingText: ""
     property string streamingProvider: ""
@@ -169,6 +179,9 @@ Item {
             root.usageSession = (msg.usage_session && typeof msg.usage_session === "object")
                 ? msg.usage_session
                 : ({ requests: 0, prompt_tokens: 0, completion_tokens: 0 });
+            if (msg.voice && typeof msg.voice === "object") {
+                root._applyVoiceStatus(msg.voice);
+            }
 
             if (msg.active_turn && typeof msg.active_turn === "object") {
                 root.streamingText = String(msg.active_turn.partial_text || "");
@@ -323,6 +336,37 @@ Item {
             return;
         }
 
+        if (msg.type === "voice.updated") {
+            root._applyVoiceStatus(msg);
+            return;
+        }
+
+        if (msg.type === "voice.transcript") {
+            var txt = String(msg.text || "").trim();
+            if (txt.length > 0) {
+                var nextM = root.messages.slice(0);
+                nextM.push({
+                    id: "voice-" + Date.now(),
+                    seq: 0,
+                    role: "user",
+                    content: txt,
+                    provider: null,
+                    model: null,
+                    created_at_ms: Date.now()
+                });
+                root.messages = nextM;
+                root.lastToast = "Heard (" + String(msg.engine || "stt") + "): " + txt;
+                toastClearTimer.restart();
+            }
+            return;
+        }
+
+        if (msg.type === "tts.speaking") {
+            root.speaking = Boolean(msg.speaking);
+            root.speakingSentence = root.speaking ? String(msg.sentence || "") : "";
+            return;
+        }
+
         if (msg.type === "error") {
             root.lastError = String(msg.message || msg.code || "Unknown error");
             root.errorReceived(msg);
@@ -440,6 +484,39 @@ Item {
         });
     }
 
+    function _applyVoiceStatus(v) {
+        if (!v || typeof v !== "object") return;
+        if (v.tts_enabled !== undefined) root.ttsEnabled = Boolean(v.tts_enabled);
+        if (v.stt_mode !== undefined) root.sttMode = String(v.stt_mode);
+        if (v.ducking_enabled !== undefined) root.duckingEnabled = Boolean(v.ducking_enabled);
+        if (v.listening !== undefined) root.listening = Boolean(v.listening);
+        if (v.speaking !== undefined) root.speaking = Boolean(v.speaking);
+        if (v.tts_available !== undefined) root.ttsAvailable = Boolean(v.tts_available);
+        if (v.stt_engines && typeof v.stt_engines === "object") root.sttEngines = v.stt_engines;
+    }
+
+    function startPtt(callback) {
+        root.lastError = "";
+        return send("voice.ptt_start", {}, callback);
+    }
+
+    function stopPtt(callback) {
+        return send("voice.ptt_stop", {}, callback);
+    }
+
+    function togglePtt(callback) {
+        if (root.listening) return stopPtt(callback);
+        return startPtt(callback);
+    }
+
+    function stopTts(callback) {
+        return send("tts.stop", {}, callback);
+    }
+
+    function setVoice(patch, callback) {
+        return send("voice.set", patch || {}, callback);
+    }
+
     function statusJson() {
         return JSON.stringify({
             connected: root.connected,
@@ -449,6 +526,10 @@ Item {
             activeModel: root.activeModel,
             routingMode: root.routingMode,
             busy: root.busy,
+            listening: root.listening,
+            speaking: root.speaking,
+            ttsEnabled: root.ttsEnabled,
+            ttsAvailable: root.ttsAvailable,
             pendingConfirmations: root.pendingConfirmations.length
         });
     }

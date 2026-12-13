@@ -1,0 +1,188 @@
+"""Markdown stripping and streaming sentence segmentation for TTS."""
+
+from __future__ import annotations
+
+import re
+
+_FENCED_CODE_RE = re.compile(r"```[\s\S]*?```")
+_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\([^)]*\)")
+_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]*\)")
+_INLINE_CODE_RE = re.compile(r"`([^`]+)`")
+_HEADING_RE = re.compile(r"(?m)^\s*#{1,6}\s+")
+_BOLD_ITALIC_STAR_RE = re.compile(r"\*{1,3}([^*\n]+?)\*{1,3}")
+_BOLD_ITALIC_UNDER_RE = re.compile(r"(?<!\w)_{1,3}([^_\n]+?)_{1,3}(?!\w)")
+_WHITESPACE_RE = re.compile(r"\s+")
+
+_ABBREVIATIONS: frozenset[str] = frozenset(
+    {
+        "dr.",
+        "mr.",
+        "mrs.",
+        "ms.",
+        "prof.",
+        "sr.",
+        "jr.",
+        "st.",
+        "vs.",
+        "etc.",
+        "e.g.",
+        "i.e.",
+        "u.s.",
+        "u.k.",
+        "a.m.",
+        "p.m.",
+        "fig.",
+        "no.",
+        "inc.",
+        "ltd.",
+        "approx.",
+    }
+)
+
+
+def strip_markdown_for_speech(text: str) -> str:
+    """Strip markdown syntax so TTS reads natural prose."""
+    cleaned = _FENCED_CODE_RE.sub(" code snippet ", text)
+    cleaned = _IMAGE_RE.sub(r"\1", cleaned)
+    cleaned = _LINK_RE.sub(r"\1", cleaned)
+    cleaned = _INLINE_CODE_RE.sub(r"\1", cleaned)
+    cleaned = _HEADING_RE.sub("", cleaned)
+    # Apply emphasis stripping twice to handle nested formatting like **_text_**.
+    for _ in range(2):
+        cleaned = _BOLD_ITALIC_STAR_RE.sub(r"\1", cleaned)
+        cleaned = _BOLD_ITALIC_UNDER_RE.sub(r"\1", cleaned)
+    cleaned = cleaned.replace("`", "")
+    return _WHITESPACE_RE.sub(" ", cleaned).strip()
+
+
+def _ends_with_abbreviation(candidate: str) -> bool:
+    stripped = candidate.rstrip()
+    if not stripped.endswith("."):
+        return False
+    last_token = stripped.rsplit(None, 1)[-1].lstrip("([\"'").lower()
+    return last_token in _ABBREVIATIONS
+
+
+class SentenceBuffer:
+    """Accumulates streamed LLM text deltas and emits speakable sentences."""
+
+    def __init__(self) -> None:
+        self._buf: str = ""
+        self._in_code_block: bool = False
+
+    def reset(self) -> None:
+        """Clear buffered text and fence state."""
+        self._buf = ""
+        self._in_code_block = False
+
+    def push(self, delta: str) -> list[str]:
+        """Append a streamed text delta and return any newly completed sentences."""
+        if not delta:
+            return []
+        self._buf += delta
+        return self._drain(flush_all=False)
+
+    def flush(self) -> list[str]:
+        """Emit any remaining buffered text at end of turn."""
+        emitted = self._drain(flush_all=True)
+        self.reset()
+        return emitted
+
+    def _drain(self, *, flush_all: bool) -> list[str]:
+        emitted: list[str] = []
+        while self._buf:
+            if self._in_code_block:
+                close_idx = self._buf.find("```")
+                if close_idx == -1:
+                    if flush_all:
+                        self._buf = ""
+                    break
+                self._buf = self._buf[close_idx + 3 :]
+                self._in_code_block = False
+                continue
+
+            fence_idx = self._buf.find("```")
+            if fence_idx != -1:
+                before = self._buf[:fence_idx]
+                self._buf = self._buf[fence_idx + 3 :]
+                self._in_code_block = True
+                emitted.extend(self._extract_sentences(before, flush_all=True))
+                continue
+
+            # If buffer ends with 1 or 2 backticks and we're not flushing, wait for potential fence.
+            if not flush_all and self._buf.endswith("`") and not self._buf.endswith("```"):
+                # Still drain anything complete well before the trailing backticks.
+                safe_prefix = self._buf.rstrip("`")
+                trailing = self._buf[len(safe_prefix) :]
+                if not safe_prefix:
+                    break
+                remainder, sentences = self._split_prefix(safe_prefix, flush_all=False)
+                emitted.extend(sentences)
+                self._buf = remainder + trailing
+                break
+
+            remainder, sentences = self._split_prefix(self._buf, flush_all=flush_all)
+            emitted.extend(sentences)
+            if remainder == self._buf:
+                break
+            self._buf = remainder
+
+        return emitted
+
+    def _extract_sentences(self, text: str, *, flush_all: bool) -> list[str]:
+        _, sentences = self._split_prefix(text, flush_all=flush_all)
+        return sentences
+
+    def _split_prefix(self, text: str, *, flush_all: bool) -> tuple[str, list[str]]:
+        emitted: list[str] = []
+        start = 0
+        length = len(text)
+        idx = 0
+
+        while idx < length:
+            ch = text[idx]
+            if ch == "\n":
+                segment = text[start:idx]
+                cleaned = strip_markdown_for_speech(segment)
+                if cleaned:
+                    emitted.append(cleaned)
+                idx += 1
+                start = idx
+                continue
+
+            if ch in ".!?":
+                # Consume consecutive terminal punctuation (e.g. "...", "?!").
+                end_punct = idx
+                while end_punct + 1 < length and text[end_punct + 1] in ".!?":
+                    end_punct += 1
+                next_idx = end_punct + 1
+
+                # Require whitespace after terminal punctuation while streaming so decimals
+                # (3.14), URLs, or partial abbreviations don't prematurely split.
+                if next_idx < length and text[next_idx].isspace():
+                    candidate = text[start:next_idx]
+                    if ch == "." and end_punct == idx and _ends_with_abbreviation(candidate):
+                        idx = next_idx + 1
+                        continue
+                    cleaned = strip_markdown_for_speech(candidate)
+                    if cleaned:
+                        emitted.append(cleaned)
+                    # Skip the separating whitespace (except keep newlines handled on next pass).
+                    while next_idx < length and text[next_idx] in (" ", "\t", "\r"):
+                        next_idx += 1
+                    start = next_idx
+                    idx = start
+                    continue
+
+                idx = next_idx
+                continue
+
+            idx += 1
+
+        remainder = text[start:]
+        if flush_all:
+            cleaned = strip_markdown_for_speech(remainder)
+            if cleaned:
+                emitted.append(cleaned)
+            return "", emitted
+        return remainder, emitted

@@ -17,6 +17,7 @@ from champo.core.models import (
     Usage,
 )
 from champo.tools.base import ConfirmationRequest, ToolStatusUpdate
+from champo.voice.base import STTMode, TranscriptResult
 
 PROTOCOL_VERSION: int = 1
 MAX_NDJSON_LINE_BYTES: int = 1024 * 1024
@@ -114,6 +115,33 @@ class ToolConfirmRequest(_BaseClientRequest):
     approved: bool
 
 
+class VoicePttStartRequest(_BaseClientRequest):
+    """Start push-to-talk microphone capture (with barge-in if speaking)."""
+
+    op: Literal["voice.ptt_start"]
+
+
+class VoicePttStopRequest(_BaseClientRequest):
+    """Stop push-to-talk capture, transcribe, and start a spoken turn."""
+
+    op: Literal["voice.ptt_stop"]
+
+
+class VoiceSetRequest(_BaseClientRequest):
+    """Patch voice settings (TTS enabled, STT mode, ducking enabled)."""
+
+    op: Literal["voice.set"]
+    tts_enabled: bool | None = None
+    stt_mode: STTMode | None = None
+    ducking_enabled: bool | None = None
+
+
+class TtsStopRequest(_BaseClientRequest):
+    """Immediately stop active TTS playback and restore PipeWire volume."""
+
+    op: Literal["tts.stop"]
+
+
 ClientRequest = Annotated[
     ClientHelloRequest
     | PingRequest
@@ -122,7 +150,11 @@ ClientRequest = Annotated[
     | ChatCancelRequest
     | ChatResetRequest
     | ProviderSetRequest
-    | ToolConfirmRequest,
+    | ToolConfirmRequest
+    | VoicePttStartRequest
+    | VoicePttStopRequest
+    | VoiceSetRequest
+    | TtsStopRequest,
     Field(discriminator="op"),
 ]
 
@@ -343,4 +375,44 @@ def make_error(
         "provider": provider,
         "turn_id": turn_id,
         "req_id": req_id,
+    }
+
+
+def make_voice_transcript(result: TranscriptResult) -> dict[str, Any]:
+    """Build a SOCKET_CONTRACT.md §4.2 'voice.transcript' frame."""
+    return {
+        "type": "voice.transcript",
+        "text": result.text,
+        "engine": result.engine,
+        "language": result.language,
+        "duration_ms": result.duration_ms,
+    }
+
+
+def make_tts_speaking(
+    *,
+    turn_id: str | None,
+    speaking: bool,
+    sentence: str,
+) -> dict[str, Any]:
+    """Build a SOCKET_CONTRACT.md §4.2 'tts.speaking' frame."""
+    return {
+        "type": "tts.speaking",
+        "turn_id": turn_id,
+        "speaking": speaking,
+        "sentence": sentence,
+    }
+
+
+def make_voice_updated(voice_status: dict[str, Any]) -> dict[str, Any]:
+    """Build a SOCKET_CONTRACT.md §4.2 'voice.updated' frame."""
+    return {
+        "type": "voice.updated",
+        "tts_enabled": bool(voice_status["tts_enabled"]),
+        "stt_mode": str(voice_status["stt_mode"]),
+        "ducking_enabled": bool(voice_status["ducking_enabled"]),
+        "listening": bool(voice_status["listening"]),
+        "speaking": bool(voice_status["speaking"]),
+        "stt_engines": dict(voice_status["stt_engines"]),
+        "tts_available": bool(voice_status["tts_available"]),
     }

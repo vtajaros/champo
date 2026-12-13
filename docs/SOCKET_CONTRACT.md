@@ -346,10 +346,21 @@ Standard `code` values: `AUTH`, `RATE_LIMIT`, `CONTEXT_LENGTH`, `BAD_REQUEST`, `
 
 ---
 
-## 4. Reserved Extension Namespaces (Phases 2–6)
+## 4. Phase 2 Voice & TTS Operations / Events (Active in Phase 2A)
 
-Not implemented in Phase 1; reserved so future Python modules and Rust sidecars (`champo-ear`, `champo-ctl`) extend cleanly without bumping `protocol_version`:
-- `voice.*` (`voice.wake`, `voice.vad`, `voice.transcript`, `voice.ptt_start`, `voice.ptt_stop`) — `champo-ear` -> backend
-- `tts.*` (`tts.speaking`, `tts.stop`) — backend -> UI / audio ducking
+### 4.1 Client -> Server (`op`)
+- `voice.ptt_start`: `{"op": "voice.ptt_start", "req_id": "qs-8"}` — begins PipeWire mic capture (`LISTENING`); if currently `SPEAKING`, immediately stops TTS (barge-in) and transitions `SPEAKING -> LISTENING`.
+- `voice.ptt_stop`: `{"op": "voice.ptt_stop", "req_id": "qs-9"}` — stops capture, transcribes via `STTManager` (`whisper.cpp` primary / Groq `whisper-large-v3-turbo` fallback), emits `voice.transcript`, and starts a spoken chat turn if non-empty.
+- `voice.set`: `{"op": "voice.set", "req_id": "qs-10", "tts_enabled": true, "stt_mode": "auto", "ducking_enabled": true}` — patches voice settings (`stt_mode`: `"auto" | "local" | "groq"`). Broadcasts `voice.updated`.
+- `tts.stop`: `{"op": "tts.stop", "req_id": "qs-11"}` — immediately interrupts active Piper TTS playback, restores PipeWire volume, and transitions `SPEAKING -> IDLE`.
+
+### 4.2 Server -> Client (`type`)
+- `voice.transcript`: `{"type": "voice.transcript", "text": "What time is it?", "engine": "groq", "language": "en", "duration_ms": 1420}`
+- `tts.speaking`: `{"type": "tts.speaking", "turn_id": "turn_01", "speaking": true, "sentence": "Good morning, sir."}`
+- `voice.updated`: `{"type": "voice.updated", "tts_enabled": true, "stt_mode": "auto", "ducking_enabled": true, "listening": false, "speaking": false, "stt_engines": {"local": false, "groq": true}, "tts_available": true}`
+
+`snapshot` also includes `"voice": { ... }` matching the `voice.updated` payload shape (minus `"type"`).
+
+### 4.3 Reserved Phase 2B+ / Phase 4–6 Namespaces
+- `voice.wake`, `voice.vad`, `voice.speech_end` — Phase 2B Rust `champo-ear` sidecar -> backend
 - `session.*` (`session.list`, `session.load`, `session.delete`) — Phase 4 SQLite + FTS5
-- `client.hello` (`{"op":"client.hello","role":"ui"|"cli"|"ear"|"ctl"}`) — optional client capability identification

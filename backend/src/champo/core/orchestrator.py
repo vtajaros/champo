@@ -33,6 +33,8 @@ from champo.providers.router import RouteDecision
 from champo.storage.session import SessionStore
 from champo.tools.base import ConfirmationRequest, ToolStatusUpdate
 from champo.tools.registry import ConfirmationGate, ToolRegistry
+from champo.voice.base import STTMode, TranscriptResult
+from champo.voice.manager import VoiceController
 
 DEFAULT_SYSTEM_PROMPT: str = (
     "You are Champo, a composed, attentive desktop assistant styled after a refined "
@@ -104,6 +106,17 @@ class OrchestratorEventSink(Protocol):
         turn_id: str | None,
     ) -> None: ...
 
+    async def on_voice_transcript(self, result: TranscriptResult) -> None: ...
+
+    async def on_tts_speaking(
+        self,
+        turn_id: str | None,
+        speaking: bool,
+        sentence: str,
+    ) -> None: ...
+
+    async def on_voice_updated(self, voice_status: dict[str, Any]) -> None: ...
+
 
 @dataclass
 class ActiveTurnState:
@@ -150,6 +163,7 @@ class Orchestrator:
         session_store: SessionStore,
         confirmation_gate: ConfirmationGate,
         event_sink: OrchestratorEventSink | None = None,
+        voice_controller: VoiceController | None = None,
         system_prompt: str = DEFAULT_SYSTEM_PROMPT,
         now_ms: Callable[[], int] = _default_now_ms,
     ) -> None:
@@ -160,13 +174,18 @@ class Orchestrator:
         self._session_store = session_store
         self._confirmation_gate = confirmation_gate
         self._event_sink = event_sink
+        self._voice_controller = voice_controller
         self._system_prompt = system_prompt
         self._now_ms = now_ms
 
         self._active_task: asyncio.Task[None] | None = None
         self._active_turn: ActiveTurnState | None = None
+        self._speaking_turn_id: str | None = None
+        self._barge_in_pending: bool = False
 
         self._fsm.add_listener(self._on_fsm_transition)
+        if self._voice_controller is not None:
+            self._voice_controller.set_on_speaking_changed(self._on_voice_speaking_changed)
 
     @property
     def config(self) -> ChampoConfig:
@@ -191,6 +210,10 @@ class Orchestrator:
     @property
     def confirmation_gate(self) -> ConfirmationGate:
         return self._confirmation_gate
+
+    @property
+    def voice_controller(self) -> VoiceController | None:
+        return self._voice_controller
 
     @property
     def active_turn(self) -> ActiveTurnState | None:
@@ -293,6 +316,55 @@ class Orchestrator:
                 turn_id=turn_id,
             )
 
+    async def _emit_voice_transcript(self, result: TranscriptResult) -> None:
+        if self._event_sink is not None:
+            await self._event_sink.on_voice_transcript(result)
+
+    async def _emit_tts_speaking(
+        self,
+        *,
+        turn_id: str | None,
+        speaking: bool,
+        sentence: str,
+    ) -> None:
+        if self._event_sink is not None:
+            await self._event_sink.on_tts_speaking(
+                turn_id=turn_id,
+                speaking=speaking,
+                sentence=sentence,
+            )
+
+    async def _emit_voice_updated(self, voice_status: dict[str, Any]) -> None:
+        if self._event_sink is not None:
+            await self._event_sink.on_voice_updated(voice_status)
+
+    async def _on_voice_speaking_changed(self, speaking: bool, sentence: str) -> None:
+        turn_id = self._speaking_turn_id
+        await self._emit_tts_speaking(
+            turn_id=turn_id,
+            speaking=speaking,
+            sentence=sentence,
+        )
+        if speaking:
+            if self._fsm.state is AssistantState.PROCESSING:
+                await self._fsm.transition(
+                    AssistantState.SPEAKING,
+                    turn_id=turn_id,
+                    reason="tts_speaking",
+                )
+        else:
+            self._speaking_turn_id = None
+            if (
+                not self._barge_in_pending
+                and self._fsm.state is AssistantState.SPEAKING
+                and self._active_turn is None
+            ):
+                await self._fsm.transition(
+                    AssistantState.IDLE,
+                    turn_id=turn_id,
+                    reason="tts_complete",
+                )
+
     async def _list_all_messages(self, session_id: str) -> list[Message]:
         """Collect all persisted messages in ascending seq order via SessionStore pagination."""
         pages: list[list[Message]] = []
@@ -347,6 +419,7 @@ class Orchestrator:
         session_id: str | None = None,
         provider: str | None = None,
         model: str | None = None,
+        speak_reply: bool = False,
     ) -> tuple[str, str]:
         """Validate and launch a non-blocking turn task, returning (turn_id, session_id)."""
         cleaned_text = text.strip()
@@ -385,6 +458,20 @@ class Orchestrator:
         else:
             session = await self._session_store.get_or_create_active()
 
+        if self._voice_controller is not None and (
+            self._voice_controller.speaking
+            or self._voice_controller.is_speaking_or_queued
+            or self._fsm.state is AssistantState.SPEAKING
+        ):
+            await self._voice_controller.stop_speaking()
+            if self._fsm.state is AssistantState.SPEAKING:
+                await self._fsm.transition(
+                    AssistantState.IDLE,
+                    turn_id=self._speaking_turn_id,
+                    reason="new_turn_interrupted_speech",
+                )
+            self._speaking_turn_id = None
+
         route = await self._provider_manager.decide_route(
             cleaned_text,
             provider_override=effective_provider_override,
@@ -407,6 +494,7 @@ class Orchestrator:
                 user_text=cleaned_text,
                 route=route,
                 explicit_provider_override=provider,
+                speak_reply=speak_reply,
             ),
             name=f"champo-turn-{turn_id}",
         )
@@ -420,13 +508,46 @@ class Orchestrator:
                 await task
 
     async def cancel_turn(self, turn_id: str | None = None) -> bool:
-        """Cancel the active turn (matching turn_id if provided) and clear pending confirms."""
+        """Cancel active turn, active TTS playback, or active PTT capture."""
         task = self._active_task
         active = self._active_turn
+        voice_cancelled = False
+
+        if self._voice_controller is not None:
+            if turn_id is None and (
+                self._voice_controller.listening
+                or self._fsm.state is AssistantState.LISTENING
+            ):
+                await self._voice_controller.abort_listening()
+                if self._fsm.state is AssistantState.LISTENING:
+                    await self._fsm.transition(
+                        AssistantState.IDLE,
+                        reason="ptt_cancelled",
+                    )
+                await self._emit_voice_updated(await self._voice_controller.status_dict())
+                voice_cancelled = True
+
+            if (turn_id is None or turn_id == self._speaking_turn_id) and (
+                self._voice_controller.speaking
+                or self._voice_controller.is_speaking_or_queued
+                or self._fsm.state is AssistantState.SPEAKING
+            ):
+                speaking_tid = self._speaking_turn_id
+                await self._voice_controller.stop_speaking()
+                if self._fsm.state is AssistantState.SPEAKING:
+                    await self._fsm.transition(
+                        AssistantState.IDLE,
+                        turn_id=speaking_tid,
+                        reason="tts_cancelled",
+                    )
+                self._speaking_turn_id = None
+                await self._emit_voice_updated(await self._voice_controller.status_dict())
+                voice_cancelled = True
+
         if task is None or task.done():
-            return False
+            return voice_cancelled
         if turn_id is not None and (active is None or active.turn_id != turn_id):
-            return False
+            return voice_cancelled
 
         self._confirmation_gate.cancel_all()
         task.cancel()
@@ -454,6 +575,123 @@ class Orchestrator:
                 usage=Usage(),
             )
         return True
+
+    def _require_voice_controller(self) -> VoiceController:
+        if self._voice_controller is None:
+            raise ChampoError(
+                code=ErrorCode.NOT_FOUND,
+                message="Voice controller is not configured.",
+                recoverable=True,
+            )
+        return self._voice_controller
+
+    async def start_ptt(self) -> dict[str, Any]:
+        """Start push-to-talk capture, performing instant barge-in if currently SPEAKING."""
+        vc = self._require_voice_controller()
+        if self.is_busy or self._fsm.state in (
+            AssistantState.PROCESSING,
+            AssistantState.EXECUTING,
+        ):
+            raise ChampoError(
+                code=ErrorCode.BUSY,
+                message="Cannot start push-to-talk while a turn is active.",
+                recoverable=True,
+            )
+
+        was_speaking = self._fsm.state is AssistantState.SPEAKING
+        speaking_tid = self._speaking_turn_id
+        if was_speaking or vc.speaking or vc.is_speaking_or_queued:
+            self._barge_in_pending = True
+            try:
+                await vc.stop_speaking()
+            finally:
+                self._barge_in_pending = False
+
+        try:
+            await vc.start_listening()
+        except Exception:
+            if self._fsm.state is AssistantState.SPEAKING:
+                await self._fsm.transition(
+                    AssistantState.IDLE,
+                    turn_id=speaking_tid,
+                    reason="ptt_start_failed",
+                )
+            raise
+
+        if self._fsm.state is AssistantState.ERROR:
+            await self._fsm.transition(AssistantState.IDLE, reason="recover_from_error")
+
+        await self._fsm.transition(
+            AssistantState.LISTENING,
+            turn_id=speaking_tid if was_speaking else None,
+            reason="barge_in" if was_speaking else "ptt_started",
+        )
+        await self._emit_voice_updated(await vc.status_dict())
+        return {"listening": True}
+
+    async def stop_ptt(self) -> dict[str, Any]:
+        """Stop push-to-talk capture, transcribe, and launch a spoken turn if non-empty."""
+        vc = self._require_voice_controller()
+        try:
+            result = await vc.stop_listening()
+        finally:
+            if self._fsm.state is AssistantState.LISTENING:
+                await self._fsm.transition(
+                    AssistantState.IDLE,
+                    reason="ptt_stopped",
+                )
+            await self._emit_voice_updated(await vc.status_dict())
+
+        cleaned = result.text.strip()
+        if cleaned:
+            await self._emit_voice_transcript(result)
+            turn_id, session_id = await self.start_turn(cleaned, speak_reply=True)
+            return {
+                "text": result.text,
+                "engine": result.engine,
+                "turn_id": turn_id,
+                "session_id": session_id,
+            }
+        return {
+            "text": "",
+            "engine": result.engine,
+            "turn_id": None,
+            "session_id": None,
+        }
+
+    async def stop_tts(self) -> dict[str, Any]:
+        """Immediately stop active TTS playback and restore IDLE state."""
+        vc = self._require_voice_controller()
+        speaking_tid = self._speaking_turn_id
+        await vc.stop_speaking()
+        if self._fsm.state is AssistantState.SPEAKING:
+            await self._fsm.transition(
+                AssistantState.IDLE,
+                turn_id=speaking_tid,
+                reason="tts_stopped",
+            )
+        self._speaking_turn_id = None
+        await self._emit_voice_updated(await vc.status_dict())
+        return {"stopped": True}
+
+    async def set_voice(
+        self,
+        *,
+        tts_enabled: bool | None = None,
+        stt_mode: STTMode | None = None,
+        ducking_enabled: bool | None = None,
+    ) -> dict[str, Any]:
+        """Update voice settings on VoiceController and broadcast voice.updated."""
+        vc = self._require_voice_controller()
+        if tts_enabled is not None:
+            vc.tts_enabled = tts_enabled
+        if stt_mode is not None:
+            vc.stt_mode = stt_mode
+        if ducking_enabled is not None:
+            vc.ducking_enabled = ducking_enabled
+        status = await vc.status_dict()
+        await self._emit_voice_updated(status)
+        return status
 
     async def reset_session(self) -> Session:
         """Reset to a fresh active session scoped to the current active provider."""
@@ -614,6 +852,19 @@ class Orchestrator:
             for req in pending_requests
         ]
 
+        if self._voice_controller is not None:
+            voice_status = await self._voice_controller.status_dict()
+        else:
+            voice_status = {
+                "tts_enabled": False,
+                "stt_mode": STTMode.AUTO.value,
+                "ducking_enabled": False,
+                "listening": False,
+                "speaking": False,
+                "stt_engines": {"local": False, "groq": False},
+                "tts_available": False,
+            }
+
         return {
             "type": "snapshot",
             "protocol_version": 1,
@@ -638,6 +889,7 @@ class Orchestrator:
             "oldest_seq": messages[0].seq if messages else None,
             "pending_confirmations": pending_payload,
             "usage_session": self._provider_manager.usage_snapshot(),
+            "voice": voice_status,
         }
 
     async def _transition_error_and_recover(self, turn_id: str, reason: str) -> None:
@@ -662,6 +914,7 @@ class Orchestrator:
         user_text: str,
         route: RouteDecision,
         explicit_provider_override: str | None,
+        speak_reply: bool = False,
     ) -> None:
         active_provider = route.provider_id
         active_model = route.model
@@ -670,6 +923,14 @@ class Orchestrator:
         context_isolated = False
         total_prompt_tokens = 0
         total_completion_tokens = 0
+        should_speak = (
+            speak_reply
+            and self._voice_controller is not None
+            and self._voice_controller.tts_enabled
+            and self._voice_controller.tts_available
+        )
+        if should_speak:
+            self._speaking_turn_id = turn_id
 
         try:
             if self._fsm.state is AssistantState.ERROR:
@@ -802,6 +1063,8 @@ class Orchestrator:
                             provider=active_provider,
                             model=active_model,
                         )
+                        if should_speak and self._voice_controller is not None:
+                            self._voice_controller.enqueue_delta(event.delta)
                     elif isinstance(event, ToolCallEvent):
                         round_tool_calls.append(event.tool_call)
                     elif isinstance(event, TurnCompleteEvent):
@@ -824,11 +1087,27 @@ class Orchestrator:
                         provider_metadata=round_provider_metadata,
                     )
                     final_msg = await self._session_store.append_message(session.id, final_msg)
-                    await self._fsm.transition(
-                        AssistantState.IDLE,
-                        turn_id=turn_id,
-                        reason="turn_complete",
-                    )
+                    if should_speak and self._voice_controller is not None:
+                        self._voice_controller.flush_speech()
+                        if self._voice_controller.is_speaking_or_queued:
+                            if self._fsm.state is AssistantState.PROCESSING:
+                                await self._fsm.transition(
+                                    AssistantState.SPEAKING,
+                                    turn_id=turn_id,
+                                    reason="tts_speaking",
+                                )
+                        elif self._fsm.state is not AssistantState.IDLE:
+                            await self._fsm.transition(
+                                AssistantState.IDLE,
+                                turn_id=turn_id,
+                                reason="turn_complete",
+                            )
+                    else:
+                        await self._fsm.transition(
+                            AssistantState.IDLE,
+                            turn_id=turn_id,
+                            reason="turn_complete",
+                        )
                     self._active_turn = None
                     await self._emit_turn_done(
                         turn_id=turn_id,
@@ -844,6 +1123,16 @@ class Orchestrator:
                             completion_tokens=total_completion_tokens,
                         ),
                     )
+                    if (
+                        self._fsm.state is AssistantState.SPEAKING
+                        and self._voice_controller is not None
+                        and not self._voice_controller.is_speaking_or_queued
+                    ):
+                        await self._fsm.transition(
+                            AssistantState.IDLE,
+                            turn_id=turn_id,
+                            reason="tts_complete",
+                        )
                     return
 
                 if tool_rounds_executed >= max_tool_rounds:
@@ -894,6 +1183,17 @@ class Orchestrator:
                 turn_messages.append(assistant_tc_msg)
                 full_history.append(assistant_tc_msg)
 
+                if self._fsm.state is AssistantState.SPEAKING:
+                    await self._fsm.transition(
+                        AssistantState.IDLE,
+                        turn_id=turn_id,
+                        reason="tool_call_interrupted_speech",
+                    )
+                    await self._fsm.transition(
+                        AssistantState.PROCESSING,
+                        turn_id=turn_id,
+                        reason="executing_tools",
+                    )
                 await self._fsm.transition(
                     AssistantState.EXECUTING,
                     turn_id=turn_id,

@@ -30,6 +30,10 @@ from champo.ipc.protocol import (
     ProviderSetRequest,
     SnapshotGetRequest,
     ToolConfirmRequest,
+    TtsStopRequest,
+    VoicePttStartRequest,
+    VoicePttStopRequest,
+    VoiceSetRequest,
     encode_ndjson,
     make_chat_chunk,
     make_chat_done,
@@ -40,9 +44,13 @@ from champo.ipc.protocol import (
     make_state_changed,
     make_tool_confirm_request,
     make_tool_status,
+    make_tts_speaking,
+    make_voice_transcript,
+    make_voice_updated,
     parse_client_request,
 )
 from champo.tools.base import ConfirmationRequest, ToolStatusUpdate
+from champo.voice.base import TranscriptResult
 
 
 def _default_now_ms() -> int:
@@ -462,6 +470,42 @@ class ChampoIPCServer(OrchestratorEventSink):
                 )
                 return
 
+            if isinstance(request, VoicePttStartRequest):
+                data = await self._orchestrator.start_ptt()
+                self._send_to_client(
+                    conn,
+                    make_response(request.req_id, ok=True, data=data),
+                )
+                return
+
+            if isinstance(request, VoicePttStopRequest):
+                data = await self._orchestrator.stop_ptt()
+                self._send_to_client(
+                    conn,
+                    make_response(request.req_id, ok=True, data=data),
+                )
+                return
+
+            if isinstance(request, VoiceSetRequest):
+                data = await self._orchestrator.set_voice(
+                    tts_enabled=request.tts_enabled,
+                    stt_mode=request.stt_mode,
+                    ducking_enabled=request.ducking_enabled,
+                )
+                self._send_to_client(
+                    conn,
+                    make_response(request.req_id, ok=True, data=data),
+                )
+                return
+
+            if isinstance(request, TtsStopRequest):
+                data = await self._orchestrator.stop_tts()
+                self._send_to_client(
+                    conn,
+                    make_response(request.req_id, ok=True, data=data),
+                )
+                return
+
         except ChampoError as err:
             self._send_to_client(
                 conn,
@@ -576,3 +620,23 @@ class ChampoIPCServer(OrchestratorEventSink):
                 turn_id=turn_id,
             )
         )
+
+    async def on_voice_transcript(self, result: TranscriptResult) -> None:
+        self._broadcast(make_voice_transcript(result))
+
+    async def on_tts_speaking(
+        self,
+        turn_id: str | None,
+        speaking: bool,
+        sentence: str,
+    ) -> None:
+        self._broadcast(
+            make_tts_speaking(
+                turn_id=turn_id,
+                speaking=speaking,
+                sentence=sentence,
+            )
+        )
+
+    async def on_voice_updated(self, voice_status: dict[str, Any]) -> None:
+        self._broadcast(make_voice_updated(voice_status))

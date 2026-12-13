@@ -21,6 +21,15 @@ from champo.security.secrets import SecretStore
 from champo.storage.session import InMemorySessionStore
 from champo.tools.builtin import register_builtin_tools
 from champo.tools.registry import ConfirmationGate, ToolRegistry
+from champo.voice import (
+    GroqWhisperSTTEngine,
+    PiperTTSEngine,
+    PipeWireDucker,
+    PipeWireRecorder,
+    STTManager,
+    VoiceController,
+    WhisperCppSTTEngine,
+)
 
 logger = logging.getLogger("champo.daemon")
 
@@ -60,6 +69,22 @@ def build_runtime(
     session_store = InMemorySessionStore()
     fsm = AssistantFSM()
 
+    voice_controller = VoiceController(
+        recorder=PipeWireRecorder(),
+        stt_manager=STTManager(
+            local=WhisperCppSTTEngine(
+                model_path=cfg.whisper_model_path,
+                binary=cfg.whisper_binary,
+            ),
+            groq=GroqWhisperSTTEngine(secret_store=secret_store),
+            mode=cfg.stt_mode,
+        ),
+        tts_engine=PiperTTSEngine(model_path=cfg.piper_model_path),
+        ducker=PipeWireDucker(),
+        tts_enabled=cfg.tts_enabled,
+        ducking_enabled=cfg.ducking_enabled,
+    )
+
     orchestrator = Orchestrator(
         config=cfg,
         fsm=fsm,
@@ -67,6 +92,7 @@ def build_runtime(
         tool_registry=tool_registry,
         session_store=session_store,
         confirmation_gate=confirmation_gate,
+        voice_controller=voice_controller,
     )
     server = ChampoIPCServer(
         orchestrator=orchestrator,

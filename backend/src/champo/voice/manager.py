@@ -1,0 +1,219 @@
+"""High-level VoiceController coordinating capture, STT, streaming TTS, and ducking."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+from collections.abc import Awaitable, Callable
+from typing import Any
+
+from champo.voice.base import (
+    AudioCaptureBackend,
+    AudioDucker,
+    BaseTTSEngine,
+    STTMode,
+    TranscriptResult,
+)
+from champo.voice.sentence_buffer import SentenceBuffer
+from champo.voice.stt import STTManager
+
+logger = logging.getLogger(__name__)
+
+SpeakingCallback = Callable[[bool, str], Awaitable[None]]
+
+
+class VoiceController:
+    """Coordinates microphone capture, STT, sentence-streamed TTS, and PipeWire ducking."""
+
+    def __init__(
+        self,
+        *,
+        recorder: AudioCaptureBackend,
+        stt_manager: STTManager,
+        tts_engine: BaseTTSEngine,
+        ducker: AudioDucker,
+        tts_enabled: bool = True,
+        ducking_enabled: bool = True,
+        duck_factor: float = 0.25,
+        on_speaking_changed: SpeakingCallback | None = None,
+    ) -> None:
+        self._recorder = recorder
+        self._stt_manager = stt_manager
+        self._tts_engine = tts_engine
+        self._ducker = ducker
+        self.tts_enabled = tts_enabled
+        self.ducking_enabled = ducking_enabled
+        self._duck_factor = duck_factor
+        self._on_speaking_changed = on_speaking_changed
+
+        self._listening: bool = False
+        self._speaking: bool = False
+        self._sentence_buffer = SentenceBuffer()
+        self._speech_queue: asyncio.Queue[str | None] = asyncio.Queue()
+        self._speaker_task: asyncio.Task[None] | None = None
+
+    @property
+    def stt_mode(self) -> STTMode:
+        """Return active STT routing mode."""
+        return self._stt_manager.mode
+
+    @stt_mode.setter
+    def stt_mode(self, mode: STTMode) -> None:
+        self._stt_manager.mode = mode
+
+    @property
+    def listening(self) -> bool:
+        """Return True while microphone capture is active."""
+        return self._listening
+
+    @property
+    def speaking(self) -> bool:
+        """Return True while TTS playback is active."""
+        return self._speaking
+
+    @property
+    def tts_available(self) -> bool:
+        """Return True if the configured TTS engine and player are available."""
+        return self._tts_engine.is_available()
+
+    @property
+    def is_speaking_or_queued(self) -> bool:
+        """Return True if TTS playback is active or queued in the background speaker task."""
+        return self._speaking or (
+            self._speaker_task is not None and not self._speaker_task.done()
+        )
+
+    def set_on_speaking_changed(self, callback: SpeakingCallback | None) -> None:
+        """Attach or replace the async callback invoked when TTS starts/stops speaking."""
+        self._on_speaking_changed = callback
+
+    async def start_listening(self) -> None:
+        """Start push-to-talk capture, stopping any active TTS first (barge-in)."""
+        if self._speaking or self._speaker_task is not None:
+            await self.stop_speaking()
+        await self._recorder.start()
+        self._listening = True
+
+    async def stop_listening(self, *, language: str | None = None) -> TranscriptResult:
+        """Stop capture and transcribe the recorded audio via ``STTManager``."""
+        try:
+            wav_bytes = await self._recorder.stop()
+        finally:
+            self._listening = False
+        return await self._stt_manager.transcribe(wav_bytes, language=language)
+
+    async def abort_listening(self) -> None:
+        """Abort capture immediately and discard audio."""
+        try:
+            await self._recorder.abort()
+        finally:
+            self._listening = False
+
+    def enqueue_delta(self, delta: str) -> None:
+        """Feed a streamed LLM text delta into the non-blocking TTS sentence queue."""
+        if not self.tts_enabled or not self._tts_engine.is_available():
+            return
+        sentences = self._sentence_buffer.push(delta)
+        if not sentences:
+            return
+        for sentence in sentences:
+            self._speech_queue.put_nowait(sentence)
+        self._ensure_speaker_task()
+
+    def flush_speech(self) -> None:
+        """Flush remaining buffered text at end of turn and signal speaker completion."""
+        if not self.tts_enabled or not self._tts_engine.is_available():
+            self._sentence_buffer.reset()
+            return
+        sentences = self._sentence_buffer.flush()
+        for sentence in sentences:
+            self._speech_queue.put_nowait(sentence)
+        if sentences or self._speaker_task is not None:
+            self._speech_queue.put_nowait(None)
+            self._ensure_speaker_task()
+
+    async def wait_until_spoken(self) -> None:
+        """Await completion of the active background TTS speaker task, if any."""
+        task = self._speaker_task
+        if task is not None:
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    async def stop_speaking(self) -> None:
+        """Immediately halt TTS playback, drain queued sentences, and restore ducking."""
+        self._sentence_buffer.reset()
+        self._drain_queue()
+
+        task = self._speaker_task
+        self._speaker_task = None
+
+        await self._tts_engine.stop()
+        if task is not None and not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+        # Ensure ducking is restored even if the speaker task had not yet entered finally.
+        await self._ducker.restore()
+        if self._speaking:
+            self._speaking = False
+            await self._emit_speaking_changed(False, "")
+
+    async def status_dict(self) -> dict[str, Any]:
+        """Return voice status payload matching ``SOCKET_CONTRACT.md`` §4.2 ``voice.updated``."""
+        return {
+            "tts_enabled": self.tts_enabled,
+            "stt_mode": self._stt_manager.mode.value,
+            "ducking_enabled": self.ducking_enabled,
+            "listening": self._listening,
+            "speaking": self._speaking,
+            "stt_engines": await self._stt_manager.engine_availability(),
+            "tts_available": self._tts_engine.is_available(),
+        }
+
+    def _ensure_speaker_task(self) -> None:
+        if self._speaker_task is None or self._speaker_task.done():
+            self._speaker_task = asyncio.create_task(self._speaker_loop())
+
+    def _drain_queue(self) -> None:
+        while True:
+            try:
+                self._speech_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+
+    async def _emit_speaking_changed(self, speaking: bool, sentence: str) -> None:
+        if self._on_speaking_changed is None:
+            return
+        try:
+            await self._on_speaking_changed(speaking, sentence)
+        except Exception as exc:
+            logger.warning("on_speaking_changed callback raised: %s", exc)
+
+    async def _speaker_loop(self) -> None:
+        ducked = False
+        try:
+            while True:
+                item = await self._speech_queue.get()
+                if item is None:
+                    break
+                if not self._speaking:
+                    self._speaking = True
+                    if self.ducking_enabled:
+                        await self._ducker.duck(self._duck_factor)
+                        ducked = True
+                await self._emit_speaking_changed(True, item)
+                await self._tts_engine.speak_sentence(item)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("TTS speaker loop error: %s", exc)
+        finally:
+            if ducked:
+                await self._ducker.restore()
+            if self._speaking:
+                self._speaking = False
+                await self._emit_speaking_changed(False, "")
+            if self._speaker_task is asyncio.current_task():
+                self._speaker_task = None

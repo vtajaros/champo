@@ -362,3 +362,99 @@ def test_server_event_builders_match_socket_contract_shapes() -> None:
         "turn_id": "turn_1",
         "req_id": None,
     }
+
+
+def test_parse_phase2_voice_requests_and_build_voice_events() -> None:
+    from champo.ipc.protocol import (
+        TtsStopRequest,
+        VoicePttStartRequest,
+        VoicePttStopRequest,
+        VoiceSetRequest,
+        make_tts_speaking,
+        make_voice_transcript,
+        make_voice_updated,
+    )
+    from champo.voice.base import STTMode, TranscriptResult
+
+    ptt_start = parse_client_request(json.dumps({"op": "voice.ptt_start", "req_id": "v1"}))
+    assert isinstance(ptt_start, VoicePttStartRequest)
+    assert ptt_start.req_id == "v1"
+
+    ptt_stop = parse_client_request(json.dumps({"op": "voice.ptt_stop", "req_id": "v2"}))
+    assert isinstance(ptt_stop, VoicePttStopRequest)
+    assert ptt_stop.req_id == "v2"
+
+    vset = parse_client_request(
+        json.dumps(
+            {
+                "op": "voice.set",
+                "req_id": "v3",
+                "tts_enabled": False,
+                "stt_mode": "groq",
+                "ducking_enabled": True,
+            }
+        )
+    )
+    assert isinstance(vset, VoiceSetRequest)
+    assert vset.tts_enabled is False
+    assert vset.stt_mode is STTMode.GROQ
+    assert vset.ducking_enabled is True
+
+    tts_stop = parse_client_request(json.dumps({"op": "tts.stop", "req_id": "v4"}))
+    assert isinstance(tts_stop, TtsStopRequest)
+    assert tts_stop.req_id == "v4"
+
+    with pytest.raises(ProtocolError) as exc_info:
+        parse_client_request(json.dumps({"op": "voice.set", "req_id": "v5", "stt_mode": "invalid"}))
+    assert exc_info.value.code is ErrorCode.INVALID_REQUEST
+    assert exc_info.value.req_id == "v5"
+
+    transcript_evt = make_voice_transcript(
+        TranscriptResult(
+            text="What time is it?",
+            engine="groq",
+            language="en",
+            duration_ms=1420,
+        )
+    )
+    assert transcript_evt == {
+        "type": "voice.transcript",
+        "text": "What time is it?",
+        "engine": "groq",
+        "language": "en",
+        "duration_ms": 1420,
+    }
+
+    speaking_evt = make_tts_speaking(
+        turn_id="turn_01",
+        speaking=True,
+        sentence="Good morning, sir.",
+    )
+    assert speaking_evt == {
+        "type": "tts.speaking",
+        "turn_id": "turn_01",
+        "speaking": True,
+        "sentence": "Good morning, sir.",
+    }
+
+    updated_evt = make_voice_updated(
+        {
+            "tts_enabled": True,
+            "stt_mode": "auto",
+            "ducking_enabled": True,
+            "listening": False,
+            "speaking": False,
+            "stt_engines": {"local": False, "groq": True},
+            "tts_available": True,
+        }
+    )
+    assert updated_evt == {
+        "type": "voice.updated",
+        "tts_enabled": True,
+        "stt_mode": "auto",
+        "ducking_enabled": True,
+        "listening": False,
+        "speaking": False,
+        "stt_engines": {"local": False, "groq": True},
+        "tts_available": True,
+    }

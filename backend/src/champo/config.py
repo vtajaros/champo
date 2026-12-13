@@ -17,6 +17,7 @@ from pydantic_settings import (
 )
 
 from champo.core.models import ContextTransferPolicy, RoutingMode, ThinkingLevel
+from champo.voice.base import STTMode
 
 _PENDING_TOML_DATA: ContextVar[dict[str, Any] | None] = ContextVar(
     "_PENDING_TOML_DATA",
@@ -69,6 +70,12 @@ class ChampoConfig(BaseSettings):
     confirm_timeout_sec: float = 60.0
     max_tool_rounds: int = 6
     socket_path: Path = Field(default_factory=_default_socket_path)
+    tts_enabled: bool = True
+    stt_mode: STTMode = STTMode.AUTO
+    ducking_enabled: bool = True
+    piper_model_path: Path | None = None
+    whisper_model_path: Path | None = None
+    whisper_binary: str = "whisper-cli"
 
     @classmethod
     def settings_customise_sources(
