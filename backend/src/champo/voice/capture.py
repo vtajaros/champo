@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import io
+import logging
 import shutil
 import wave
 from collections.abc import Awaitable, Callable
@@ -13,12 +14,64 @@ from typing import Any
 from champo.core.errors import ChampoError, ErrorCode
 from champo.voice.base import AudioCaptureBackend
 
+logger = logging.getLogger(__name__)
+
 ProcessFactory = Callable[..., Awaitable[Any]]
 
 _DEFAULT_SAMPLE_RATE = 16000
 _DEFAULT_CHANNELS = 1
 _SAMPLE_WIDTH_BYTES = 2
 _READ_CHUNK_BYTES = 4096
+
+
+async def resolve_internal_mic_source() -> str | None:
+    """Discover the laptop's internal microphone PipeWire/PulseAudio source node name."""
+    pactl = shutil.which("pactl")
+    if pactl is None:
+        return None
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            pactl,
+            "list",
+            "sources",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=2.0)
+        if proc.returncode != 0:
+            return None
+    except Exception:
+        return None
+
+    current_name: str | None = None
+    current_desc: str = ""
+    candidates: list[tuple[str, str]] = []
+    for raw_line in stdout.decode("utf-8", errors="replace").splitlines():
+        line = raw_line.strip()
+        if line.startswith("Name:"):
+            if current_name is not None:
+                candidates.append((current_name, current_desc))
+            current_name = line.split(":", 1)[1].strip()
+            current_desc = ""
+        elif line.startswith("Description:"):
+            current_desc = line.split(":", 1)[1].strip()
+    if current_name is not None:
+        candidates.append((current_name, current_desc))
+
+    # Prefer explicit "Internal Microphone" / "Digital Microphone" (never .monitor or Headset)
+    for name, desc in candidates:
+        if name.endswith(".monitor"):
+            continue
+        low_desc = desc.lower()
+        if "internal" in low_desc or "built-in" in low_desc or "digital microphone" in low_desc:
+            return name
+    # Fallback: prefer alsa_input Mic1 over headset Mic2
+    for name, _desc in candidates:
+        if name.endswith(".monitor"):
+            continue
+        if "alsa_input." in name and "mic1" in name.lower():
+            return name
+    return None
 
 
 def pcm16_to_wav(
@@ -47,11 +100,13 @@ class PipeWireRecorder(AudioCaptureBackend):
         sample_rate: int = _DEFAULT_SAMPLE_RATE,
         channels: int = _DEFAULT_CHANNELS,
         max_duration_sec: float = 60.0,
+        target: str | None = None,
         process_factory: ProcessFactory | None = None,
     ) -> None:
         self._binary = binary
         self._sample_rate = sample_rate
         self._channels = channels
+        self._target = target
         self._max_bytes = max(
             _SAMPLE_WIDTH_BYTES * channels,
             int(sample_rate * channels * _SAMPLE_WIDTH_BYTES * max_duration_sec),
@@ -82,17 +137,30 @@ class PipeWireRecorder(AudioCaptureBackend):
             if self._process_factory is not None
             else asyncio.create_subprocess_exec
         )
-        cmd = (
-            self._binary,
-            "--raw",
-            "--format",
-            "s16",
-            "--rate",
-            str(self._sample_rate),
-            "--channels",
-            str(self._channels),
-            "-",
+        resolved_target: str | None = None
+        if self._target == "auto_internal":
+            resolved_target = await resolve_internal_mic_source()
+            if resolved_target:
+                logger.info("Using internal microphone target: %s", resolved_target)
+        elif self._target and self._target != "default":
+            resolved_target = self._target
+
+        cmd_list: list[str] = [self._binary]
+        if resolved_target:
+            cmd_list.extend(["--target", resolved_target])
+        cmd_list.extend(
+            [
+                "--raw",
+                "--format",
+                "s16",
+                "--rate",
+                str(self._sample_rate),
+                "--channels",
+                str(self._channels),
+                "-",
+            ]
         )
+        cmd = tuple(cmd_list)
         self._buffer = bytearray()
         self._proc = await factory(
             *cmd,

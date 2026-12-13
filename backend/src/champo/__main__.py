@@ -77,7 +77,7 @@ def build_runtime(
     fsm = AssistantFSM()
 
     voice_controller = VoiceController(
-        recorder=PipeWireRecorder(),
+        recorder=PipeWireRecorder(target=cfg.audio_input_target),
         stt_manager=STTManager(
             local=WhisperCppSTTEngine(
                 model_path=cfg.whisper_model_path,

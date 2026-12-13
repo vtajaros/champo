@@ -78,6 +78,7 @@ class ChampoConfig(BaseSettings):
     db_path: Path = Field(default_factory=_default_db_path)
     tts_enabled: bool = True
     sfx_enabled: bool = True
+    audio_input_target: str = "auto_internal"
     stt_mode: STTMode = STTMode.AUTO
     ducking_enabled: bool = True
     piper_model_path: Path | None = None
