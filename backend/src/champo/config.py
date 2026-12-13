@@ -33,6 +33,11 @@ def _default_socket_path() -> Path:
     return Path(f"/run/user/{os.getuid()}/champo.sock")
 
 
+def _default_db_path() -> Path:
+    """Resolve default persistent SQLite memory database path."""
+    return Path.home() / ".local" / "share" / "champo" / "champo.db"
+
+
 class _TomlDictSettingsSource(PydanticBaseSettingsSource):
     """Settings source backed by an already-parsed TOML mapping."""
 
@@ -70,6 +75,7 @@ class ChampoConfig(BaseSettings):
     confirm_timeout_sec: float = 60.0
     max_tool_rounds: int = 6
     socket_path: Path = Field(default_factory=_default_socket_path)
+    db_path: Path = Field(default_factory=_default_db_path)
     tts_enabled: bool = True
     stt_mode: STTMode = STTMode.AUTO
     ducking_enabled: bool = True

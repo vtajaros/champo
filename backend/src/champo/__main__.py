@@ -18,9 +18,10 @@ from champo.providers.gemini_provider import GeminiProvider
 from champo.providers.groq_provider import GroqProvider
 from champo.providers.manager import ProviderManager
 from champo.security.secrets import SecretStore
-from champo.storage.session import InMemorySessionStore
+from champo.storage.sqlite_store import SqliteMemoryStore
 from champo.tools.builtin import register_builtin_tools
 from champo.tools.desktop import register_desktop_tools
+from champo.tools.memory_tools import register_memory_tools
 from champo.tools.registry import ConfirmationGate, ToolRegistry
 from champo.voice import (
     FallbackTTSEngine,
@@ -66,11 +67,12 @@ def build_runtime(
         thinking_level=cfg.thinking_level,
     )
 
+    session_store = SqliteMemoryStore(db_path=cfg.db_path)
     tool_registry = ToolRegistry()
     register_builtin_tools(tool_registry)
     register_desktop_tools(tool_registry)
+    register_memory_tools(tool_registry, session_store)
     confirmation_gate = ConfirmationGate()
-    session_store = InMemorySessionStore()
     fsm = AssistantFSM()
 
     voice_controller = VoiceController(
@@ -131,6 +133,9 @@ async def run_daemon(config: ChampoConfig | None = None) -> None:
         except NotImplementedError:
             pass
 
+    if isinstance(orchestrator.session_store, SqliteMemoryStore):
+        await orchestrator.session_store.initialize()
+
     await server.start()
     logger.info("CHAMPO daemon listening on %s", server.socket_path)
     warmup_task: asyncio.Task[None] | None = None
@@ -151,6 +156,8 @@ async def run_daemon(config: ChampoConfig | None = None) -> None:
         logger.info("Shutting down CHAMPO daemon...")
         await server.stop()
         await provider_manager.close()
+        if isinstance(orchestrator.session_store, SqliteMemoryStore):
+            await orchestrator.session_store.close()
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:

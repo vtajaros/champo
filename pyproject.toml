@@ -18,6 +18,7 @@ dependencies = [
     "psutil>=6.1.0",
     "edge-tts>=7.4.2",
     "kokoro-onnx>=0.6.1",
+    "aiosqlite>=0.22.1",
 ]
 
 [project.scripts]

@@ -28,6 +28,9 @@ from champo.ipc.protocol import (
     PingRequest,
     ProtocolError,
     ProviderSetRequest,
+    SessionDeleteRequest,
+    SessionListRequest,
+    SessionLoadRequest,
     SnapshotGetRequest,
     ToolConfirmRequest,
     TtsStopRequest,
@@ -535,6 +538,47 @@ class ChampoIPCServer(OrchestratorEventSink):
                     conn,
                     make_response(request.req_id, ok=True, data=data),
                 )
+                return
+
+            if isinstance(request, SessionListRequest):
+                sessions = await self._orchestrator.list_sessions(limit=request.limit)
+                self._send_to_client(
+                    conn,
+                    make_response(request.req_id, ok=True, data={"sessions": sessions}),
+                )
+                return
+
+            if isinstance(request, SessionLoadRequest):
+                session = await self._orchestrator.load_session(request.session_id)
+                self._send_to_client(
+                    conn,
+                    make_response(
+                        request.req_id,
+                        ok=True,
+                        data={"session_id": session.id},
+                    ),
+                )
+                snapshot = await self._orchestrator.build_snapshot()
+                self._broadcast(snapshot)
+                return
+
+            if isinstance(request, SessionDeleteRequest):
+                await self._orchestrator.delete_session(request.session_id)
+                active = await self._orchestrator.session_store.get_or_create_active()
+                self._send_to_client(
+                    conn,
+                    make_response(
+                        request.req_id,
+                        ok=True,
+                        data={
+                            "deleted": True,
+                            "session_id": request.session_id,
+                            "active_session_id": active.id,
+                        },
+                    ),
+                )
+                snapshot = await self._orchestrator.build_snapshot()
+                self._broadcast(snapshot)
                 return
 
         except ChampoError as err:

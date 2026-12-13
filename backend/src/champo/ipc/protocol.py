@@ -158,6 +158,27 @@ class TtsStopRequest(_BaseClientRequest):
     op: Literal["tts.stop"]
 
 
+class SessionListRequest(_BaseClientRequest):
+    """List persisted conversation sessions ordered by most recently updated."""
+
+    op: Literal["session.list"]
+    limit: int = Field(default=20, ge=1, le=200)
+
+
+class SessionLoadRequest(_BaseClientRequest):
+    """Switch the active conversation session to an existing persisted session."""
+
+    op: Literal["session.load"]
+    session_id: str
+
+
+class SessionDeleteRequest(_BaseClientRequest):
+    """Delete a persisted conversation session and its messages."""
+
+    op: Literal["session.delete"]
+    session_id: str
+
+
 ClientRequest = Annotated[
     ClientHelloRequest
     | PingRequest
@@ -172,7 +193,10 @@ ClientRequest = Annotated[
     | VoiceWakeRequest
     | VoiceSpeechEndRequest
     | VoiceSetRequest
-    | TtsStopRequest,
+    | TtsStopRequest
+    | SessionListRequest
+    | SessionLoadRequest
+    | SessionDeleteRequest,
     Field(discriminator="op"),
 ]
 

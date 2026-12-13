@@ -607,9 +607,10 @@ async def test_champo_socket_client_ask_with_tool_confirm_callback(
 
 async def test_build_runtime_wires_daemon_components_and_event_sink(tmp_path: Path) -> None:
     from champo.__main__ import build_runtime
+    from champo.storage.sqlite_store import SqliteMemoryStore
 
     sock = tmp_path / "runtime.sock"
-    cfg = ChampoConfig(socket_path=sock, enable_dev_tools=True)
+    cfg = ChampoConfig(socket_path=sock, db_path=tmp_path / "runtime.db", enable_dev_tools=True)
     orchestrator, server, provider_manager = build_runtime(cfg)
     try:
         assert server.socket_path == sock
@@ -623,4 +624,6 @@ async def test_build_runtime_wires_daemon_components_and_event_sink(tmp_path: Pa
     finally:
         await server.stop()
         await provider_manager.close()
+        if isinstance(orchestrator.session_store, SqliteMemoryStore):
+            await orchestrator.session_store.close()
 

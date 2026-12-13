@@ -858,6 +858,85 @@ class Orchestrator:
             provider_scope=self._provider_manager.active_provider
         )
 
+    async def list_sessions(self, *, limit: int = 20) -> list[dict[str, Any]]:
+        """Return persisted sessions with metadata and message counts."""
+        list_fn = getattr(self._session_store, "list_sessions", None)
+        if callable(list_fn):
+            sessions: list[dict[str, Any]] = await list_fn(limit=limit)
+            return sessions
+        active = await self._session_store.get_or_create_active()
+        messages = await self._list_all_messages(active.id)
+        return [
+            {
+                "id": active.id,
+                "title": "",
+                "provider_scope": active.provider_scope,
+                "created_at_ms": active.created_at_ms,
+                "updated_at_ms": active.updated_at_ms,
+                "is_active": True,
+                "message_count": len(messages),
+            }
+        ]
+
+    async def load_session(self, session_id: str) -> Session:
+        """Switch the active session to session_id; rejects if a turn is active."""
+        if self.is_busy:
+            raise ChampoError(
+                code=ErrorCode.BUSY,
+                message="Cannot switch session while a turn is active.",
+                recoverable=True,
+            )
+        switch_fn = getattr(self._session_store, "switch_session", None)
+        if not callable(switch_fn):
+            raise ChampoError(
+                code=ErrorCode.NOT_FOUND,
+                message="Session switching is not supported by the current store.",
+                recoverable=True,
+            )
+        try:
+            switched: Session = await switch_fn(session_id)
+        except KeyError as exc:
+            raise ChampoError(
+                code=ErrorCode.NOT_FOUND,
+                message=f"Session not found: '{session_id}'.",
+                recoverable=True,
+            ) from exc
+        return switched
+
+    async def delete_session(self, session_id: str) -> bool:
+        """Delete a persisted session by ID; rejects if a turn is active."""
+        if self.is_busy:
+            raise ChampoError(
+                code=ErrorCode.BUSY,
+                message="Cannot delete session while a turn is active.",
+                recoverable=True,
+            )
+        delete_fn = getattr(self._session_store, "delete_session", None)
+        if not callable(delete_fn):
+            raise ChampoError(
+                code=ErrorCode.NOT_FOUND,
+                message="Session deletion is not supported by the current store.",
+                recoverable=True,
+            )
+        deleted: bool = await delete_fn(session_id)
+        if not deleted:
+            raise ChampoError(
+                code=ErrorCode.NOT_FOUND,
+                message=f"Session not found: '{session_id}'.",
+                recoverable=True,
+            )
+        return True
+
+    async def _effective_system_prompt(self) -> str:
+        """Build the per-turn system prompt, appending saved user preferences if available."""
+        list_prefs = getattr(self._session_store, "list_preferences", None)
+        if callable(list_prefs):
+            prefs = await list_prefs()
+            if isinstance(prefs, dict) and prefs:
+                pairs = "; ".join(f"{k}={v}" for k, v in prefs.items())
+                return f"{self._system_prompt}\n\nKnown user preferences: {pairs}"
+        return self._system_prompt
+
     async def set_provider(
         self,
         *,
@@ -1153,11 +1232,12 @@ class Orchestrator:
                 round_tool_calls: list[ToolCall] = []
                 round_provider_metadata: dict[str, Any] = {}
                 fallback_error_emitted = False
+                effective_system_prompt = await self._effective_system_prompt()
 
                 async for envelope in self._provider_manager.stream_with_fallback(
                     messages=request_messages,
                     current_turn_message=user_msg,
-                    system_prompt=self._system_prompt,
+                    system_prompt=effective_system_prompt,
                     tools=tools,
                     route=current_route,
                     allow_history_on_fallback=allow_carry and not context_isolated,
