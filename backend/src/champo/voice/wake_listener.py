@@ -272,7 +272,7 @@ class WakeDaemon:
 
         spotter = await asyncio.to_thread(self._build_spotter)
         stream = spotter.create_stream()
-        silero = SileroVAD(threshold=0.5, min_silence_sec=1.0)
+        silero = SileroVAD(threshold=0.5, min_silence_sec=0.25)
         use_silero = silero.is_available()
         if use_silero:
             logger.info("Wake listener using neural Silero VAD (ignores fan/room noise).")

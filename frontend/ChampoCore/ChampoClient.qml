@@ -224,6 +224,7 @@ Item {
         if (msg.type === "state.changed") {
             root.state = String(msg.state || "IDLE");
             root.stateReason = String(msg.reason || "");
+            root.listening = (root.state === "LISTENING");
             if (root.state === "IDLE") {
                 root.activeTurnId = "";
             } else if (msg.turn_id) {
@@ -359,6 +360,7 @@ Item {
         }
 
         if (msg.type === "voice.transcript") {
+            root.listening = false;
             root.liveTranscript = "";
             root.transcriptCommitted();
             var txt = String(msg.text || "").trim();

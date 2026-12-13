@@ -28,7 +28,7 @@ Item {
 
     readonly property color ringColor: {
         if (effectiveMood === "OFFLINE") return theme.alpha(theme.muted, 0.35);
-        if (effectiveMood === "LISTENING") return "#ef4444";
+        if (effectiveMood === "LISTENING") return theme.accent;
         if (effectiveMood === "SPEAKING") return theme.accent;
         if (effectiveMood === "PROCESSING" || effectiveMood === "EXECUTING") return theme.warning;
         if (effectiveMood === "ERROR") return theme.critical;

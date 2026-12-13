@@ -674,11 +674,17 @@ class Orchestrator:
             with contextlib.suppress(asyncio.CancelledError):
                 await task
 
+    @staticmethod
+    def _ends_with_submit_cue(text: str) -> bool:
+        """Return True if dictated text ends with a polite butler cue ('please', 'thanks')."""
+        normalized = text.strip().rstrip(".,!?;:\"' ").lower()
+        return normalized.endswith(("please", "thanks", "thank you"))
+
     async def _ptt_partial_loop(self, vc: VoiceController) -> None:
-        """Stream live dictation previews and auto-send after ~1.0s of Silero VAD silence."""
+        """Stream live dictation previews and auto-send on polite cues or ~1.0s Silero silence."""
         from champo.voice.vad import SileroVAD
 
-        silero = SileroVAD(threshold=0.5, min_silence_sec=1.0)
+        silero = SileroVAD(threshold=0.5, min_silence_sec=0.25)
         use_silero = silero.is_available()
         last_wav_len = 0
         last_text = ""
@@ -733,6 +739,10 @@ class Orchestrator:
                     cb = getattr(self._event_sink, "on_voice_partial", None)
                     if cb is not None:
                         await cb(cleaned, result.engine)
+                    if self._ends_with_submit_cue(cleaned):
+                        self._ptt_partial_task = None
+                        await self.stop_ptt()
+                        return
         except asyncio.CancelledError:
             raise
 
