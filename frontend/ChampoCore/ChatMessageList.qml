@@ -22,7 +22,10 @@ Item {
         return out;
     }
 
+    property bool autoFollow: true
+
     function scrollToBottom() {
+        root.autoFollow = true;
         Qt.callLater(function() {
             if (flick.contentHeight > flick.height) {
                 flick.contentY = flick.contentHeight - flick.height;
@@ -125,6 +128,21 @@ Item {
         contentWidth: width
         contentHeight: msgColumn.implicitHeight + 12
         boundsBehavior: Flickable.StopAtBounds
+
+        onContentHeightChanged: {
+            if (root.autoFollow && contentHeight > height) {
+                contentY = contentHeight - height;
+            }
+        }
+        onHeightChanged: {
+            if (root.autoFollow && contentHeight > height) {
+                contentY = contentHeight - height;
+            }
+        }
+        onMovementEnded: {
+            // Pause auto-follow only if the user intentionally scrolled up > 48px from bottom
+            root.autoFollow = (contentHeight - height - contentY) < 48;
+        }
 
         ColumnLayout {
             id: msgColumn
