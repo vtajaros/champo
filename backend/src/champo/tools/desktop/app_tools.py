@@ -60,6 +60,39 @@ def _parse_desktop_entry(path: Path) -> tuple[str | None, bool]:
     return name, hidden
 
 
+def _lua_escape(text: str) -> str:
+    """Escape a string for inclusion inside a Lua double-quoted literal."""
+    return text.replace("\\", "\\\\").replace('"', '\\"')
+
+
+async def _switch_hypr_workspace(runner: CommandRunner, workspace: int) -> None:
+    """Switch Hyprland workspace (supports both Hyprland Lua hl.dsp and legacy syntax)."""
+    lua_res = await runner(
+        ("hyprctl", "dispatch", f"hl.dsp.focus({{ workspace = {workspace} }})"),
+        None,
+        DEFAULT_TIMEOUT_SEC,
+    )
+    if lua_res.returncode != 0:
+        await runner(
+            ("hyprctl", "dispatch", "workspace", str(workspace)),
+            None,
+            DEFAULT_TIMEOUT_SEC,
+        )
+
+
+async def _hypr_exec_detached(runner: CommandRunner, cmd: str) -> tuple[bool, str]:
+    """Launch a command detached via Hyprland Lua hl.dsp.exec_cmd (fallback: legacy exec)."""
+    lua_expr = f'hl.dsp.exec_cmd("{_lua_escape(cmd)}")'
+    res = await runner(("hyprctl", "dispatch", lua_expr), None, DEFAULT_TIMEOUT_SEC)
+    if res.returncode == 0:
+        return True, ""
+    legacy = await runner(("hyprctl", "dispatch", "exec", cmd), None, DEFAULT_TIMEOUT_SEC)
+    if legacy.returncode == 0:
+        return True, ""
+    err = legacy.stderr.strip() or res.stderr.strip() or f"exit code {legacy.returncode}"
+    return False, err
+
+
 class LaunchAppArgs(BaseModel):
     """Arguments for launch_app."""
 
@@ -149,35 +182,34 @@ class LaunchAppTool(BaseTool):
         try:
             if parsed.workspace is not None:
                 if not parsed.silent:
-                    await self._runner(
-                        ("hyprctl", "dispatch", "workspace", str(parsed.workspace)),
-                        None,
-                        DEFAULT_TIMEOUT_SEC,
-                    )
-                rule = f"workspace {parsed.workspace}{' silent' if parsed.silent else ''}"
-                exec_arg = f"[{rule}] gtk-launch {shlex.quote(desktop_id)}"
-                res = await self._runner(
-                    ("hyprctl", "dispatch", "exec", exec_arg),
-                    None,
-                    DEFAULT_TIMEOUT_SEC,
+                    await _switch_hypr_workspace(self._runner, parsed.workspace)
+                ok, err = await _hypr_exec_detached(
+                    self._runner,
+                    f"gtk-launch {shlex.quote(desktop_id)}",
                 )
+                if not ok:
+                    return ToolResult(
+                        call_id="",
+                        name=self.name,
+                        ok=False,
+                        content=f"Failed to launch '{desktop_id}': {err}",
+                    )
             else:
                 res = await self._runner(("gtk-launch", desktop_id), None, DEFAULT_TIMEOUT_SEC)
+                if res.returncode != 0:
+                    err = res.stderr.strip() or f"exit code {res.returncode}"
+                    return ToolResult(
+                        call_id="",
+                        name=self.name,
+                        ok=False,
+                        content=f"Failed to launch '{desktop_id}': {err}",
+                    )
         except TimeoutError:
             return ToolResult(
                 call_id="",
                 name=self.name,
                 ok=False,
                 content=f"Timed out launching '{desktop_id}'.",
-            )
-
-        if res.returncode != 0:
-            err = res.stderr.strip() or f"exit code {res.returncode}"
-            return ToolResult(
-                call_id="",
-                name=self.name,
-                ok=False,
-                content=f"Failed to launch '{desktop_id}': {err}",
             )
         ws_msg = f" on workspace {parsed.workspace}" if parsed.workspace is not None else ""
         meta: dict[str, object] = {"desktop_id": desktop_id}
@@ -212,6 +244,12 @@ class WebSearchArgs(BaseModel):
     engine: SearchEngine = Field(
         default="google",
         description="Search engine to use when 'query' is provided.",
+    )
+    workspace: int | None = Field(
+        default=None,
+        ge=1,
+        le=99,
+        description="Optional Hyprland workspace number to open the Firefox window on.",
     )
 
     @field_validator("url")
@@ -261,11 +299,38 @@ class WebSearchTool(BaseTool):
             target_url = _SEARCH_URLS[parsed.engine].format(query=encoded)
 
         try:
-            res = await self._runner(
-                ("firefox", "--new-tab", target_url),
-                None,
-                DEFAULT_TIMEOUT_SEC,
-            )
+            if parsed.workspace is not None:
+                await _switch_hypr_workspace(self._runner, parsed.workspace)
+                ok, err = await _hypr_exec_detached(
+                    self._runner,
+                    f"firefox --new-window {shlex.quote(target_url)}",
+                )
+                if not ok:
+                    return ToolResult(
+                        call_id="",
+                        name=self.name,
+                        ok=False,
+                        content=f"Failed to open browser window: {err}",
+                    )
+            else:
+                ok, _ = await _hypr_exec_detached(
+                    self._runner,
+                    f"firefox --new-tab {shlex.quote(target_url)}",
+                )
+                if not ok:
+                    res = await self._runner(
+                        ("firefox", "--new-tab", target_url),
+                        None,
+                        DEFAULT_TIMEOUT_SEC,
+                    )
+                    if res.returncode != 0:
+                        err = res.stderr.strip() or f"exit code {res.returncode}"
+                        return ToolResult(
+                            call_id="",
+                            name=self.name,
+                            ok=False,
+                            content=f"Failed to open browser tab: {err}",
+                        )
         except TimeoutError:
             return ToolResult(
                 call_id="",
@@ -274,18 +339,14 @@ class WebSearchTool(BaseTool):
                 content="Timed out opening Firefox tab.",
             )
 
-        if res.returncode != 0:
-            err = res.stderr.strip() or f"exit code {res.returncode}"
-            return ToolResult(
-                call_id="",
-                name=self.name,
-                ok=False,
-                content=f"Failed to open browser tab: {err}",
-            )
+        ws_msg = f" on workspace {parsed.workspace}" if parsed.workspace is not None else ""
+        meta: dict[str, object] = {"url": target_url}
+        if parsed.workspace is not None:
+            meta["workspace"] = parsed.workspace
         return ToolResult(
             call_id="",
             name=self.name,
             ok=True,
-            content=f"Opened in Firefox: {target_url}",
-            metadata={"url": target_url},
+            content=f"Opened in Firefox{ws_msg}: {target_url}",
+            metadata=meta,
         )

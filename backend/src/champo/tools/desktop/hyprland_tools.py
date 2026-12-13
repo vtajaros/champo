@@ -128,10 +128,16 @@ class SwitchWorkspaceTool(BaseTool):
         )
         try:
             res = await self._runner(
-                ("hyprctl", "dispatch", "workspace", str(parsed.workspace)),
+                ("hyprctl", "dispatch", f"hl.dsp.focus({{ workspace = {parsed.workspace} }})"),
                 None,
                 DEFAULT_TIMEOUT_SEC,
             )
+            if res.returncode != 0:
+                res = await self._runner(
+                    ("hyprctl", "dispatch", "workspace", str(parsed.workspace)),
+                    None,
+                    DEFAULT_TIMEOUT_SEC,
+                )
         except TimeoutError:
             return ToolResult(
                 call_id="",

@@ -174,7 +174,7 @@ async def test_switch_workspace_validates_bounds_and_executes() -> None:
     args = tool.args_model.model_validate({"workspace": 4})
     res = await tool.execute(args)
     assert res.ok is True
-    assert runner.calls[0][0] == ("hyprctl", "dispatch", "workspace", "4")
+    assert runner.calls[0][0] == ("hyprctl", "dispatch", "hl.dsp.focus({ workspace = 4 })")
 
 
 async def test_focus_window_by_address_and_class_and_rejects_injection() -> None:
@@ -262,21 +262,20 @@ async def test_launch_app_resolves_desktop_entries_and_rejects_arbitrary_command
     assert res3.ok is False
     assert len(runner.calls) == 2
 
-    # Launch on a specific Hyprland workspace switches workspace + dispatches exec rule
+    # Launch on a specific Hyprland workspace switches workspace + dispatches Lua exec
     res4 = await tool.execute(
         tool.args_model.model_validate({"app_name": "firefox web browser", "workspace": 2})
     )
     assert res4.ok is True
     assert res4.metadata["workspace"] == 2
-    assert runner.calls[2][0] == ("hyprctl", "dispatch", "workspace", "2")
+    assert runner.calls[2][0] == ("hyprctl", "dispatch", "hl.dsp.focus({ workspace = 2 })")
     assert runner.calls[3][0] == (
         "hyprctl",
         "dispatch",
-        "exec",
-        "[workspace 2] gtk-launch org.mozilla.firefox.desktop",
+        'hl.dsp.exec_cmd("gtk-launch org.mozilla.firefox.desktop")',
     )
 
-    # Silent workspace launch skips workspace switch and uses silent rule
+    # Silent workspace launch skips workspace switch and dispatches Lua exec
     res5 = await tool.execute(
         tool.args_model.model_validate({"app_name": "kitty", "workspace": 4, "silent": True})
     )
@@ -284,8 +283,7 @@ async def test_launch_app_resolves_desktop_entries_and_rejects_arbitrary_command
     assert runner.calls[4][0] == (
         "hyprctl",
         "dispatch",
-        "exec",
-        "[workspace 4 silent] gtk-launch kitty.desktop",
+        'hl.dsp.exec_cmd("gtk-launch kitty.desktop")',
     )
 
 
@@ -300,20 +298,24 @@ async def test_web_search_encodes_query_and_rejects_unsafe_schemes() -> None:
         tool.args_model.model_validate({"query": "hyprland ipc & sockets", "engine": "archwiki"})
     )
     assert res_q.ok is True
-    assert runner.calls[0][0] == (
-        "firefox",
-        "--new-tab",
-        "https://wiki.archlinux.org/index.php?search=hyprland+ipc+%26+sockets",
+    expected_q = (
+        "hl.dsp.exec_cmd("
+        "\"firefox --new-tab 'https://wiki.archlinux.org/index.php?search=hyprland+ipc+%26+sockets'\""
+        ")"
     )
+    assert runner.calls[0][0] == ("hyprctl", "dispatch", expected_q)
 
     res_url = await tool.execute(
-        tool.args_model.model_validate({"url": "https://github.com/hyprwm/Hyprland"})
+        tool.args_model.model_validate(
+            {"url": "https://github.com/hyprwm/Hyprland", "workspace": 2}
+        )
     )
     assert res_url.ok is True
-    assert runner.calls[1][0] == (
-        "firefox",
-        "--new-tab",
-        "https://github.com/hyprwm/Hyprland",
+    assert runner.calls[1][0] == ("hyprctl", "dispatch", "hl.dsp.focus({ workspace = 2 })")
+    assert runner.calls[2][0] == (
+        "hyprctl",
+        "dispatch",
+        'hl.dsp.exec_cmd("firefox --new-window https://github.com/hyprwm/Hyprland")',
     )
 
     for bad_url in ("javascript:alert(1)", "file:///etc/passwd", "ftp://example.com"):

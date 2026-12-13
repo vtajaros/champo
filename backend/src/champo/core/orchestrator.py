@@ -487,8 +487,6 @@ class Orchestrator:
                     reason="chat_send_stopped_listening",
                 )
             await self._emit_voice_updated(await self._voice_controller.status_dict())
-            if self._voice_controller.tts_enabled:
-                speak_reply = True
 
         if self._voice_controller is not None and (
             self._voice_controller.speaking
