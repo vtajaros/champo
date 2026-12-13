@@ -46,11 +46,17 @@ from champo.tools.desktop.system_control_tools import (
     SendNotificationArgs,
     SendNotificationTool,
 )
+from champo.tools.desktop.tether_tools import (
+    TetherAddTaskTool,
+    TetherAddTimerTool,
+    TetherPomodoroTool,
+    TetherStatusTool,
+)
 from champo.tools.registry import ToolRegistry
 
 
 def register_desktop_tools(registry: ToolRegistry) -> None:
-    """Register all 15 Phase 3 desktop automation tools into the provided ToolRegistry."""
+    """Register all desktop automation & Tether tools into the provided ToolRegistry."""
     registry.register(ListWindowsTool())
     registry.register(SwitchWorkspaceTool())
     registry.register(FocusWindowTool())
@@ -66,6 +72,10 @@ def register_desktop_tools(registry: ToolRegistry) -> None:
     registry.register(FindFilesTool())
     registry.register(SearchTextTool())
     registry.register(ConvertMediaTool())
+    registry.register(TetherAddTimerTool())
+    registry.register(TetherAddTaskTool())
+    registry.register(TetherStatusTool())
+    registry.register(TetherPomodoroTool())
 
 
 __all__ = [
