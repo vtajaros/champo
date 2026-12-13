@@ -54,6 +54,13 @@ def strip_markdown_for_speech(text: str) -> str:
         cleaned = _BOLD_ITALIC_STAR_RE.sub(r"\1", cleaned)
         cleaned = _BOLD_ITALIC_UNDER_RE.sub(r"\1", cleaned)
     cleaned = cleaned.replace("`", "")
+    # Speak pawprints/cat emojis as "meow" and silently strip all other emojis/symbols
+    cleaned = re.sub(r"[🐾🐱🐈]+", " meow ", cleaned)
+    cleaned = re.sub(
+        r"[\U0001F000-\U0001FFFF\u2600-\u27BF\uFE0F\u200D]+",
+        " ",
+        cleaned,
+    )
     return _WHITESPACE_RE.sub(" ", cleaned).strip()
 
 

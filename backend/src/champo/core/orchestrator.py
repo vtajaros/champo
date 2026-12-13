@@ -675,7 +675,11 @@ class Orchestrator:
                 await task
 
     async def _ptt_partial_loop(self, vc: VoiceController) -> None:
-        """Stream live dictation previews and auto-send after ~1.3s of trailing silence."""
+        """Stream live dictation previews and auto-send after ~1.0s of Silero VAD silence."""
+        from champo.voice.vad import SileroVAD
+
+        silero = SileroVAD(threshold=0.5, min_silence_sec=1.0)
+        use_silero = silero.is_available()
         last_wav_len = 0
         last_text = ""
         saw_speech = False
@@ -689,18 +693,26 @@ class Orchestrator:
                     break
                 elapsed_since_stt += tick_sec
 
-                rms = vc.recent_rms(window_ms=200)
-                if rms is not None:
-                    if rms >= 0.015:
-                        saw_speech = True
-                        quiet_sec = 0.0
-                    elif saw_speech:
-                        quiet_sec += tick_sec
-                        if quiet_sec >= 1.3:
-                            # Auto-stop & submit once the user finishes speaking
-                            self._ptt_partial_task = None
-                            await self.stop_ptt()
-                            return
+                speaking_now: bool | None = None
+                recent_pcm_fn = getattr(vc._recorder, "recent_pcm", None)
+                if use_silero and callable(recent_pcm_fn):
+                    tail_pcm = recent_pcm_fn(window_ms=200)
+                    if isinstance(tail_pcm, bytes) and tail_pcm:
+                        speaking_now = silero.is_speech(tail_pcm)
+                else:
+                    rms = vc.recent_rms(window_ms=200)
+                    if rms is not None:
+                        speaking_now = rms >= 0.015
+
+                if speaking_now is True:
+                    saw_speech = True
+                    quiet_sec = 0.0
+                elif speaking_now is False and saw_speech:
+                    quiet_sec += tick_sec
+                    if quiet_sec >= 1.0:
+                        self._ptt_partial_task = None
+                        await self.stop_ptt()
+                        return
 
                 if elapsed_since_stt < 1.0:
                     continue

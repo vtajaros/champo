@@ -221,16 +221,22 @@ class PipeWireRecorder(AudioCaptureBackend):
 
     def recent_rms(self, window_ms: int = 200) -> float | None:
         """Return normalized RMS [0.0..1.0] of the most recent ``window_ms`` of PCM."""
-        if self._proc is None or not self._buffer:
+        tail = self.recent_pcm(window_ms=window_ms)
+        if tail is None:
             return None
-        n_bytes = int(self._sample_rate * self._channels * _SAMPLE_WIDTH_BYTES * (window_ms / 1000))
-        n_bytes = max(2, n_bytes - (n_bytes % 2))
-        tail = bytes(self._buffer[-n_bytes:])
         count = len(tail) // 2
         if count <= 0:
             return 0.0
         samples = struct.unpack(f"<{count}h", tail)
         return math.sqrt(sum(s * s for s in samples) / count) / 32768.0
+
+    def recent_pcm(self, window_ms: int = 200) -> bytes | None:
+        """Return the most recent ``window_ms`` of raw s16le PCM bytes."""
+        if self._proc is None or not self._buffer:
+            return None
+        n_bytes = int(self._sample_rate * self._channels * _SAMPLE_WIDTH_BYTES * (window_ms / 1000))
+        n_bytes = max(2, n_bytes - (n_bytes % 2))
+        return bytes(self._buffer[-n_bytes:])
 
     async def _read_loop(self) -> None:
         proc = self._proc

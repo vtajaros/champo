@@ -16,6 +16,7 @@ from typing import Any
 
 from champo.config import ChampoConfig
 from champo.voice.capture import pcm16_to_wav, resolve_internal_mic_source
+from champo.voice.vad import SileroVAD
 
 logger = logging.getLogger("champo.wake")
 
@@ -115,7 +116,12 @@ class WakeUtteranceCapture:
         self._saw_speech = False
         self._silence_frames = 0
 
-    def feed(self, pcm_bytes: bytes) -> tuple[bool, bytes | None, int]:
+    def feed(
+        self,
+        pcm_bytes: bytes,
+        *,
+        is_speech_override: bool | None = None,
+    ) -> tuple[bool, bytes | None, int]:
         """Feed one 32ms s16le frame.
 
         Returns ``(done, wav_bytes_or_none, duration_ms)``.
@@ -126,9 +132,13 @@ class WakeUtteranceCapture:
             return False, None, 0
 
         self._buffer.extend(pcm_bytes)
-        rms = frame_rms(pcm_bytes)
+        speaking = (
+            is_speech_override
+            if is_speech_override is not None
+            else (frame_rms(pcm_bytes) >= self._speech_threshold)
+        )
 
-        if rms >= self._speech_threshold:
+        if speaking:
             self._saw_speech = True
             self._silence_frames = 0
         elif self._saw_speech:
@@ -262,7 +272,14 @@ class WakeDaemon:
 
         spotter = await asyncio.to_thread(self._build_spotter)
         stream = spotter.create_stream()
-        capture = WakeUtteranceCapture(speech_threshold=self._vad_threshold)
+        silero = SileroVAD(threshold=0.5, min_silence_sec=1.0)
+        use_silero = silero.is_available()
+        if use_silero:
+            logger.info("Wake listener using neural Silero VAD (ignores fan/room noise).")
+        capture = WakeUtteranceCapture(
+            speech_threshold=self._vad_threshold,
+            silence_end_ms=1000,
+        )
         capturing = False
 
         target: str | None = None
@@ -296,13 +313,19 @@ class WakeDaemon:
                 if not capturing and self._remote_state in ("SPEAKING", "PROCESSING", "EXECUTING"):
                     kws_buf.clear()
                     kws_active_frames = 0
+                    if use_silero:
+                        silero.reset()
                     continue
 
+                speech_now: bool | None = silero.is_speech(raw) if use_silero else None
+
                 if capturing:
-                    done, wav_bytes, duration_ms = capture.feed(raw)
+                    done, wav_bytes, duration_ms = capture.feed(raw, is_speech_override=speech_now)
                     if done:
                         capturing = False
                         spotter.reset_stream(stream)
+                        if use_silero:
+                            silero.reset()
                         kws_buf.clear()
                         kws_active_frames = 0
                         if wav_bytes is not None:
@@ -315,9 +338,14 @@ class WakeDaemon:
                             await self._send_op("chat.cancel", {})
                     continue
 
-                # Energy gate: only run ONNX KWS when sound is present (+ ~1.2s hangover)
-                if frame_rms(raw) >= max(0.008, self._vad_threshold * 0.6):
-                    kws_active_frames = 40
+                # Neural Silero VAD gate (or RMS fallback): skip ONNX KWS during room/fan noise
+                is_active_sound = (
+                    speech_now
+                    if speech_now is not None
+                    else (frame_rms(raw) >= max(0.008, self._vad_threshold * 0.6))
+                )
+                if is_active_sound:
+                    kws_active_frames = 35
                 elif kws_active_frames > 0:
                     kws_active_frames -= 1
                 else:
