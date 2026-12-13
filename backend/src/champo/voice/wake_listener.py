@@ -292,11 +292,17 @@ class WakeDaemon:
     async def _audio_loop(self) -> None:
         import numpy as np
 
-        spotter = await asyncio.to_thread(self._build_spotter)
-        stream = spotter.create_stream()
+        spotter: Any = None
+        stream: Any = None
         voiceprint = VoiceprintMatcher()
         if voiceprint.is_ready():
-            logger.info("Wake listener using enrolled 3-sample personal voiceprint matcher.")
+            logger.info(
+                "Wake listener using enrolled personal voiceprint "
+                "(skipping sherpa-onnx to save RAM)."
+            )
+        else:
+            spotter = await asyncio.to_thread(self._build_spotter)
+            stream = spotter.create_stream()
         silero = SileroVAD(threshold=0.5, min_silence_sec=0.25)
         use_silero = silero.is_available()
         if use_silero:
@@ -391,7 +397,8 @@ class WakeDaemon:
                         capturing = False
                         partial_frame_tick = 0
                         last_partial_len = 0
-                        spotter.reset_stream(stream)
+                        if spotter is not None and stream is not None:
+                            spotter.reset_stream(stream)
                         if use_silero:
                             silero.reset()
                         kws_buf.clear()
@@ -477,6 +484,10 @@ class WakeDaemon:
                     continue
                 chunk_bytes = bytes(kws_buf)
                 kws_buf.clear()
+
+                if spotter is None or stream is None:
+                    spotter = await asyncio.to_thread(self._build_spotter)
+                    stream = spotter.create_stream()
 
                 samples = np.frombuffer(chunk_bytes, dtype="<i2").astype(np.float32) / 32768.0
                 stream.accept_waveform(SAMPLE_RATE, samples)

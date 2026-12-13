@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ctypes
+import gc
 import json
 import logging
 import shutil
@@ -218,6 +220,7 @@ class KokoroTTSEngine(BaseTTSEngine):
         voice: str = DEFAULT_KOKORO_VOICE,
         speed: float = DEFAULT_KOKORO_SPEED,
         lang: str = "en-us",
+        idle_unload_sec: float = 300.0,
         player_binary: str | None = None,
         process_factory: ProcessFactory | None = None,
     ) -> None:
@@ -225,9 +228,11 @@ class KokoroTTSEngine(BaseTTSEngine):
         self._voice = voice
         self._speed = speed
         self._lang = lang
+        self._idle_unload_sec = idle_unload_sec
         self._player_binary = player_binary
         self._process_factory = process_factory
         self._kokoro: Any | None = None
+        self._unload_task: asyncio.Task[None] | None = None
         self._active_player: Any | None = None
         self._stop_requested: bool = False
 
@@ -278,6 +283,25 @@ class KokoroTTSEngine(BaseTTSEngine):
         except Exception as exc:
             logger.warning("Kokoro TTS warmup failed: %s", exc)
 
+    def _schedule_idle_unload(self) -> None:
+        """Unload Kokoro ONNX weights after idle_unload_sec of silence to keep idle RAM low."""
+        if self._idle_unload_sec <= 0:
+            return
+        if self._unload_task is not None and not self._unload_task.done():
+            self._unload_task.cancel()
+
+        async def _unload_later() -> None:
+            await asyncio.sleep(self._idle_unload_sec)
+            if self._kokoro is not None:
+                self._kokoro = None
+                gc.collect()
+                with contextlib.suppress(Exception):
+                    ctypes.CDLL("libc.so.6").malloc_trim(0)
+                logger.info("Unloaded idle Kokoro TTS model to free RAM.")
+
+        with contextlib.suppress(RuntimeError):
+            self._unload_task = asyncio.create_task(_unload_later())
+
     async def synthesize_pcm(self, text: str) -> bytes:
         """Synthesize ``text`` to raw 24kHz mono s16le PCM bytes without opening a player."""
         cleaned = text.strip()
@@ -293,6 +317,7 @@ class KokoroTTSEngine(BaseTTSEngine):
             speed=self._speed,
             lang=self._lang,
         )
+        self._schedule_idle_unload()
         return bytes((np.clip(samples, -1.0, 1.0) * 32767.0).astype("<i2").tobytes())
 
     async def open_stream_player(self) -> Any:
