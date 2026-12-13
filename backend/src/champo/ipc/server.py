@@ -40,6 +40,7 @@ from champo.ipc.protocol import (
     VoicePttStopRequest,
     VoiceSetRequest,
     VoiceSpeechEndRequest,
+    VoiceSpeechPartialRequest,
     VoiceWakeRequest,
     encode_ndjson,
     make_chat_chunk,
@@ -515,6 +516,16 @@ class ChampoIPCServer(OrchestratorEventSink):
                 data = await self._orchestrator.handle_voice_speech_end(
                     audio_wav_b64=request.audio_wav_b64,
                     duration_ms=request.duration_ms,
+                )
+                self._send_to_client(
+                    conn,
+                    make_response(request.req_id, ok=True, data=data),
+                )
+                return
+
+            if isinstance(request, VoiceSpeechPartialRequest):
+                data = await self._orchestrator.handle_voice_speech_partial(
+                    audio_wav_b64=request.audio_wav_b64,
                 )
                 self._send_to_client(
                     conn,

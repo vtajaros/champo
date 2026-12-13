@@ -888,6 +888,28 @@ class Orchestrator:
             "session_id": None,
         }
 
+    async def handle_voice_speech_partial(self, *, audio_wav_b64: str) -> dict[str, Any]:
+        """Transcribe an interim hands-free audio snapshot and broadcast live dictation."""
+        vc = self._require_voice_controller()
+        if self._fsm.state is not AssistantState.LISTENING:
+            return {"text": ""}
+        try:
+            wav_bytes = base64.b64decode(audio_wav_b64, validate=True)
+        except (ValueError, binascii.Error):
+            return {"text": ""}
+        if not wav_bytes:
+            return {"text": ""}
+        try:
+            result = await vc.stt_manager.transcribe(wav_bytes)
+        except Exception:
+            return {"text": ""}
+        cleaned = result.text.strip()
+        if cleaned and self._fsm.state is AssistantState.LISTENING:
+            cb = getattr(self._event_sink, "on_voice_partial", None)
+            if cb is not None:
+                await cb(cleaned, result.engine)
+        return {"text": cleaned}
+
     async def enroll_wake_sample(self, sample_index: int) -> dict[str, Any]:
         """Record a 2.2s 'Hey Champo' sample (1..5) for personal voiceprint matching."""
         from champo.voice.voiceprint import VoiceprintMatcher

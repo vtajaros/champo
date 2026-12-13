@@ -179,6 +179,13 @@ class SessionDeleteRequest(_BaseClientRequest):
     session_id: str
 
 
+class VoiceSpeechPartialRequest(_BaseClientRequest):
+    """Interim base64-encoded WAV snapshot from wake listener for live dictation."""
+
+    op: Literal["voice.speech_partial"]
+    audio_wav_b64: str
+
+
 class VoiceEnrollSampleRequest(_BaseClientRequest):
     """Record 1 of 5 personal 'Hey Champo' wake-word voiceprint samples."""
 
@@ -205,6 +212,7 @@ ClientRequest = Annotated[
     | VoicePttStopRequest
     | VoiceWakeRequest
     | VoiceSpeechEndRequest
+    | VoiceSpeechPartialRequest
     | VoiceSetRequest
     | TtsStopRequest
     | VoiceEnrollSampleRequest

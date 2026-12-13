@@ -118,6 +118,12 @@ class WakeUtteranceCapture:
         self._saw_speech = False
         self._silence_frames = 0
 
+    def snapshot_wav(self) -> bytes | None:
+        """Return an interim WAV snapshot if speech has started and enough audio exists."""
+        if not self._saw_speech or len(self._buffer) < 12_800:
+            return None
+        return pcm16_to_wav(bytes(self._buffer), sample_rate=SAMPLE_RATE, channels=1)
+
     def feed(
         self,
         pcm_bytes: bytes,
@@ -306,6 +312,9 @@ class WakeDaemon:
         )
         active_capture = capture
         capturing = False
+        partial_frame_tick = 0
+        last_partial_len = 0
+        partial_task: asyncio.Task[bool] | None = None
         vp_speech_buf = bytearray()
         vp_in_speech = False
         vp_quiet_frames = 0
@@ -380,6 +389,8 @@ class WakeDaemon:
                     )
                     if done:
                         capturing = False
+                        partial_frame_tick = 0
+                        last_partial_len = 0
                         spotter.reset_stream(stream)
                         if use_silero:
                             silero.reset()
@@ -395,6 +406,23 @@ class WakeDaemon:
                         else:
                             self._awaiting_followup = False
                             await self._send_op("chat.cancel", {})
+                    else:
+                        partial_frame_tick += 1
+                        if (
+                            partial_frame_tick >= 28
+                            and (partial_task is None or partial_task.done())
+                        ):
+                            partial_frame_tick = 0
+                            snap = active_capture.snapshot_wav()
+                            if snap is not None and len(snap) > last_partial_len + 9_600:
+                                last_partial_len = len(snap)
+                                snap_b64 = base64.b64encode(snap).decode("ascii")
+                                partial_task = asyncio.create_task(
+                                    self._send_op(
+                                        "voice.speech_partial",
+                                        {"audio_wav_b64": snap_b64},
+                                    )
+                                )
                     continue
 
                 # Personal 3-sample voiceprint mode (preferred when enrolled!)
