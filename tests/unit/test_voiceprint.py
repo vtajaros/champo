@@ -227,3 +227,16 @@ async def test_get_weather_tool_reads_quickshell_cache(tmp_path: Path) -> None:
     assert "Imus, Cavite, Philippines" in res.content
     assert "32.3°C" in res.content
     assert "Today: 26.1–32.4°C" in res.content
+
+
+def test_strip_markdown_never_leaves_stray_asterisks() -> None:
+    from champo.voice.sentence_buffer import strip_markdown_for_speech
+
+    raw = (
+        "* **Tether:** Full control over timers.\n"
+        "* **Weather & Calendar:** Real-time **local** weather."
+    )
+    cleaned = strip_markdown_for_speech(raw)
+    assert "*" not in cleaned
+    assert "Tether: Full control over timers." in cleaned
+    assert "Weather & Calendar: Real-time local weather." in cleaned

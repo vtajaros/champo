@@ -49,11 +49,12 @@ def strip_markdown_for_speech(text: str) -> str:
     cleaned = cleaned.replace("|", ", ")
     cleaned = _INLINE_CODE_RE.sub(r"\1", cleaned)
     cleaned = _HEADING_RE.sub("", cleaned)
+    cleaned = re.sub(r"(?m)^\s*[-*•◦]\s+", "", cleaned)
     # Apply emphasis stripping twice to handle nested formatting like **_text_**.
     for _ in range(2):
         cleaned = _BOLD_ITALIC_STAR_RE.sub(r"\1", cleaned)
         cleaned = _BOLD_ITALIC_UNDER_RE.sub(r"\1", cleaned)
-    cleaned = cleaned.replace("`", "")
+    cleaned = cleaned.replace("*", "").replace("`", "").replace("~", "")
     # Speak pawprints/cat emojis as "meow" and silently strip all other emojis/symbols
     cleaned = re.sub(r"[🐾🐱🐈]+", " meow ", cleaned)
     cleaned = re.sub(
