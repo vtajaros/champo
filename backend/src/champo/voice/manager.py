@@ -37,6 +37,8 @@ class VoiceController:
         ducking_enabled: bool = True,
         duck_factor: float = 0.25,
         on_speaking_changed: SpeakingCallback | None = None,
+        coalesce_max_chars: int = 0,
+        coalesce_window_sec: float = 0.15,
     ) -> None:
         self._recorder = recorder
         self._stt_manager = stt_manager
@@ -46,6 +48,8 @@ class VoiceController:
         self.ducking_enabled = ducking_enabled
         self._duck_factor = duck_factor
         self._on_speaking_changed = on_speaking_changed
+        self._coalesce_max_chars = max(0, coalesce_max_chars)
+        self._coalesce_window_sec = max(0.0, coalesce_window_sec)
 
         self._listening: bool = False
         self._speaking: bool = False
@@ -202,6 +206,32 @@ class VoiceController:
         except Exception as exc:
             logger.warning("on_speaking_changed callback raised: %s", exc)
 
+    async def _coalesce_queued(self, first: str) -> tuple[str, bool]:
+        """Coalesce queued sentences into one smooth chunk to avoid TTS gaps across periods."""
+        if self._coalesce_max_chars <= 0:
+            return first, False
+
+        parts = [first]
+        total = len(first)
+        saw_sentinel = False
+
+        # Brief micro-window for short opening sentences so fast LLM streams arrive together.
+        if total < 140 and self._coalesce_window_sec > 0 and self._speech_queue.empty():
+            await asyncio.sleep(self._coalesce_window_sec)
+
+        while total < self._coalesce_max_chars:
+            try:
+                nxt = self._speech_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            if nxt is None:
+                saw_sentinel = True
+                break
+            parts.append(nxt)
+            total += len(nxt) + 1
+
+        return " ".join(parts), saw_sentinel
+
     async def _speaker_loop(self) -> None:
         ducked = False
         try:
@@ -209,13 +239,16 @@ class VoiceController:
                 item = await self._speech_queue.get()
                 if item is None:
                     break
+                chunk, saw_sentinel = await self._coalesce_queued(item)
                 if not self._speaking:
                     self._speaking = True
                     if self.ducking_enabled:
                         await self._ducker.duck(self._duck_factor)
                         ducked = True
-                await self._emit_speaking_changed(True, item)
-                await self._tts_engine.speak_sentence(item)
+                await self._emit_speaking_changed(True, chunk)
+                await self._tts_engine.speak_sentence(chunk)
+                if saw_sentinel:
+                    break
         except asyncio.CancelledError:
             raise
         except Exception as exc:

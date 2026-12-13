@@ -90,6 +90,8 @@ def build_runtime(
         ducker=PipeWireDucker(),
         tts_enabled=cfg.tts_enabled,
         ducking_enabled=cfg.ducking_enabled,
+        coalesce_max_chars=450,
+        coalesce_window_sec=0.15,
     )
 
     orchestrator = Orchestrator(
