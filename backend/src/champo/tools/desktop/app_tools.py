@@ -146,6 +146,7 @@ class LaunchAppTool(BaseTool):
         if not query:
             return None
         query_no_ext = query[:-8] if query.endswith(".desktop") else query
+        query_short = query_no_ext.rsplit(".", 1)[-1] if "." in query_no_ext else query_no_ext
 
         for directory in self._desktop_dirs:
             if not directory.is_dir():
@@ -162,9 +163,9 @@ class LaunchAppTool(BaseTool):
                 display_name, hidden = _parse_desktop_entry(entry)
                 if hidden:
                     continue
-                if query_no_ext == stem:
+                if query_no_ext == stem or query_short == stem:
                     return desktop_id
-                if display_name is not None and display_name.lower() == query:
+                if display_name is not None and display_name.lower() in (query, query_short):
                     return desktop_id
         return None
 
@@ -280,7 +281,8 @@ class WebSearchTool(BaseTool):
     name = "web_search"
     description = (
         "Search the web (Google, DuckDuckGo, YouTube, ArchWiki, GitHub) or open an "
-        "http/https URL in a new Firefox tab."
+        "http/https URL directly in Firefox (no need to call launch_app first). "
+        "Pass 'workspace' (1..99) to open on a specific Hyprland workspace."
     )
     tier = PermissionTier.REVERSIBLE
     args_model = WebSearchArgs

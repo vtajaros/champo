@@ -70,7 +70,9 @@ ColumnLayout {
             text: !client.connected ? "Offline" : client.state.toLowerCase()
             color: theme.muted
             font.family: theme.fontFamily
-            font.pixelSize: Math.max(11, theme.fontSize - 2)
+            font.pixelSize: Math.max(10, theme.fontSize - 2)
+            elide: Text.ElideRight
+            Layout.maximumWidth: 74
         }
 
         Item { Layout.fillWidth: true }
@@ -78,7 +80,7 @@ ColumnLayout {
         // Enroll 'Hey Champo' 3x voice button
         Rectangle {
             Layout.preferredHeight: 24
-            implicitWidth: enrollLbl.implicitWidth + 12
+            implicitWidth: enrollLbl.implicitWidth + 10
             radius: 6
             color: voiceEnrollCard.open ? theme.alpha(theme.accent, 0.18) : theme.alpha(theme.surface, 0.9)
             border.width: 1
@@ -135,7 +137,7 @@ ColumnLayout {
         // TTS mute/unmute toggle pill
         Rectangle {
             Layout.preferredHeight: 24
-            implicitWidth: ttsToggleLabel.implicitWidth + 14
+            implicitWidth: ttsToggleLabel.implicitWidth + 10
             radius: 6
             color: client.ttsEnabled ? theme.alpha(theme.accent, 0.16) : theme.alpha(theme.surface, 0.9)
             border.width: 1
@@ -145,7 +147,7 @@ ColumnLayout {
             Text {
                 id: ttsToggleLabel
                 anchors.centerIn: parent
-                text: client.speaking ? "Stop TTS" : (client.ttsEnabled ? "Voice: On" : "Voice: Off")
+                text: client.speaking ? "Stop" : (client.ttsEnabled ? "Voice" : "Muted")
                 color: client.speaking ? theme.warning : (client.ttsEnabled ? theme.fg : theme.muted)
                 font.family: theme.fontFamily
                 font.pixelSize: Math.max(10, theme.fontSize - 2)
@@ -164,7 +166,7 @@ ColumnLayout {
 
         Rectangle {
             Layout.preferredHeight: 24
-            implicitWidth: newChatLabel.implicitWidth + 14
+            implicitWidth: newChatLabel.implicitWidth + 10
             radius: 6
             color: theme.alpha(theme.surface, 0.9)
             border.width: 1
@@ -174,7 +176,7 @@ ColumnLayout {
             Text {
                 id: newChatLabel
                 anchors.centerIn: parent
-                text: "New chat"
+                text: "New"
                 color: theme.muted
                 font.family: theme.fontFamily
                 font.pixelSize: Math.max(10, theme.fontSize - 2)
