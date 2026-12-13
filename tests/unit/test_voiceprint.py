@@ -240,3 +240,97 @@ def test_strip_markdown_never_leaves_stray_asterisks() -> None:
     assert "*" not in cleaned
     assert "Tether: Full control over timers." in cleaned
     assert "Weather & Calendar: Real-time local weather." in cleaned
+
+
+async def test_stream_with_fallback_cascades_to_ollama_when_cloud_rate_limited() -> None:
+    from collections.abc import AsyncIterator
+    from typing import Any
+
+    from champo.core.errors import ErrorCode, ProviderError
+    from champo.core.models import (
+        Message,
+        ModelSpec,
+        Role,
+        StreamEvent,
+        TextDeltaEvent,
+        TurnCompleteEvent,
+        Usage,
+    )
+    from champo.providers.base import BaseAIProvider, ProviderCapabilities
+    from champo.providers.manager import ProviderManager
+    from champo.providers.router import RouteDecision
+    from champo.security.secrets import SecretStore
+
+    class _FailingProvider(BaseAIProvider):
+        capabilities = ProviderCapabilities()
+
+        def __init__(self, pid: str) -> None:
+            self.provider_id = pid
+            self.label = pid
+            self.default_model = f"{pid}-m"
+
+        def model_specs(self) -> list[ModelSpec]:
+            return [ModelSpec(id=self.default_model)]
+
+        async def close(self) -> None:
+            return None
+
+        async def stream_turn(self, **_kwargs: Any) -> AsyncIterator[StreamEvent]:
+            raise ProviderError(
+                ErrorCode.RATE_LIMIT,
+                f"{self.provider_id} busy",
+                provider=self.provider_id,
+                retryable=True,
+            )
+            yield TextDeltaEvent(delta="")
+
+    class _LocalOllama(BaseAIProvider):
+        provider_id = "ollama"
+        label = "Ollama"
+        default_model = "qwen3:4b"
+        capabilities = ProviderCapabilities()
+
+        def model_specs(self) -> list[ModelSpec]:
+            return [ModelSpec(id="qwen3:4b")]
+
+        async def close(self) -> None:
+            return None
+
+        async def is_reachable(self) -> bool:
+            return True
+
+        async def stream_turn(self, **_kwargs: Any) -> AsyncIterator[StreamEvent]:
+            yield TextDeltaEvent(delta="Local Ollama reply!")
+            yield TurnCompleteEvent(finish_reason="stop", usage=Usage())
+
+    mgr = ProviderManager(
+        providers={
+            "groq": _FailingProvider("groq"),
+            "gemini": _FailingProvider("gemini"),
+            "ollama": _LocalOllama(),
+        },
+        secret_store=SecretStore(keyring_get=lambda _s, _u: None),
+        fallback_enabled=True,
+    )
+    msg = Message(id="m1", session_id="s1", role=Role.USER, content="hi", created_at_ms=1)
+    route = RouteDecision(
+        provider_id="groq",
+        model="groq-m",
+        fallback_provider_id="gemini",
+        fallback_model="gemini-m",
+        reason="test",
+    )
+    envelopes = [
+        env
+        async for env in mgr.stream_with_fallback(
+            messages=[msg],
+            current_turn_message=msg,
+            system_prompt="sys",
+            tools=[],
+            route=route,
+            allow_history_on_fallback=True,
+        )
+    ]
+    assert envelopes[0].provider_id == "ollama"
+    assert envelopes[0].model == "qwen3:4b"
+    assert envelopes[0].fallback_used is True

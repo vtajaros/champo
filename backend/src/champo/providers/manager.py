@@ -316,49 +316,75 @@ class ProviderManager:
                 )
             return
         except ProviderError as primary_err:
-            can_fallback = (
-                not emitted_content_or_tool
-                and primary_err.retryable
-                and route.fallback_provider_id is not None
-                and route.fallback_model is not None
-                and route.fallback_provider_id in self.providers
-            )
-            if not can_fallback:
+            if emitted_content_or_tool or not primary_err.retryable:
                 raise
 
-            fallback_id = route.fallback_provider_id
-            fallback_model = route.fallback_model
-            assert fallback_id is not None and fallback_model is not None
-
-            fallback_provider = self.get_provider(fallback_id)
-            if allow_history_on_fallback:
-                fb_messages = [m.without_foreign_metadata(fallback_id) for m in messages]
-                context_isolated = False
-            else:
-                fb_messages = [current_turn_message.without_foreign_metadata(fallback_id)]
-                context_isolated = True
-
-            fb_options = self._sanitize_options_for_target(
-                fallback_provider, fallback_model, options
-            )
-
-            async for fb_event in fallback_provider.stream_turn(
-                messages=fb_messages,
-                system_prompt=system_prompt,
-                model=fallback_model,
-                tools=tools,
-                options=fb_options,
+            candidates: list[tuple[str, str]] = []
+            if (
+                route.fallback_provider_id is not None
+                and route.fallback_model is not None
+                and route.fallback_provider_id in self.providers
             ):
-                if isinstance(fb_event, TurnCompleteEvent):
-                    self.record_usage(fb_event.usage, provider_id=fallback_id)
-                yield StreamChunkEnvelope(
-                    event=fb_event,
-                    provider_id=fallback_id,
-                    model=fallback_model,
-                    fallback_used=True,
-                    context_isolated=context_isolated,
-                    fallback_error=primary_err,
+                candidates.append((route.fallback_provider_id, route.fallback_model))
+
+            # 3rd-tier local offline fallback: if both cloud providers are busy/rate-limited,
+            # fall back to local Ollama whenever it is registered and reachable.
+            ollama_prov = self.providers.get("ollama")
+            if (
+                self.fallback_enabled
+                and ollama_prov is not None
+                and route.provider_id != "ollama"
+                and all(cid != "ollama" for cid, _ in candidates)
+                and (
+                    not isinstance(ollama_prov, _ReachableProvider)
+                    or await ollama_prov.is_reachable()
                 )
+            ):
+                candidates.append(("ollama", ollama_prov.default_model))
+
+            if not candidates:
+                raise
+
+            last_err: ProviderError = primary_err
+            for fallback_id, fallback_model in candidates:
+                fallback_provider = self.get_provider(fallback_id)
+                if allow_history_on_fallback:
+                    fb_messages = [m.without_foreign_metadata(fallback_id) for m in messages]
+                    context_isolated = False
+                else:
+                    fb_messages = [current_turn_message.without_foreign_metadata(fallback_id)]
+                    context_isolated = True
+
+                fb_options = self._sanitize_options_for_target(
+                    fallback_provider, fallback_model, options
+                )
+                fb_emitted = False
+                try:
+                    async for fb_event in fallback_provider.stream_turn(
+                        messages=fb_messages,
+                        system_prompt=system_prompt,
+                        model=fallback_model,
+                        tools=tools,
+                        options=fb_options,
+                    ):
+                        if isinstance(fb_event, (TextDeltaEvent, ToolCallEvent)):
+                            fb_emitted = True
+                        if isinstance(fb_event, TurnCompleteEvent):
+                            self.record_usage(fb_event.usage, provider_id=fallback_id)
+                        yield StreamChunkEnvelope(
+                            event=fb_event,
+                            provider_id=fallback_id,
+                            model=fallback_model,
+                            fallback_used=True,
+                            context_isolated=context_isolated,
+                            fallback_error=last_err,
+                        )
+                    return
+                except ProviderError as fb_err:
+                    if fb_emitted or not fb_err.retryable:
+                        raise
+                    last_err = fb_err
+            raise last_err from primary_err
 
     async def close(self) -> None:
         """Close all registered provider adapters."""
