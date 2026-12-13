@@ -17,6 +17,7 @@ from pydantic_settings import (
 )
 
 from champo.core.models import ContextTransferPolicy, RoutingMode, ThinkingLevel
+from champo.tools.mcp_client import MCPServerConfig
 from champo.voice.base import STTMode
 
 _PENDING_TOML_DATA: ContextVar[dict[str, Any] | None] = ContextVar(
@@ -36,6 +37,16 @@ def _default_socket_path() -> Path:
 def _default_db_path() -> Path:
     """Resolve default persistent SQLite memory database path."""
     return Path.home() / ".local" / "share" / "champo" / "champo.db"
+
+
+def _default_knowledge_db_path() -> Path:
+    """Resolve default persistent SQLite knowledge/RAG database path."""
+    return Path.home() / ".local" / "share" / "champo" / "knowledge.db"
+
+
+def _default_knowledge_dirs() -> list[Path]:
+    """Resolve default local Markdown/Obsidian vault directories."""
+    return [Path.home() / "Shared" / "Obsidian Vault"]
 
 
 class _TomlDictSettingsSource(PydanticBaseSettingsSource):
@@ -67,6 +78,8 @@ class ChampoConfig(BaseSettings):
     default_provider: str = "groq"
     default_groq_model: str = "openai/gpt-oss-20b"
     default_gemini_model: str = "gemini-3.5-flash-lite"
+    ollama_base_url: str = "http://127.0.0.1:11434"
+    default_ollama_model: str = "qwen3:8b"
     routing_mode: RoutingMode = RoutingMode.MANUAL
     fallback_enabled: bool = True
     context_transfer_policy: ContextTransferPolicy = ContextTransferPolicy.ASK
@@ -76,6 +89,9 @@ class ChampoConfig(BaseSettings):
     max_tool_rounds: int = 6
     socket_path: Path = Field(default_factory=_default_socket_path)
     db_path: Path = Field(default_factory=_default_db_path)
+    knowledge_db_path: Path = Field(default_factory=_default_knowledge_db_path)
+    knowledge_dirs: list[Path] = Field(default_factory=_default_knowledge_dirs)
+    mcp_servers: list[MCPServerConfig] = Field(default_factory=list)
     tts_enabled: bool = True
     sfx_enabled: bool = True
     audio_input_target: str = "auto_internal"

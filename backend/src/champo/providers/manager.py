@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from champo.core.errors import ChampoError, ErrorCode, ProviderError
 from champo.core.models import (
@@ -26,6 +26,13 @@ from champo.security.secrets import SecretStore
 
 ContextTransferAction = Literal["proceed_carry", "proceed_isolated", "ask_user"]
 TransferDecision = Literal["carry_over", "isolated"]
+
+
+@runtime_checkable
+class _ReachableProvider(Protocol):
+    """Optional reachability probe interface for keyless local providers like Ollama."""
+
+    async def is_reachable(self) -> bool: ...
 
 
 @dataclass(frozen=True)
@@ -153,11 +160,15 @@ class ProviderManager:
         key_status = await self.secret_store.status_map(self.providers.keys())
         snapshot: list[dict[str, Any]] = []
         for provider in self.providers.values():
+            if provider.provider_id == "ollama" and isinstance(provider, _ReachableProvider):
+                has_key = bool(await provider.is_reachable())
+            else:
+                has_key = bool(key_status.get(provider.provider_id, False))
             snapshot.append(
                 {
                     "id": provider.provider_id,
                     "label": provider.label,
-                    "has_key": bool(key_status.get(provider.provider_id, False)),
+                    "has_key": has_key,
                     "default_model": provider.default_model,
                     "models": [
                         {

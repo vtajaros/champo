@@ -17,11 +17,14 @@ from champo.ipc.server import ChampoIPCServer
 from champo.providers.gemini_provider import GeminiProvider
 from champo.providers.groq_provider import GroqProvider
 from champo.providers.manager import ProviderManager
+from champo.providers.ollama_provider import OllamaProvider
 from champo.security.secrets import SecretStore
 from champo.storage.sqlite_store import SqliteMemoryStore
 from champo.tools.builtin import register_builtin_tools
 from champo.tools.desktop import register_desktop_tools
+from champo.tools.mcp_client import MCPManager
 from champo.tools.memory_tools import register_memory_tools
+from champo.tools.rag_tools import LocalKnowledgeIndex, register_rag_tools
 from champo.tools.registry import ConfirmationGate, ToolRegistry
 from champo.voice import (
     FallbackTTSEngine,
@@ -39,25 +42,38 @@ from champo.voice import (
 logger = logging.getLogger("champo.daemon")
 
 
-def build_runtime(
+def _build_runtime_components(
     config: ChampoConfig | None = None,
-) -> tuple[Orchestrator, ChampoIPCServer, ProviderManager]:
-    """Assemble the complete CHAMPO backend runtime and attach the IPC event sink."""
+) -> tuple[
+    Orchestrator,
+    ChampoIPCServer,
+    ProviderManager,
+    LocalKnowledgeIndex,
+    MCPManager,
+]:
+    """Assemble the complete CHAMPO backend runtime and lifecycle-managed resources."""
     cfg = config if config is not None else ChampoConfig.load()
     secret_store = SecretStore()
     groq_provider = GroqProvider(secret_store=secret_store)
     gemini_provider = GeminiProvider(secret_store=secret_store)
+    ollama_provider = OllamaProvider(
+        base_url=cfg.ollama_base_url,
+        default_model=cfg.default_ollama_model,
+    )
 
     active_model: str | None = None
     if cfg.default_provider == "groq":
         active_model = cfg.default_groq_model
     elif cfg.default_provider == "gemini":
         active_model = cfg.default_gemini_model
+    elif cfg.default_provider == "ollama":
+        active_model = cfg.default_ollama_model
 
     provider_manager = ProviderManager(
         providers={
             "groq": groq_provider,
             "gemini": gemini_provider,
+            "ollama": ollama_provider,
         },
         secret_store=secret_store,
         active_provider=cfg.default_provider,
@@ -69,10 +85,13 @@ def build_runtime(
     )
 
     session_store = SqliteMemoryStore(db_path=cfg.db_path)
+    knowledge_index = LocalKnowledgeIndex(db_path=cfg.knowledge_db_path)
+    mcp_manager = MCPManager(cfg.mcp_servers)
     tool_registry = ToolRegistry()
     register_builtin_tools(tool_registry)
     register_desktop_tools(tool_registry)
     register_memory_tools(tool_registry, session_store)
+    register_rag_tools(tool_registry, knowledge_index, cfg.knowledge_dirs)
     confirmation_gate = ConfirmationGate()
     fsm = AssistantFSM()
 
@@ -116,12 +135,22 @@ def build_runtime(
         socket_path=cfg.socket_path,
     )
     orchestrator.set_event_sink(server)
+    return orchestrator, server, provider_manager, knowledge_index, mcp_manager
+
+
+def build_runtime(
+    config: ChampoConfig | None = None,
+) -> tuple[Orchestrator, ChampoIPCServer, ProviderManager]:
+    """Assemble the complete CHAMPO backend runtime and attach the IPC event sink."""
+    orchestrator, server, provider_manager, _, _ = _build_runtime_components(config)
     return orchestrator, server, provider_manager
 
 
 async def run_daemon(config: ChampoConfig | None = None) -> None:
     """Start the CHAMPO Unix socket daemon and serve until SIGINT/SIGTERM."""
-    orchestrator, server, provider_manager = build_runtime(config)
+    orchestrator, server, provider_manager, knowledge_index, mcp_manager = (
+        _build_runtime_components(config)
+    )
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
 
@@ -138,6 +167,8 @@ async def run_daemon(config: ChampoConfig | None = None) -> None:
 
     if isinstance(orchestrator.session_store, SqliteMemoryStore):
         await orchestrator.session_store.initialize()
+    await knowledge_index.initialize()
+    await mcp_manager.start(orchestrator.tool_registry)
 
     await server.start()
     logger.info("CHAMPO daemon listening on %s", server.socket_path)
@@ -158,6 +189,8 @@ async def run_daemon(config: ChampoConfig | None = None) -> None:
             loop.remove_signal_handler(sig)
         logger.info("Shutting down CHAMPO daemon...")
         await server.stop()
+        await mcp_manager.close()
+        await knowledge_index.close()
         await provider_manager.close()
         if isinstance(orchestrator.session_store, SqliteMemoryStore):
             await orchestrator.session_store.close()
