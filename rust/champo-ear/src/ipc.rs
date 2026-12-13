@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Mirrors the backend FSM states from `docs/SOCKET_CONTRACT.md` §3.3.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,11 +80,26 @@ struct VoiceSpeechEnd {
     duration_ms: u64,
 }
 
+#[derive(Serialize)]
+struct VoiceSpeechPartial {
+    op: &'static str,
+    req_id: String,
+    audio_wav_b64: String,
+}
+
+#[derive(Serialize)]
+struct ChatCancel {
+    op: &'static str,
+    req_id: String,
+}
+
 /// Persistent NDJSON IPC client for `champo-ear`.
 /// Runs a background reader/reconnect thread that keeps `assistant_state` synchronized
 /// for echo-guard suppression while never subscribing to `chat.chunk`.
 pub struct EarIpcClient {
     assistant_state: Arc<Mutex<AssistantState>>,
+    awaiting_followup: Arc<AtomicBool>,
+    followup_ready_at: Arc<Mutex<Option<Instant>>>,
     writer: Arc<Mutex<Option<UnixStream>>>,
     shutdown: Arc<AtomicBool>,
     req_seq: AtomicU64,
@@ -94,27 +109,68 @@ pub struct EarIpcClient {
 impl EarIpcClient {
     pub fn start(socket_path: PathBuf) -> Self {
         let assistant_state = Arc::new(Mutex::new(AssistantState::Idle));
+        let awaiting_followup = Arc::new(AtomicBool::new(false));
+        let followup_ready_at = Arc::new(Mutex::new(None));
         let writer = Arc::new(Mutex::new(None));
         let shutdown = Arc::new(AtomicBool::new(false));
 
         let state_bg = Arc::clone(&assistant_state);
+        let awaiting_bg = Arc::clone(&awaiting_followup);
+        let followup_bg = Arc::clone(&followup_ready_at);
         let writer_bg = Arc::clone(&writer);
         let shutdown_bg = Arc::clone(&shutdown);
 
         let worker = thread::Builder::new()
             .name("champo-ear-ipc".to_string())
             .spawn(move || {
-                connection_loop(socket_path, state_bg, writer_bg, shutdown_bg);
+                connection_loop(
+                    socket_path,
+                    state_bg,
+                    awaiting_bg,
+                    followup_bg,
+                    writer_bg,
+                    shutdown_bg,
+                );
             })
             .expect("failed to spawn champo-ear-ipc thread");
 
         Self {
             assistant_state,
+            awaiting_followup,
+            followup_ready_at,
             writer,
             shutdown,
             req_seq: AtomicU64::new(0),
             worker: Some(worker),
         }
+    }
+
+    pub fn set_awaiting_followup(&self, val: bool) {
+        self.awaiting_followup.store(val, Ordering::SeqCst);
+        if !val {
+            *self
+                .followup_ready_at
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+
+    pub fn take_followup_ready(&self) -> bool {
+        if self.assistant_state() != AssistantState::Idle {
+            return false;
+        }
+        let mut guard = self
+            .followup_ready_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = *guard {
+            if Instant::now() >= at {
+                *guard = None;
+                self.awaiting_followup.store(false, Ordering::SeqCst);
+                return true;
+            }
+        }
+        false
     }
 
     pub fn assistant_state(&self) -> AssistantState {
@@ -180,6 +236,25 @@ impl EarIpcClient {
         self.send_serialized(&payload)
     }
 
+    /// Emits `voice.speech_partial` with an interim WAV snapshot for live dictation.
+    pub fn send_speech_partial(&self, wav_bytes: &[u8]) -> Result<(), String> {
+        let payload = VoiceSpeechPartial {
+            op: "voice.speech_partial",
+            req_id: self.next_req_id(),
+            audio_wav_b64: BASE64_STANDARD.encode(wav_bytes),
+        };
+        self.send_serialized(&payload)
+    }
+
+    /// Emits `chat.cancel` to cleanly close a timed-out listening/follow-up window.
+    pub fn send_cancel(&self) -> Result<(), String> {
+        let payload = ChatCancel {
+            op: "chat.cancel",
+            req_id: self.next_req_id(),
+        };
+        self.send_serialized(&payload)
+    }
+
     pub fn shutdown(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
     }
@@ -204,36 +279,57 @@ fn sleep_interruptible(duration: Duration, shutdown: &AtomicBool) {
     }
 }
 
-fn apply_server_event(frame: &Value, state_lock: &Mutex<AssistantState>) {
+fn apply_server_event(
+    frame: &Value,
+    state_lock: &Mutex<AssistantState>,
+    awaiting_followup: &AtomicBool,
+    followup_ready_at: &Mutex<Option<Instant>>,
+) {
     let Some(msg_type) = frame.get("type").and_then(Value::as_str) else {
         return;
     };
 
-    match msg_type {
-        "snapshot" | "state.changed" => {
-            if let Some(raw_state) = frame.get("state").and_then(Value::as_str) {
-                if let Some(parsed) = AssistantState::from_wire(raw_state) {
-                    *state_lock.lock().unwrap_or_else(|e| e.into_inner()) = parsed;
-                }
+    let new_state = match msg_type {
+        "snapshot" | "state.changed" => frame
+            .get("state")
+            .and_then(Value::as_str)
+            .and_then(AssistantState::from_wire),
+        "tts.speaking" => frame.get("speaking").and_then(Value::as_bool).map(|s| {
+            if s {
+                AssistantState::Speaking
+            } else {
+                AssistantState::Idle
             }
+        }),
+        _ => None,
+    };
+
+    if let Some(next) = new_state {
+        let mut guard = state_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = *guard;
+        *guard = next;
+        drop(guard);
+
+        if next == AssistantState::Speaking {
+            awaiting_followup.store(true, Ordering::SeqCst);
+            *followup_ready_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        } else if prev == AssistantState::Speaking
+            && next == AssistantState::Idle
+            && awaiting_followup.load(Ordering::SeqCst)
+        {
+            *followup_ready_at.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(Instant::now() + Duration::from_millis(250));
+        } else if matches!(next, AssistantState::Processing | AssistantState::Executing) {
+            *followup_ready_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
-        "tts.speaking" => {
-            if let Some(speaking) = frame.get("speaking").and_then(Value::as_bool) {
-                let mut guard = state_lock.lock().unwrap_or_else(|e| e.into_inner());
-                if speaking {
-                    *guard = AssistantState::Speaking;
-                } else if *guard == AssistantState::Speaking {
-                    *guard = AssistantState::Idle;
-                }
-            }
-        }
-        _ => {}
     }
 }
 
 fn connection_loop(
     socket_path: PathBuf,
     state_lock: Arc<Mutex<AssistantState>>,
+    awaiting_followup: Arc<AtomicBool>,
+    followup_ready_at: Arc<Mutex<Option<Instant>>>,
     writer_lock: Arc<Mutex<Option<UnixStream>>>,
     shutdown: Arc<AtomicBool>,
 ) {
@@ -291,7 +387,12 @@ fn connection_loop(
                                 continue;
                             }
                             if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-                                apply_server_event(&val, &state_lock);
+                                apply_server_event(
+                                    &val,
+                                    &state_lock,
+                                    &awaiting_followup,
+                                    &followup_ready_at,
+                                );
                             }
                         }
                         Err(e)
