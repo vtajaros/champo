@@ -262,6 +262,32 @@ async def test_launch_app_resolves_desktop_entries_and_rejects_arbitrary_command
     assert res3.ok is False
     assert len(runner.calls) == 2
 
+    # Launch on a specific Hyprland workspace switches workspace + dispatches exec rule
+    res4 = await tool.execute(
+        tool.args_model.model_validate({"app_name": "firefox web browser", "workspace": 2})
+    )
+    assert res4.ok is True
+    assert res4.metadata["workspace"] == 2
+    assert runner.calls[2][0] == ("hyprctl", "dispatch", "workspace", "2")
+    assert runner.calls[3][0] == (
+        "hyprctl",
+        "dispatch",
+        "exec",
+        "[workspace 2] gtk-launch org.mozilla.firefox.desktop",
+    )
+
+    # Silent workspace launch skips workspace switch and uses silent rule
+    res5 = await tool.execute(
+        tool.args_model.model_validate({"app_name": "kitty", "workspace": 4, "silent": True})
+    )
+    assert res5.ok is True
+    assert runner.calls[4][0] == (
+        "hyprctl",
+        "dispatch",
+        "exec",
+        "[workspace 4 silent] gtk-launch kitty.desktop",
+    )
+
 
 async def test_web_search_encodes_query_and_rejects_unsafe_schemes() -> None:
     runner = RecordingRunner()

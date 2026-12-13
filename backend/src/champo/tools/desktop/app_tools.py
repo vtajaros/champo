@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shlex
 from pathlib import Path
 from typing import Literal
 from urllib.parse import quote_plus, urlparse
@@ -69,6 +70,20 @@ class LaunchAppArgs(BaseModel):
         max_length=128,
         description="Application display name or .desktop ID stem (e.g. 'Firefox', 'kitty').",
     )
+    workspace: int | None = Field(
+        default=None,
+        ge=1,
+        le=99,
+        description=(
+            "Optional Hyprland workspace number to open the app on (e.g. 2 for Workspace 2)."
+        ),
+    )
+    silent: bool = Field(
+        default=False,
+        description=(
+            "When workspace is set, place the app on that workspace without switching focus."
+        ),
+    )
 
 
 class LaunchAppTool(BaseTool):
@@ -77,7 +92,8 @@ class LaunchAppTool(BaseTool):
     name = "launch_app"
     description = (
         "Launch an installed Linux desktop application by matching its .desktop entry "
-        "name or ID via gtk-launch."
+        "name or ID via gtk-launch. Pass 'workspace' (1..99) whenever the user asks "
+        "to open an app on a specific Hyprland workspace."
     )
     tier = PermissionTier.REVERSIBLE
     args_model = LaunchAppArgs
@@ -131,7 +147,22 @@ class LaunchAppTool(BaseTool):
             )
 
         try:
-            res = await self._runner(("gtk-launch", desktop_id), None, DEFAULT_TIMEOUT_SEC)
+            if parsed.workspace is not None:
+                if not parsed.silent:
+                    await self._runner(
+                        ("hyprctl", "dispatch", "workspace", str(parsed.workspace)),
+                        None,
+                        DEFAULT_TIMEOUT_SEC,
+                    )
+                rule = f"workspace {parsed.workspace}{' silent' if parsed.silent else ''}"
+                exec_arg = f"[{rule}] gtk-launch {shlex.quote(desktop_id)}"
+                res = await self._runner(
+                    ("hyprctl", "dispatch", "exec", exec_arg),
+                    None,
+                    DEFAULT_TIMEOUT_SEC,
+                )
+            else:
+                res = await self._runner(("gtk-launch", desktop_id), None, DEFAULT_TIMEOUT_SEC)
         except TimeoutError:
             return ToolResult(
                 call_id="",
@@ -148,12 +179,16 @@ class LaunchAppTool(BaseTool):
                 ok=False,
                 content=f"Failed to launch '{desktop_id}': {err}",
             )
+        ws_msg = f" on workspace {parsed.workspace}" if parsed.workspace is not None else ""
+        meta: dict[str, object] = {"desktop_id": desktop_id}
+        if parsed.workspace is not None:
+            meta["workspace"] = parsed.workspace
         return ToolResult(
             call_id="",
             name=self.name,
             ok=True,
-            content=f"Launched {desktop_id}.",
-            metadata={"desktop_id": desktop_id},
+            content=f"Launched {desktop_id}{ws_msg}.",
+            metadata=meta,
         )
 
 
