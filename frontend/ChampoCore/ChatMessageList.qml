@@ -74,7 +74,9 @@ Item {
             text: !client.connected
                 ? "Daemon offline. Start champo.service to connect."
                 : (!client.activeProviderHasKey
-                    ? ("No API key configured for " + client.activeProvider + ". Add it to your keyring or ~/.config/champo/secrets.env.")
+                    ? (client.activeProvider === "ollama"
+                        ? "Ollama isn't running locally (127.0.0.1:11434). Start ollama and pull a model (e.g. ollama pull qwen3:8b)."
+                        : ("No API key configured for " + client.activeProvider + ". Add it to your keyring or ~/.config/champo/secrets.env."))
                     : "Speak with Super+Space, type below, or pick a quick action.")
         }
 
