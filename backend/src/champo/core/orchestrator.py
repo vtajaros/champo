@@ -943,6 +943,13 @@ class Orchestrator:
         await self._emit_voice_updated(await vc.status_dict())
         return res
 
+    def play_sfx(self, name: str) -> dict[str, Any]:
+        """Play a named butler/mascot sound effect asynchronously."""
+        if self._sfx_player is not None:
+            self._sfx_player.play_async(name)
+            return {"played": True, "name": name}
+        return {"played": False, "name": name}
+
     async def stop_tts(self) -> dict[str, Any]:
         """Immediately stop active TTS playback and restore IDLE state."""
         vc = self._require_voice_controller()

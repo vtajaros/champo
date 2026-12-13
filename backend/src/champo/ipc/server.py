@@ -31,6 +31,7 @@ from champo.ipc.protocol import (
     SessionDeleteRequest,
     SessionListRequest,
     SessionLoadRequest,
+    SfxPlayRequest,
     SnapshotGetRequest,
     ToolConfirmRequest,
     TtsStopRequest,
@@ -548,6 +549,14 @@ class ChampoIPCServer(OrchestratorEventSink):
 
             if isinstance(request, TtsStopRequest):
                 data = await self._orchestrator.stop_tts()
+                self._send_to_client(
+                    conn,
+                    make_response(request.req_id, ok=True, data=data),
+                )
+                return
+
+            if isinstance(request, SfxPlayRequest):
+                data = self._orchestrator.play_sfx(request.name)
                 self._send_to_client(
                     conn,
                     make_response(request.req_id, ok=True, data=data),

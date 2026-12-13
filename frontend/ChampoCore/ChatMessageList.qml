@@ -37,51 +37,78 @@ Item {
         function onActiveToolsChanged() { root.scrollToBottom(); }
     }
 
-    // Empty state with animated Siamese cat butler + 1-click quick-action chips
+    property string petReactionText: ""
+
+    Timer {
+        id: petReactionTimer
+        interval: 2200
+        onTriggered: root.petReactionText = ""
+    }
+
+    function timeGreeting() {
+        var h = new Date().getHours();
+        if (h < 12) return "Good morning.";
+        if (h < 18) return "Good afternoon.";
+        return "Good evening.";
+    }
+
+    // Elevated empty state: glowing hero mascot + time-aware greeting + 2x3 Bento grid
     ColumnLayout {
         anchors.centerIn: parent
-        width: Math.min(parent.width - 24, 360)
-        spacing: 10
+        width: Math.min(parent.width - 20, 440)
+        spacing: 14
         visible: root.displayMessages.length === 0 && !client.busy && client.streamingText.length === 0
 
         ChampoMascot {
             Layout.alignment: Qt.AlignHCenter
-            implicitWidth: 96
-            implicitHeight: 96
+            implicitWidth: 108
+            implicitHeight: 108
             state: client.state
             connected: client.connected
             listening: client.listening
             speaking: client.speaking
+            client: root.client
+            heroGlow: true
             theme: root.theme
+            onPetted: function(kind) {
+                root.petReactionText = (kind === "purr") ? "purrrr… 🐾" : "Meow~ 🐾";
+                petReactionTimer.restart();
+            }
         }
 
-        Text {
-            Layout.alignment: Qt.AlignHCenter
-            text: "At your service."
-            color: theme.fg
-            font.family: theme.fontFamily
-            font.pixelSize: theme.fontSize + 3
-            font.weight: Font.DemiBold
-        }
-
-        Text {
+        ColumnLayout {
             Layout.fillWidth: true
-            horizontalAlignment: Text.AlignHCenter
-            wrapMode: Text.WordWrap
-            color: theme.muted
-            font.family: theme.fontFamily
-            font.pixelSize: Math.max(11, theme.fontSize - 1)
-            text: !client.connected
-                ? "Daemon offline. Start champo.service to connect."
-                : (!client.activeProviderHasKey
-                    ? (client.activeProvider === "ollama"
-                        ? "Ollama isn't running locally (127.0.0.1:11434). Start ollama and pull a model (e.g. ollama pull qwen3:8b)."
-                        : ("No API key configured for " + client.activeProvider + ". Add it to your keyring or ~/.config/champo/secrets.env."))
-                    : "Speak with Super+Space, type below, or pick a quick action.")
+            spacing: 4
+
+            Text {
+                Layout.alignment: Qt.AlignHCenter
+                text: root.petReactionText.length > 0 ? root.petReactionText : root.timeGreeting()
+                color: root.petReactionText.length > 0 ? theme.accent : theme.fg
+                font.family: theme.fontFamily
+                font.pixelSize: theme.fontSize + 5
+                font.weight: Font.DemiBold
+            }
+
+            Text {
+                Layout.fillWidth: true
+                horizontalAlignment: Text.AlignHCenter
+                wrapMode: Text.WordWrap
+                color: theme.muted
+                font.family: theme.fontFamily
+                font.pixelSize: Math.max(11, theme.fontSize - 1)
+                text: !client.connected
+                    ? "Daemon offline. Start champo.service to connect."
+                    : (!client.activeProviderHasKey
+                        ? (client.activeProvider === "ollama"
+                            ? "Ollama isn't running locally (127.0.0.1:11434). Start ollama to use local fallback."
+                            : ("No API key configured for " + client.activeProvider + "."))
+                        : "Say \"Hey Champo\", press Super+Space, or pick an action.")
+            }
         }
 
         QuickActionChips {
             Layout.fillWidth: true
+            Layout.topMargin: 4
             visible: client.connected && client.activeProviderHasKey
             client: root.client
             theme: root.theme

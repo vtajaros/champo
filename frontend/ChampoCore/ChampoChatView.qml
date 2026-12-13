@@ -50,7 +50,9 @@ ColumnLayout {
         client.sendChat(txt, wasVoice);
     }
 
-    // Header: animated Siamese cat butler + title + Voice/History/New Chat actions
+    property bool settingsOpen: false
+
+    // Header: animated Siamese cat butler + title + History/Voice/New/Settings actions
     RowLayout {
         Layout.fillWidth: true
         spacing: 8
@@ -62,6 +64,7 @@ ColumnLayout {
             connected: client.connected
             listening: client.listening
             speaking: client.speaking
+            client: root.client
             theme: root.theme
         }
 
@@ -83,33 +86,6 @@ ColumnLayout {
         }
 
         Item { Layout.fillWidth: true }
-
-        // Enroll 'Hey Champo' 3x voice button
-        Rectangle {
-            Layout.preferredHeight: 24
-            implicitWidth: enrollLbl.implicitWidth + 10
-            radius: 6
-            color: voiceEnrollCard.open ? theme.alpha(theme.accent, 0.18) : theme.alpha(theme.surface, 0.9)
-            border.width: 1
-            border.color: voiceEnrollCard.open ? theme.accent : theme.alpha(theme.border, 0.5)
-            opacity: !client.connected ? 0.5 : 1.0
-
-            Text {
-                id: enrollLbl
-                anchors.centerIn: parent
-                text: "Enroll"
-                color: voiceEnrollCard.open ? theme.fg : theme.muted
-                font.family: theme.fontFamily
-                font.pixelSize: Math.max(10, theme.fontSize - 2)
-            }
-
-            MouseArea {
-                anchors.fill: parent
-                enabled: client.connected
-                cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
-                onClicked: voiceEnrollCard.open = !voiceEnrollCard.open
-            }
-        }
 
         // Session history toggle pill
         Rectangle {
@@ -136,7 +112,10 @@ ColumnLayout {
                 cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
                 onClicked: {
                     sessionHistory.open = !sessionHistory.open;
-                    if (sessionHistory.open) client.fetchSessions(20);
+                    if (sessionHistory.open) {
+                        root.settingsOpen = false;
+                        client.fetchSessions(20);
+                    }
                 }
             }
         }
@@ -196,13 +175,70 @@ ColumnLayout {
                 onClicked: client.resetChat()
             }
         }
+
+        // Settings gear toggle (houses Voice Enrollment + shortcuts)
+        Rectangle {
+            Layout.preferredHeight: 24
+            Layout.preferredWidth: 26
+            radius: 6
+            color: root.settingsOpen ? theme.alpha(theme.accent, 0.20) : theme.alpha(theme.surface, 0.9)
+            border.width: 1
+            border.color: root.settingsOpen ? theme.accent : theme.alpha(theme.border, 0.5)
+            opacity: !client.connected ? 0.5 : 1.0
+
+            Text {
+                anchors.centerIn: parent
+                text: "󰒓"
+                color: root.settingsOpen ? theme.accent : theme.muted
+                font.family: theme.fontFamily
+                font.pixelSize: Math.max(12, theme.fontSize)
+            }
+
+            MouseArea {
+                anchors.fill: parent
+                enabled: client.connected
+                cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                onClicked: {
+                    root.settingsOpen = !root.settingsOpen;
+                    if (root.settingsOpen) sessionHistory.open = false;
+                }
+            }
+        }
     }
 
-    VoiceEnrollCard {
-        id: voiceEnrollCard
+    // Collapsible Settings panel (Voice Enrollment + Hotkeys)
+    Rectangle {
+        visible: root.settingsOpen
         Layout.fillWidth: true
-        client: root.client
-        theme: root.theme
+        implicitHeight: visible ? settingsCol.implicitHeight + 16 : 0
+        radius: 10
+        color: theme.alpha(theme.elevated, 0.94)
+        border.width: 1
+        border.color: theme.alpha(theme.border, 0.55)
+
+        ColumnLayout {
+            id: settingsCol
+            anchors.fill: parent
+            anchors.margins: 8
+            spacing: 8
+
+            VoiceEnrollCard {
+                id: voiceEnrollCard
+                Layout.fillWidth: true
+                open: root.settingsOpen
+                client: root.client
+                theme: root.theme
+            }
+
+            Text {
+                Layout.fillWidth: true
+                text: "Shortcuts: Super+Shift+C Drawer  ·  Super+Space Voice  ·  Super+Shift+Space Stop TTS"
+                color: theme.muted
+                wrapMode: Text.WordWrap
+                font.family: theme.fontFamily
+                font.pixelSize: Math.max(9, theme.fontSize - 3)
+            }
+        }
     }
 
     SessionHistoryPanel {

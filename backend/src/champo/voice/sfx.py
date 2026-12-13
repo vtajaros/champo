@@ -51,6 +51,60 @@ def _silence_pcm(duration_sec: float, *, sample_rate: int = _SAMPLE_RATE) -> byt
     return b"\x00\x00" * max(0, int(sample_rate * duration_sec))
 
 
+def synthesize_meow_pcm(*, volume: float = 0.48, sample_rate: int = _SAMPLE_RATE) -> bytes:
+    """Synthesize a playful Siamese cat 'meow' formant pitch glide."""
+    duration_sec = 0.42
+    total = int(sample_rate * duration_sec)
+    frames = bytearray()
+    phase = 0.0
+    for i in range(total):
+        p = i / max(1, total - 1)
+        # Rising then falling pitch contour: 540Hz -> 860Hz (at 35%) -> 460Hz
+        if p < 0.35:
+            freq = 540.0 + (860.0 - 540.0) * math.sin((p / 0.35) * (math.pi / 2.0))
+        else:
+            freq = 860.0 - (860.0 - 460.0) * ((p - 0.35) / 0.65) ** 1.25
+        phase += 2.0 * math.pi * freq / sample_rate
+        env = math.sin(math.pi * p) ** 0.7
+        sample = (
+            0.58 * math.sin(phase)
+            + 0.28 * math.sin(2.0 * phase)
+            + 0.14 * math.sin(3.0 * phase)
+        ) * env * volume
+        clamped = max(-1.0, min(1.0, sample))
+        frames.extend(struct.pack("<h", int(clamped * 32767)))
+    return (
+        _silence_pcm(0.06, sample_rate=sample_rate)
+        + bytes(frames)
+        + _silence_pcm(0.12, sample_rate=sample_rate)
+    )
+
+
+def synthesize_purr_pcm(*, volume: float = 0.45, sample_rate: int = _SAMPLE_RATE) -> bytes:
+    """Synthesize a warm 25Hz-modulated cat purring rumble."""
+    duration_sec = 0.85
+    total = int(sample_rate * duration_sec)
+    frames = bytearray()
+    for i in range(total):
+        t = i / sample_rate
+        p = i / max(1, total - 1)
+        macro_env = math.sin(math.pi * p) ** 0.85
+        flutter = 0.55 + 0.45 * math.sin(2.0 * math.pi * 25.0 * t)
+        carrier = (
+            0.55 * math.sin(2.0 * math.pi * 58.0 * t)
+            + 0.30 * math.sin(2.0 * math.pi * 116.0 * t)
+            + 0.15 * math.sin(2.0 * math.pi * 174.0 * t)
+        )
+        sample = carrier * flutter * macro_env * volume
+        clamped = max(-1.0, min(1.0, sample))
+        frames.extend(struct.pack("<h", int(clamped * 32767)))
+    return (
+        _silence_pcm(0.06, sample_rate=sample_rate)
+        + bytes(frames)
+        + _silence_pcm(0.12, sample_rate=sample_rate)
+    )
+
+
 # Pre-synthesized chimes with leading/trailing silence so PipeWire sinks wake & drain cleanly
 CHIME_LISTEN_PCM: bytes = (
     _silence_pcm(0.08)
@@ -68,10 +122,15 @@ CHIME_ERROR_PCM: bytes = (
     + _silence_pcm(0.12)
 )
 
+CHIME_MEOW_PCM: bytes = synthesize_meow_pcm()
+CHIME_PURR_PCM: bytes = synthesize_purr_pcm()
+
 _CHIMES: dict[str, bytes] = {
     "listen": CHIME_LISTEN_PCM,
     "confirm": CHIME_CONFIRM_PCM,
     "error": CHIME_ERROR_PCM,
+    "meow": CHIME_MEOW_PCM,
+    "purr": CHIME_PURR_PCM,
 }
 
 

@@ -1,50 +1,75 @@
 import QtQuick
 import QtQuick.Layouts
 
-// 1-click quick-action chips for CHAMPO's desktop & memory tools.
-Flow {
+// Clean 2x3 Bento quick-action grid shown in CHAMPO's empty state.
+GridLayout {
     id: root
 
     required property var client
     required property var theme
 
-    spacing: 6
+    columns: 3
+    columnSpacing: 8
+    rowSpacing: 8
 
-    readonly property var actions: [
-        { label: "System summary", prompt: "Give me a quick system summary." },
-        { label: "Open windows", prompt: "List my open Hyprland windows." },
-        { label: "Reminders", prompt: "List my pending reminders." },
-        { label: "Preferences", prompt: "What preferences do you remember about me?" },
-        { label: "Play / Pause", prompt: "Toggle media playback." }
+    readonly property var presets: [
+        { icon: "󰖙", label: "Weather",   prompt: "What's the weather today?" },
+        { icon: "󰔟", label: "Timer 5m",  prompt: "Set a 5 minute timer in Tether." },
+        { icon: "󰍹", label: "Windows",   prompt: "What windows are currently open?" },
+        { icon: "󰒓", label: "System",    prompt: "Give me a quick system summary." },
+        { icon: "󰎈", label: "Media",     prompt: "Toggle play/pause media." },
+        { icon: "󰂚", label: "Reminders", prompt: "List my active reminders." }
     ]
 
     Repeater {
-        model: root.actions
+        model: root.presets
 
         delegate: Rectangle {
+            id: card
             required property var modelData
-            height: 26
-            width: chipLabel.implicitWidth + 18
-            radius: 13
-            color: theme.alpha(theme.surface, 0.92)
+
+            Layout.fillWidth: true
+            Layout.preferredHeight: 46
+            radius: 10
+            color: cardArea.containsMouse
+                ? theme.alpha(theme.accent, 0.16)
+                : theme.alpha(theme.surface, 0.82)
             border.width: 1
-            border.color: theme.alpha(theme.border, 0.55)
+            border.color: cardArea.containsMouse
+                ? theme.alpha(theme.accent, 0.72)
+                : theme.alpha(theme.border, 0.45)
             opacity: (!client.connected || client.busy) ? 0.5 : 1.0
 
-            Text {
-                id: chipLabel
+            Behavior on color { ColorAnimation { duration: 120 } }
+            Behavior on border.color { ColorAnimation { duration: 120 } }
+
+            RowLayout {
                 anchors.centerIn: parent
-                text: modelData.label
-                color: theme.fg
-                font.family: theme.fontFamily
-                font.pixelSize: Math.max(10, theme.fontSize - 2)
+                spacing: 7
+
+                Text {
+                    text: card.modelData.icon
+                    color: cardArea.containsMouse ? theme.accent : theme.muted
+                    font.family: theme.fontFamily
+                    font.pixelSize: Math.max(13, theme.fontSize + 1)
+                }
+
+                Text {
+                    text: card.modelData.label
+                    color: cardArea.containsMouse ? theme.fg : theme.alpha(theme.fg, 0.88)
+                    font.family: theme.fontFamily
+                    font.pixelSize: Math.max(11, theme.fontSize - 1)
+                    font.weight: Font.Medium
+                }
             }
 
             MouseArea {
+                id: cardArea
                 anchors.fill: parent
+                hoverEnabled: true
                 enabled: client.connected && !client.busy
                 cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
-                onClicked: client.sendChat(modelData.prompt)
+                onClicked: client.sendChat(card.modelData.prompt, false)
             }
         }
     }

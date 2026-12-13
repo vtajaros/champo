@@ -194,6 +194,13 @@ class VoiceEnrollSampleRequest(_BaseClientRequest):
     sample_index: int = Field(ge=1, le=5)
 
 
+class SfxPlayRequest(_BaseClientRequest):
+    """Play a named synthesized sound effect (e.g. 'meow', 'purr')."""
+
+    op: Literal["sfx.play"]
+    name: Literal["listen", "confirm", "error", "meow", "purr"]
+
+
 class VoiceEnrollClearRequest(_BaseClientRequest):
     """Clear saved personal wake-word enrollment samples."""
 
@@ -218,6 +225,7 @@ ClientRequest = Annotated[
     | TtsStopRequest
     | VoiceEnrollSampleRequest
     | VoiceEnrollClearRequest
+    | SfxPlayRequest
     | SessionListRequest
     | SessionLoadRequest
     | SessionDeleteRequest,

@@ -555,6 +555,10 @@ Item {
         return send("voice.enroll_clear", {}, callback);
     }
 
+    function playSfx(name) {
+        return send("sfx.play", { name: String(name || "meow") });
+    }
+
     function fetchSessions(limit, callback) {
         return send("session.list", { limit: Number(limit || 20) }, function(ok, data, err, errCode) {
             if (ok && data && Array.isArray(data.sessions)) {
