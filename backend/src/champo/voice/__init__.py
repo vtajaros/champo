@@ -17,8 +17,10 @@ from champo.voice.sentence_buffer import SentenceBuffer, strip_markdown_for_spee
 from champo.voice.stt import GroqWhisperSTTEngine, STTManager, WhisperCppSTTEngine
 from champo.voice.tts import (
     DEFAULT_EDGE_TTS_VOICE,
+    DEFAULT_KOKORO_VOICE,
     EdgeTTSEngine,
     FallbackTTSEngine,
+    KokoroTTSEngine,
     PiperTTSEngine,
 )
 
@@ -29,8 +31,10 @@ __all__ = [
     "BaseTTSEngine",
     "GroqWhisperSTTEngine",
     "DEFAULT_EDGE_TTS_VOICE",
+    "DEFAULT_KOKORO_VOICE",
     "EdgeTTSEngine",
     "FallbackTTSEngine",
+    "KokoroTTSEngine",
     "PipeWireDucker",
     "PipeWireRecorder",
     "PiperTTSEngine",

@@ -17,6 +17,7 @@ dependencies = [
     "keyring>=25.5.0",
     "psutil>=6.1.0",
     "edge-tts>=7.4.2",
+    "kokoro-onnx>=0.6.1",
 ]
 
 [project.scripts]

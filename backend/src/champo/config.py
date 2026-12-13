@@ -74,6 +74,8 @@ class ChampoConfig(BaseSettings):
     stt_mode: STTMode = STTMode.AUTO
     ducking_enabled: bool = True
     piper_model_path: Path | None = None
+    kokoro_voice: str = "am_puck"
+    kokoro_speed: float = 1.05
     edge_tts_voice: str = "en-US-AndrewMultilingualNeural"
     whisper_model_path: Path | None = None
     whisper_binary: str = "whisper-cli"

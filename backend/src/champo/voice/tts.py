@@ -189,6 +189,165 @@ class PiperTTSEngine(BaseTTSEngine):
                 await asyncio.wait_for(proc.wait(), timeout=0.5)
 
 
+DEFAULT_KOKORO_DIR = DEFAULT_VOICES_DIR / "kokoro"
+DEFAULT_KOKORO_VOICE = "am_puck"
+DEFAULT_KOKORO_SPEED = 1.05
+_KOKORO_SAMPLE_RATE = 24000
+
+
+def _discover_kokoro_files(kokoro_dir: Path) -> tuple[Path, Path] | None:
+    if not kokoro_dir.is_dir():
+        return None
+    voices = kokoro_dir / "voices-v1.0.bin"
+    if not voices.is_file():
+        return None
+    for candidate in ("kokoro-v1.0.int8.onnx", "kokoro-v1.0.onnx"):
+        model = kokoro_dir / candidate
+        if model.is_file():
+            return (model, voices)
+    return None
+
+
+class KokoroTTSEngine(BaseTTSEngine):
+    """Fast local expressive neural TTS via ``kokoro-onnx`` -> PipeWire ``pw-play``."""
+
+    def __init__(
+        self,
+        *,
+        kokoro_dir: Path = DEFAULT_KOKORO_DIR,
+        voice: str = DEFAULT_KOKORO_VOICE,
+        speed: float = DEFAULT_KOKORO_SPEED,
+        lang: str = "en-us",
+        player_binary: str | None = None,
+        process_factory: ProcessFactory | None = None,
+    ) -> None:
+        self._kokoro_dir = kokoro_dir
+        self._voice = voice
+        self._speed = speed
+        self._lang = lang
+        self._player_binary = player_binary
+        self._process_factory = process_factory
+        self._kokoro: Any | None = None
+        self._active_player: Any | None = None
+        self._stop_requested: bool = False
+
+    def _resolve_player(self) -> str | None:
+        if self._player_binary is not None:
+            if self._process_factory is not None:
+                return self._player_binary
+            return shutil.which(self._player_binary)
+        return shutil.which("pw-play")
+
+    def is_available(self) -> bool:
+        """Return True if ``kokoro_onnx``, local model files, and ``pw-play`` are available."""
+        try:
+            import kokoro_onnx as _kokoro_onnx  # noqa: F401
+        except ImportError:
+            return False
+        return (
+            _discover_kokoro_files(self._kokoro_dir) is not None
+            and self._resolve_player() is not None
+        )
+
+    def _get_kokoro(self) -> Any:
+        if self._kokoro is not None:
+            return self._kokoro
+        files = _discover_kokoro_files(self._kokoro_dir)
+        if files is None:
+            raise ChampoError(ErrorCode.NOT_FOUND, "Kokoro ONNX voice files not found.")
+        from kokoro_onnx import Kokoro
+
+        model_path, voices_path = files
+        self._kokoro = Kokoro(str(model_path), str(voices_path))
+        return self._kokoro
+
+    async def speak_sentence(self, text: str) -> None:
+        """Synthesize expressive local neural audio and stream raw PCM directly to ``pw-play``."""
+        cleaned = text.strip()
+        if not cleaned:
+            return
+
+        player_bin = self._resolve_player()
+        if player_bin is None:
+            raise ChampoError(ErrorCode.NOT_FOUND, "pw-play is unavailable for Kokoro TTS.")
+
+        import numpy as np
+
+        kokoro = await asyncio.to_thread(self._get_kokoro)
+        factory: ProcessFactory = (
+            self._process_factory
+            if self._process_factory is not None
+            else asyncio.create_subprocess_exec
+        )
+
+        self._stop_requested = False
+        player_proc = await factory(
+            player_bin,
+            "--raw",
+            "--rate",
+            str(_KOKORO_SAMPLE_RATE),
+            "--channels",
+            "1",
+            "--format",
+            "s16",
+            "-",
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        self._active_player = player_proc
+
+        try:
+            if hasattr(kokoro, "create_stream"):
+                stream = kokoro.create_stream(
+                    cleaned,
+                    voice=self._voice,
+                    speed=self._speed,
+                    lang=self._lang,
+                )
+                async for samples, _sr in stream:
+                    if self._stop_requested:
+                        break
+                    pcm = (np.clip(samples, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
+                    if player_proc.stdin is not None and pcm:
+                        player_proc.stdin.write(pcm)
+                        await player_proc.stdin.drain()
+            else:
+                samples, _sr = await asyncio.to_thread(
+                    kokoro.create,
+                    cleaned,
+                    voice=self._voice,
+                    speed=self._speed,
+                    lang=self._lang,
+                )
+                if not self._stop_requested and player_proc.stdin is not None:
+                    pcm = (np.clip(samples, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
+                    player_proc.stdin.write(pcm)
+                    await player_proc.stdin.drain()
+
+            if player_proc.stdin is not None:
+                with contextlib.suppress(Exception):
+                    player_proc.stdin.close()
+            await player_proc.wait()
+        except (BrokenPipeError, ConnectionResetError):
+            if not self._stop_requested:
+                logger.debug("Kokoro TTS playback pipe closed early.")
+        finally:
+            if self._active_player is player_proc:
+                self._active_player = None
+
+    async def stop(self) -> None:
+        """Immediately kill active ``pw-play`` process for instant barge-in."""
+        self._stop_requested = True
+        proc = self._active_player
+        self._active_player = None
+        if proc is not None and proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(proc.wait(), timeout=0.5)
+
+
 DEFAULT_EDGE_TTS_VOICE = "en-US-AndrewMultilingualNeural"
 _EDGE_PCM_SAMPLE_RATE = 24000
 
