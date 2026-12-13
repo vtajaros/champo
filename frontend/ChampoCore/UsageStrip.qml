@@ -1,7 +1,7 @@
 import QtQuick
 import QtQuick.Layouts
 
-// Compact Groq vs. Gemini session API usage visual strip (click to expand prompt/completion details).
+// Dynamic multi-provider session API usage strip (click to expand per-provider in/out breakdown).
 Rectangle {
     id: root
 
@@ -15,15 +15,31 @@ Rectangle {
         ? usage.by_provider
         : ({})
 
-    readonly property var groqStats: byProv.groq || ({ requests: 0, prompt_tokens: 0, completion_tokens: 0 })
-    readonly property var geminiStats: byProv.gemini || ({ requests: 0, prompt_tokens: 0, completion_tokens: 0 })
+    readonly property var providerColors: ({
+        "groq": theme.accent,
+        "gemini": "#68b684",
+        "openrouter": "#7aa2f7",
+        "nvidia": "#9ece6a",
+        "cloudflare": "#ff9e64",
+        "ollama": "#bb9af7"
+    })
 
-    readonly property int groqTotal: Number(groqStats.prompt_tokens || 0) + Number(groqStats.completion_tokens || 0)
-    readonly property int geminiTotal: Number(geminiStats.prompt_tokens || 0) + Number(geminiStats.completion_tokens || 0)
-    readonly property int combinedTotal: groqTotal + geminiTotal
+    readonly property var shortLabels: ({
+        "groq": "Groq",
+        "gemini": "Gem",
+        "openrouter": "OR",
+        "nvidia": "NV",
+        "cloudflare": "CF",
+        "ollama": "Oll"
+    })
 
-    readonly property real groqRatio: combinedTotal > 0 ? (groqTotal / combinedTotal) : 0.0
-    readonly property real geminiRatio: combinedTotal > 0 ? (geminiTotal / combinedTotal) : 0.0
+    function colorFor(pid) {
+        return providerColors[pid] || theme.muted;
+    }
+
+    function shortLabelFor(pid) {
+        return shortLabels[pid] || pid;
+    }
 
     function formatTokens(n) {
         var v = Number(n || 0);
@@ -32,7 +48,42 @@ Rectangle {
         return String(v);
     }
 
-    implicitHeight: Math.max(28, mainCol.implicitHeight + 8)
+    readonly property var activeEntries: {
+        var out = [];
+        var keys = Object.keys(byProv);
+        for (var i = 0; i < keys.length; i++) {
+            var pid = keys[i];
+            var st = byProv[pid] || ({});
+            var reqs = Number(st.requests || 0);
+            var pt = Number(st.prompt_tokens || 0);
+            var ct = Number(st.completion_tokens || 0);
+            var tot = pt + ct;
+            if (reqs > 0 || tot > 0) {
+                out.push({
+                    id: pid,
+                    label: shortLabelFor(pid),
+                    color: colorFor(pid),
+                    requests: reqs,
+                    prompt_tokens: pt,
+                    completion_tokens: ct,
+                    total: tot
+                });
+            }
+        }
+        return out;
+    }
+
+    readonly property int combinedTotal: {
+        var sum = 0;
+        for (var i = 0; i < activeEntries.length; i++) {
+            sum += activeEntries[i].total;
+        }
+        return sum;
+    }
+
+    readonly property int combinedRequests: Number(usage.requests || 0)
+
+    implicitHeight: Math.max(26, mainCol.implicitHeight + 8)
     radius: 7
     color: theme.alpha(theme.surface, 0.78)
     border.width: 1
@@ -53,47 +104,45 @@ Rectangle {
         anchors.bottomMargin: 4
         spacing: 3
 
-        // Top summary line: Groq vs Gemini requests & total tokens
-        RowLayout {
+        // Top summary line: active providers or idle placeholder
+        Flow {
             Layout.fillWidth: true
-            spacing: 6
+            spacing: 10
 
-            RowLayout {
-                spacing: 4
-                Rectangle {
-                    width: 5
-                    height: 5
-                    radius: 3
-                    color: theme.accent
-                }
-                Text {
-                    text: "Groq " + Number(root.groqStats.requests || 0) + "·" + root.formatTokens(root.groqTotal)
-                    color: root.groqTotal > 0 ? theme.fg : theme.muted
-                    font.family: theme.fontFamily
-                    font.pixelSize: Math.max(9, theme.fontSize - 3)
-                }
+            Text {
+                visible: root.activeEntries.length === 0
+                text: "Session usage · 0 req · 0 tok"
+                color: theme.muted
+                font.family: theme.fontFamily
+                font.pixelSize: Math.max(9, theme.fontSize - 3)
             }
 
-            Item { Layout.fillWidth: true }
+            Repeater {
+                model: root.activeEntries
 
-            RowLayout {
-                spacing: 4
-                Rectangle {
-                    width: 5
-                    height: 5
-                    radius: 3
-                    color: "#68b684"
-                }
-                Text {
-                    text: "Gem " + Number(root.geminiStats.requests || 0) + "·" + root.formatTokens(root.geminiTotal)
-                    color: root.geminiTotal > 0 ? theme.fg : theme.muted
-                    font.family: theme.fontFamily
-                    font.pixelSize: Math.max(9, theme.fontSize - 3)
+                delegate: Row {
+                    required property var modelData
+                    spacing: 4
+
+                    Rectangle {
+                        width: 5
+                        height: 5
+                        radius: 3
+                        anchors.verticalCenter: parent.verticalCenter
+                        color: modelData.color
+                    }
+
+                    Text {
+                        text: modelData.label + " " + modelData.requests + "·" + root.formatTokens(modelData.total)
+                        color: theme.fg
+                        font.family: theme.fontFamily
+                        font.pixelSize: Math.max(9, theme.fontSize - 3)
+                    }
                 }
             }
         }
 
-        // Dual-segment proportional usage bar
+        // Multi-segment proportional usage bar
         Rectangle {
             Layout.fillWidth: true
             Layout.preferredHeight: 3
@@ -101,49 +150,68 @@ Rectangle {
             color: theme.alpha(theme.bg, 0.75)
             clip: true
 
-            Rectangle {
-                id: groqBar
-                anchors.left: parent.left
-                anchors.top: parent.top
-                anchors.bottom: parent.bottom
-                width: root.combinedTotal > 0 ? Math.max(root.groqTotal > 0 ? 4 : 0, parent.width * root.groqRatio) : 0
-                radius: 2
-                color: theme.accent
-                Behavior on width { NumberAnimation { duration: 180; easing.type: Easing.OutQuad } }
-            }
+            Row {
+                anchors.fill: parent
+                spacing: root.activeEntries.length > 1 ? 2 : 0
 
-            Rectangle {
-                anchors.left: groqBar.right
-                anchors.leftMargin: (root.groqTotal > 0 && root.geminiTotal > 0) ? 2 : 0
-                anchors.top: parent.top
-                anchors.bottom: parent.bottom
-                width: root.combinedTotal > 0 ? Math.max(root.geminiTotal > 0 ? 4 : 0, parent.width * root.geminiRatio - ((root.groqTotal > 0 && root.geminiTotal > 0) ? 2 : 0)) : 0
-                radius: 2
-                color: "#68b684"
-                Behavior on width { NumberAnimation { duration: 180; easing.type: Easing.OutQuad } }
+                Repeater {
+                    model: root.activeEntries
+
+                    delegate: Rectangle {
+                        required property var modelData
+                        readonly property real ratio: root.combinedTotal > 0
+                            ? (modelData.total / root.combinedTotal)
+                            : (root.combinedRequests > 0 ? (modelData.requests / root.combinedRequests) : 0)
+                        readonly property real totalGap: Math.max(0, root.activeEntries.length - 1) * 2
+
+                        height: parent.height
+                        width: ratio > 0 ? Math.max(4, (parent.width - totalGap) * ratio) : 0
+                        radius: 2
+                        color: modelData.color
+                        Behavior on width { NumberAnimation { duration: 180; easing.type: Easing.OutQuad } }
+                    }
+                }
             }
         }
 
-        // Optional expanded prompt / completion breakdown
-        RowLayout {
-            visible: root.expanded
+        // Expanded per-provider in/out breakdown
+        ColumnLayout {
+            visible: root.expanded && root.activeEntries.length > 0
             Layout.fillWidth: true
-            spacing: 8
+            spacing: 2
 
-            Text {
-                text: "in " + root.formatTokens(root.groqStats.prompt_tokens) + " / out " + root.formatTokens(root.groqStats.completion_tokens)
-                color: theme.muted
-                font.family: theme.fontFamily
-                font.pixelSize: Math.max(10, theme.fontSize - 3)
-            }
+            Repeater {
+                model: root.activeEntries
 
-            Item { Layout.fillWidth: true }
+                delegate: RowLayout {
+                    required property var modelData
+                    Layout.fillWidth: true
+                    spacing: 6
 
-            Text {
-                text: "in " + root.formatTokens(root.geminiStats.prompt_tokens) + " / out " + root.formatTokens(root.geminiStats.completion_tokens)
-                color: theme.muted
-                font.family: theme.fontFamily
-                font.pixelSize: Math.max(10, theme.fontSize - 3)
+                    Rectangle {
+                        width: 5
+                        height: 5
+                        radius: 3
+                        color: modelData.color
+                    }
+
+                    Text {
+                        text: modelData.label
+                        color: theme.fg
+                        font.family: theme.fontFamily
+                        font.pixelSize: Math.max(9, theme.fontSize - 3)
+                        font.weight: Font.Medium
+                    }
+
+                    Item { Layout.fillWidth: true }
+
+                    Text {
+                        text: "in " + root.formatTokens(modelData.prompt_tokens) + " / out " + root.formatTokens(modelData.completion_tokens)
+                        color: theme.muted
+                        font.family: theme.fontFamily
+                        font.pixelSize: Math.max(9, theme.fontSize - 3)
+                    }
+                }
             }
         }
     }

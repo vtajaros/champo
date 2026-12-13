@@ -280,9 +280,13 @@ class WebSearchTool(BaseTool):
 
     name = "web_search"
     description = (
-        "Search the web (Google, DuckDuckGo, YouTube, ArchWiki, GitHub) or open an "
-        "http/https URL directly in Firefox (no need to call launch_app first). "
-        "Pass 'workspace' (1..99) to open on a specific Hyprland workspace."
+        "Open a visible Firefox browser tab for the user to search Google, DuckDuckGo, "
+        "YouTube, ArchWiki, or GitHub, or visit an http/https URL (no need to call "
+        "launch_app first). This tool ONLY launches a browser tab and does NOT return "
+        "search results or page text. ONLY call this when the user explicitly asks to "
+        "open a website, URL, or search in their browser/Firefox; NEVER call it to look "
+        "up general knowledge, trivia, or facts you can answer directly. Pass 'workspace' "
+        "(1..99) to open on a specific Hyprland workspace."
     )
     tier = PermissionTier.REVERSIBLE
     args_model = WebSearchArgs

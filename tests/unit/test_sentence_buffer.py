@@ -23,6 +23,12 @@ def test_strip_markdown_for_speech_handles_fenced_code_blocks() -> None:
     assert "Hope that helps." in cleaned
 
 
+def test_strip_markdown_for_speech_normalizes_clock_times() -> None:
+    assert strip_markdown_for_speech("It is 09:36.") == "It is 9 36 AM."
+    assert strip_markdown_for_speech("The meeting is at 17:00.") == "The meeting is at 5 PM."
+    assert strip_markdown_for_speech("The ratio is 2:1.") == "The ratio is 2:1."
+
+
 def test_sentence_buffer_emits_on_sentence_boundaries_and_flush() -> None:
     buf = SentenceBuffer()
     assert buf.push("Good morning, ") == []

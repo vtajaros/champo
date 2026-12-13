@@ -8,6 +8,12 @@ from champo.tools.desktop.app_tools import (
     WebSearchArgs,
     WebSearchTool,
 )
+from champo.tools.desktop.desktop_context_tools import (
+    GetAIUsageArgs,
+    GetAIUsageTool,
+    GetCalendarEventsArgs,
+    GetCalendarEventsTool,
+)
 from champo.tools.desktop.hyprland_tools import (
     CloseWindowArgs,
     CloseWindowTool,
@@ -78,6 +84,8 @@ def register_desktop_tools(registry: ToolRegistry) -> None:
     registry.register(TetherStatusTool())
     registry.register(TetherPomodoroTool())
     registry.register(GetWeatherTool())
+    registry.register(GetCalendarEventsTool())
+    registry.register(GetAIUsageTool())
 
 
 __all__ = [
@@ -100,6 +108,10 @@ __all__ = [
     "FindFilesArgs",
     "FindFilesTool",
     "FocusWindowArgs",
+    "GetAIUsageArgs",
+    "GetAIUsageTool",
+    "GetCalendarEventsArgs",
+    "GetCalendarEventsTool",
     "GetWeatherArgs",
     "GetWeatherTool",
     "FocusWindowTool",

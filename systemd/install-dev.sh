@@ -24,11 +24,11 @@ if [ -f "${REPO_DIR}/systemd/champo-ear.service" ]; then
     echo "Installed ${SYSTEMD_USER_DIR}/champo-ear.service (ExecStart=${REPO_DIR}/rust/target/release/champo-ear)"
 fi
 
-if [ -f "${REPO_DIR}/systemd/champo-wake.service" ]; then
+# Clean up legacy Python wake unit if previously installed
+if [ -f "${SYSTEMD_USER_DIR}/champo-wake.service" ]; then
+    systemctl --user disable --now champo-wake.service 2>/dev/null || true
     rm -f "${SYSTEMD_USER_DIR}/champo-wake.service"
-    sed "s|ExecStart=.*|ExecStart=${REPO_DIR}/.venv/bin/champo-wake|" \
-        "${REPO_DIR}/systemd/champo-wake.service" > "${SYSTEMD_USER_DIR}/champo-wake.service"
-    echo "Installed ${SYSTEMD_USER_DIR}/champo-wake.service (ExecStart=${REPO_DIR}/.venv/bin/champo-wake)"
+    echo "Removed legacy ${SYSTEMD_USER_DIR}/champo-wake.service (superseded by champo-ear.service)"
 fi
 
 # 3. Create chmod 600 secrets.env template if absent
@@ -38,6 +38,10 @@ if [ ! -f "${CHAMPO_CFG_DIR}/secrets.env" ]; then
 # File permissions MUST remain 600.
 # CHAMPO_GROQ_API_KEY=
 # CHAMPO_GEMINI_API_KEY=
+# CHAMPO_OPENROUTER_API_KEY=
+# CHAMPO_NVIDIA_API_KEY=
+# CHAMPO_CLOUDFLARE_ACCOUNT_ID=
+# CHAMPO_CLOUDFLARE_API_KEY=
 EOF
     chmod 600 "${CHAMPO_CFG_DIR}/secrets.env"
     echo "Created chmod 600 template at ${CHAMPO_CFG_DIR}/secrets.env"
@@ -45,4 +49,4 @@ fi
 
 systemctl --user daemon-reload
 echo "Reloaded systemd --user. Enable & start with:"
-echo "  systemctl --user enable --now champo.service"
+echo "  systemctl --user enable --now champo.service champo-ear.service"

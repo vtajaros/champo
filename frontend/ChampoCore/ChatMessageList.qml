@@ -2,7 +2,8 @@ import QtQuick
 import QtQuick.Layouts
 import "MathFormat.js" as MathFormat
 
-// Scrollable conversation transcript with dedicated live streaming footer + inline tool badges.
+// Virtualized scrollable conversation transcript with circular Champo avatars,
+// inline tool pills, and a live streaming footer.
 Item {
     id: root
 
@@ -28,8 +29,8 @@ Item {
     function scrollToBottom() {
         root.autoFollow = true;
         Qt.callLater(function() {
-            if (flick.contentHeight > flick.height) {
-                flick.contentY = flick.contentHeight - flick.height;
+            if (msgList.contentHeight > msgList.height) {
+                msgList.positionViewAtEnd();
             }
         });
     }
@@ -121,95 +122,140 @@ Item {
         }
     }
 
-    Flickable {
-        id: flick
+    ListView {
+        id: msgList
         anchors.fill: parent
         visible: !emptyState.visible
         clip: true
-        contentWidth: width
-        contentHeight: msgColumn.implicitHeight + 12
+        spacing: 10
+        bottomMargin: 12
+        cacheBuffer: 400
         boundsBehavior: Flickable.StopAtBounds
+        model: root.displayMessages
 
         onContentHeightChanged: {
             if (root.autoFollow && contentHeight > height) {
-                contentY = contentHeight - height;
+                positionViewAtEnd();
             }
         }
         onHeightChanged: {
             if (root.autoFollow && contentHeight > height) {
-                contentY = contentHeight - height;
+                positionViewAtEnd();
             }
         }
         onMovementEnded: {
             // Pause auto-follow only if the user intentionally scrolled up > 48px from bottom
-            root.autoFollow = (contentHeight - height - contentY) < 48;
+            root.autoFollow = (originY + contentHeight - height - contentY) < 48;
         }
 
-        ColumnLayout {
-            id: msgColumn
-            width: flick.width
-            spacing: 10
+        delegate: Item {
+            id: msgDelegate
+            required property var modelData
+            readonly property bool isUser: modelData.role === "user"
+            readonly property int avatarSize: 28
+            readonly property int avatarGap: 8
+            readonly property real maxBubbleW: isUser
+                ? Math.max(80, width * 0.86)
+                : Math.max(120, width - avatarSize - avatarGap - 16)
+            readonly property real minBubbleW: (!isUser && metaText.visible)
+                ? Math.min(maxBubbleW, Math.max(80, Math.ceil(metaText.implicitWidth) + 20))
+                : 80
 
-            Repeater {
-                model: root.displayMessages
+            width: ListView.view ? ListView.view.width : root.width
+            height: Math.max(bubble.height, isUser ? 0 : avatarSize)
 
-                delegate: Item {
-                    id: msgDelegate
-                    required property var modelData
-                    readonly property bool isUser: modelData.role === "user"
+            // Circular Champo avatar top-aligned beside assistant messages
+            Rectangle {
+                id: avatarCircle
+                visible: !msgDelegate.isUser
+                anchors.left: parent.left
+                anchors.top: bubble.top
+                anchors.topMargin: 2
+                width: msgDelegate.avatarSize
+                height: msgDelegate.avatarSize
+                radius: width / 2
+                color: theme.alpha(theme.surface, 0.96)
+                border.width: 1.2
+                border.color: theme.alpha(theme.accent, 0.55)
 
-                    Layout.fillWidth: true
-                    implicitHeight: bubble.implicitHeight
+                Image {
+                    anchors.fill: parent
+                    anchors.margins: 2
+                    source: Qt.resolvedUrl("assets/champo-mascot.png")
+                    fillMode: Image.PreserveAspectFit
+                    smooth: true
+                    mipmap: true
+                    asynchronous: true
+                    sourceSize.width: 56
+                    sourceSize.height: 56
+                }
+            }
 
-                    Rectangle {
-                        id: bubble
-                        anchors.right: parent.isUser ? parent.right : undefined
-                        anchors.left: parent.isUser ? undefined : parent.left
-                        width: Math.min(parent.width * 0.90, Math.max(80, msgText.implicitWidth + 22))
-                        implicitHeight: bubbleCol.implicitHeight + 16
-                        radius: 10
-                        color: parent.isUser
-                            ? theme.alpha(theme.accent, 0.20)
-                            : theme.alpha(theme.surface, 0.92)
-                        border.width: 1
-                        border.color: parent.isUser
-                            ? theme.alpha(theme.accent, 0.45)
-                            : theme.alpha(theme.border, 0.45)
+            Rectangle {
+                id: bubble
+                anchors.right: msgDelegate.isUser ? parent.right : undefined
+                anchors.left: msgDelegate.isUser ? undefined : avatarCircle.right
+                anchors.leftMargin: msgDelegate.isUser ? 0 : msgDelegate.avatarGap
+                width: Math.min(
+                    msgDelegate.maxBubbleW,
+                    Math.max(msgDelegate.minBubbleW, Math.ceil(msgText.implicitWidth) + 22)
+                )
+                height: bubbleCol.implicitHeight + 16
+                radius: 10
+                color: msgDelegate.isUser
+                    ? theme.alpha(theme.accent, 0.20)
+                    : theme.alpha(theme.surface, 0.92)
+                border.width: 1
+                border.color: msgDelegate.isUser
+                    ? theme.alpha(theme.accent, 0.45)
+                    : theme.alpha(theme.border, 0.45)
 
-                        ColumnLayout {
-                            id: bubbleCol
-                            anchors.fill: parent
-                            anchors.margins: 8
-                            spacing: 4
+                Column {
+                    id: bubbleCol
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.margins: 8
+                    spacing: 4
 
-                            TextEdit {
-                                id: msgText
-                                Layout.fillWidth: true
-                                readOnly: true
-                                selectByMouse: true
-                                textFormat: msgDelegate.isUser ? TextEdit.PlainText : TextEdit.MarkdownText
-                                wrapMode: TextEdit.Wrap
-                                color: theme.fg
-                                selectedTextColor: theme.bg
-                                selectionColor: theme.accent
-                                font.family: theme.fontFamily
-                                font.pixelSize: theme.fontSize
-                                text: msgDelegate.isUser
-                                    ? String(modelData.content || "")
-                                    : MathFormat.formatLatex(String(modelData.content || ""))
-                            }
+                    TextEdit {
+                        id: msgText
+                        width: parent.width
+                        readOnly: true
+                        selectByMouse: true
+                        textFormat: msgDelegate.isUser ? TextEdit.PlainText : TextEdit.MarkdownText
+                        wrapMode: TextEdit.Wrap
+                        color: theme.fg
+                        selectedTextColor: theme.bg
+                        selectionColor: theme.accent
+                        font.family: theme.fontFamily
+                        font.pixelSize: theme.fontSize
+                        text: msgDelegate.isUser
+                            ? String(msgDelegate.modelData.content || "")
+                            : MathFormat.formatLatex(String(msgDelegate.modelData.content || ""))
+                    }
 
-                            Text {
-                                visible: !msgDelegate.isUser && Boolean(modelData.model)
-                                text: String(modelData.provider || "") + " / " + String(modelData.model || "")
-                                color: theme.muted
-                                font.family: theme.fontFamily
-                                font.pixelSize: Math.max(10, theme.fontSize - 3)
-                            }
-                        }
+                    Text {
+                        id: metaText
+                        visible: !msgDelegate.isUser && Boolean(msgDelegate.modelData.model)
+                        width: Math.min(parent.width, implicitWidth)
+                        elide: Text.ElideRight
+                        text: String(msgDelegate.modelData.provider || "") + " / " + String(msgDelegate.modelData.model || "")
+                        color: theme.muted
+                        font.family: theme.fontFamily
+                        font.pixelSize: Math.max(10, theme.fontSize - 3)
                     }
                 }
             }
+        }
+
+        footer: Column {
+            id: footerCol
+            width: msgList.width
+            readonly property bool hasTools: (client.activeTools || []).length > 0
+            readonly property bool isStreaming: client.streamingText.length > 0 || client.busy
+            topPadding: (hasTools || isStreaming) && root.displayMessages.length > 0 ? 10 : 0
+            spacing: 10
 
             // Active tool execution pills
             Repeater {
@@ -217,8 +263,8 @@ Item {
 
                 delegate: Rectangle {
                     required property var modelData
-                    Layout.fillWidth: true
-                    implicitHeight: toolRow.implicitHeight + 12
+                    width: footerCol.width
+                    height: toolRow.implicitHeight + 12
                     radius: 8
                     color: theme.alpha(theme.surface, 0.85)
                     border.width: 1
@@ -252,40 +298,78 @@ Item {
                 }
             }
 
-            // Live streaming response bubble
-            Rectangle {
-                visible: client.streamingText.length > 0 || client.busy
-                Layout.fillWidth: true
-                implicitHeight: streamCol.implicitHeight + 16
-                radius: 10
-                color: theme.alpha(theme.surface, 0.94)
-                border.width: 1
-                border.color: theme.alpha(theme.accent, 0.55)
+            // Live streaming response row with circular Champo avatar
+            Item {
+                visible: footerCol.isStreaming
+                width: footerCol.width
+                height: visible ? Math.max(streamBubble.height, streamAvatar.height) : 0
 
-                ColumnLayout {
-                    id: streamCol
-                    anchors.fill: parent
-                    anchors.margins: 8
-                    spacing: 4
+                Rectangle {
+                    id: streamAvatar
+                    anchors.left: parent.left
+                    anchors.top: streamBubble.top
+                    anchors.topMargin: 2
+                    width: 28
+                    height: 28
+                    radius: 14
+                    color: theme.alpha(theme.surface, 0.96)
+                    border.width: 1.4
+                    border.color: theme.accent
 
-                    Text {
-                        Layout.fillWidth: true
-                        wrapMode: Text.Wrap
-                        color: client.streamingText.length > 0 ? theme.fg : theme.muted
-                        font.family: theme.fontFamily
-                        font.pixelSize: theme.fontSize
-                        textFormat: Text.MarkdownText
-                        text: client.streamingText.length > 0
-                            ? MathFormat.formatLatex(client.streamingText)
-                            : (client.state === "EXECUTING" ? "Running tool…" : "Thinking…")
+                    Image {
+                        anchors.fill: parent
+                        anchors.margins: 2
+                        source: Qt.resolvedUrl("assets/champo-mascot.png")
+                        fillMode: Image.PreserveAspectFit
+                        smooth: true
+                        mipmap: true
+                        asynchronous: true
+                        sourceSize.width: 56
+                        sourceSize.height: 56
                     }
+                }
 
-                    Text {
-                        visible: client.streamingModel.length > 0
-                        text: client.streamingProvider + " / " + client.streamingModel
-                        color: theme.muted
-                        font.family: theme.fontFamily
-                        font.pixelSize: Math.max(10, theme.fontSize - 3)
+                Rectangle {
+                    id: streamBubble
+                    anchors.left: streamAvatar.right
+                    anchors.leftMargin: 8
+                    anchors.right: parent.right
+                    anchors.rightMargin: 16
+                    height: streamCol.implicitHeight + 16
+                    radius: 10
+                    color: theme.alpha(theme.surface, 0.94)
+                    border.width: 1
+                    border.color: theme.alpha(theme.accent, 0.55)
+
+                    Column {
+                        id: streamCol
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.top: parent.top
+                        anchors.margins: 8
+                        spacing: 4
+
+                        Text {
+                            width: parent.width
+                            wrapMode: Text.Wrap
+                            color: client.streamingText.length > 0 ? theme.fg : theme.muted
+                            font.family: theme.fontFamily
+                            font.pixelSize: theme.fontSize
+                            textFormat: Text.MarkdownText
+                            text: client.streamingText.length > 0
+                                ? MathFormat.formatLatex(client.streamingText)
+                                : (client.state === "EXECUTING" ? "Running tool…" : "Thinking…")
+                        }
+
+                        Text {
+                            visible: client.streamingModel.length > 0
+                            width: parent.width
+                            elide: Text.ElideRight
+                            text: client.streamingProvider + " / " + client.streamingModel
+                            color: theme.muted
+                            font.family: theme.fontFamily
+                            font.pixelSize: Math.max(10, theme.fontSize - 3)
+                        }
                     }
                 }
             }

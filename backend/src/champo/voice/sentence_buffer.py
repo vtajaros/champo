@@ -69,10 +69,48 @@ def _normalize_latex_for_speech(text: str) -> str:
     return s.replace("{", " ").replace("}", " ")
 
 
+_TIME_RE = re.compile(
+    r"(?<!\d)(?<!:)(\d{1,2}):(\d{2})(?!:\d)(?!\d)(?:\s*(a\.?m\.?|p\.?m\.?))?\b",
+    re.IGNORECASE,
+)
+
+
+def _normalize_times_for_speech(text: str) -> str:
+    """Convert 24-hour and HH:MM timestamps into natural 12-hour spoken English for TTS."""
+    if ":" not in text:
+        return text
+
+    def _replace(match: re.Match[str]) -> str:
+        raw_hour, raw_min, raw_meridiem = match.group(1), match.group(2), match.group(3)
+        hour = int(raw_hour)
+        minute = int(raw_min)
+        if hour > 23 or minute > 59:
+            return match.group(0)
+
+        if raw_meridiem:
+            meridiem = "AM" if raw_meridiem.lower().startswith("a") else "PM"
+            spoken_hour = hour if 1 <= hour <= 12 else (hour % 12 or 12)
+        else:
+            # Only convert zero-padded hours or 13..23 to avoid ratios such as "2:1".
+            if len(raw_hour) == 1 and hour < 13 and minute != 0:
+                return match.group(0)
+            meridiem = "AM" if hour < 12 else "PM"
+            spoken_hour = hour % 12 or 12
+
+        if minute == 0:
+            return f"{spoken_hour} {meridiem}"
+        if minute < 10:
+            return f"{spoken_hour} oh {minute} {meridiem}"
+        return f"{spoken_hour} {minute} {meridiem}"
+
+    return _TIME_RE.sub(_replace, text)
+
+
 def strip_markdown_for_speech(text: str) -> str:
     """Strip markdown syntax so TTS reads natural prose."""
     cleaned = _FENCED_CODE_RE.sub(" code snippet ", text)
     cleaned = _normalize_latex_for_speech(cleaned)
+    cleaned = _normalize_times_for_speech(cleaned)
     cleaned = _IMAGE_RE.sub(r"\1", cleaned)
     cleaned = _LINK_RE.sub(r"\1", cleaned)
     cleaned = re.sub(r"(?m)^\s*\|?(?:\s*:?-+:?\s*\|)+\s*$", " ", cleaned)

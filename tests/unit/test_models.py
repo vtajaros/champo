@@ -360,7 +360,7 @@ def test_config_voice_defaults_toml_and_env(
     cfg = ChampoConfig()
     assert cfg.tts_enabled is True
     assert cfg.stt_mode is STTMode.AUTO
-    assert cfg.ducking_enabled is True
+    assert cfg.ducking_enabled is False
     assert cfg.piper_model_path is None
     assert cfg.whisper_model_path is None
     assert cfg.whisper_binary == "whisper-cli"

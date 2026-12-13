@@ -353,6 +353,50 @@ async def test_pipewire_ducker_ducks_media_skips_champo_and_restores() -> None:
     assert ["pactl", "set-sink-input-volume", "44", "10%"] in restore_cmds
 
 
+async def test_pipewire_ducker_restores_recreated_firefox_stream_and_persists(
+    tmp_path: Path,
+) -> None:
+    initial_list = """Sink Input #44
+\tDriver: PipeWire
+\tVolume: front-left: 65536 / 100% / 0.00 dB
+\tProperties:
+\t\tapplication.name = "Firefox"
+\t\tapplication.process.binary = "firefox"
+"""
+    # Firefox destroyed #44 and created #99 inheriting PipeWire's ducked 25% volume
+    recreated_list = """Sink Input #99
+\tDriver: PipeWire
+\tVolume: front-left: 16384 /  25% / -36.00 dB
+\tProperties:
+\t\tapplication.name = "Firefox"
+\t\tapplication.process.binary = "firefox"
+"""
+    state_file = tmp_path / "champo_duck_state.json"
+    commands: list[list[str]] = []
+    phase = {"step": "initial"}
+
+    async def runner(cmd: Sequence[str]) -> tuple[int, str, str]:
+        cmd_list = list(cmd)
+        commands.append(cmd_list)
+        if cmd_list[:3] == ["pactl", "list", "sink-inputs"]:
+            return (0, initial_list if phase["step"] == "initial" else recreated_list, "")
+        if cmd_list == ["pactl", "set-sink-input-volume", "44", "100%"]:
+            return (1, "", "No such entity")
+        return (0, "", "")
+
+    ducker = PipeWireDucker(runner=runner, state_path=state_file)
+    await ducker.duck(factor=0.25)
+    assert state_file.is_file()
+
+    # Simulate daemon restart with a fresh ducker instance & recreated Firefox stream #99
+    phase["step"] = "recreated"
+    restarted_ducker = PipeWireDucker(runner=runner, state_path=state_file)
+    await restarted_ducker.restore()
+
+    assert not state_file.exists()
+    assert ["pactl", "set-sink-input-volume", "99", "100%"] in commands
+
+
 # ---------------------------------------------------------------------------
 # 3. STT tests
 # ---------------------------------------------------------------------------

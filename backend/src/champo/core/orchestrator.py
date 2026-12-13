@@ -6,6 +6,7 @@ import asyncio
 import base64
 import binascii
 import contextlib
+import shutil
 import time
 import uuid
 from collections.abc import Callable
@@ -45,12 +46,20 @@ DEFAULT_SYSTEM_PROMPT: str = (
     "with a light touch of charm—never verbose, preachy, or theatrical. Treat casual "
     "adult conversation, slang, Taglish, playful hypotheticals, and everyday profanity "
     "completely normally; never refuse or scold benign questions just because the user "
-    "swears. You live in a narrow desktop side-drawer and often speak replies aloud, so "
-    "prefer brief paragraphs or short bullet lists and avoid wide Markdown tables. When "
+    "swears. You live in a narrow desktop side-drawer. Format replies for fast "
+    "scannability like ChatGPT/Gemini: avoid walls of prose—whenever presenting "
+    "weather, forecasts, calendars, AI usage quotas, stats, steps, or multi-point "
+    "answers, use a short **bold title** and concise bullet points with **bold labels** "
+    "(e.g. `- **Now:** 27.4°C, Clear (feels like 30.8°C)`) separated by clean spacing. "
+    "Avoid wide Markdown tables; keep casual 1-line banter natural. When "
     "the user tells you their name, nickname, or any personal preference to remember, "
-    "immediately save it with `set_preference` so it persists across sessions. Use "
-    "available tools when requested, respect permission boundaries, and clearly report "
-    "when an action is denied or unavailable."
+    "immediately save it with `set_preference` so it persists across sessions. Answer "
+    "general knowledge, trivia, and casual questions directly from your own knowledge "
+    "WITHOUT calling any tools. Only call search/file/memory tools (`web_search`, "
+    "`search_notes`, `find_files`, `search_text`, `search_memory`) when the user "
+    "explicitly asks about their local files, notes, past chats, or to open a webpage "
+    "in Firefox. Use available tools when requested, respect permission boundaries, and "
+    "clearly report when an action is denied or unavailable."
 )
 
 _HISTORY_PAGE_SIZE = 500
@@ -198,6 +207,7 @@ class Orchestrator:
         self._enrolling_wake: bool = False
         self._enroll_cooldown_until_ms: int = 0
         self._ptt_partial_task: asyncio.Task[None] | None = None
+        self._paused_media_players: list[str] = []
 
         self._fsm.add_listener(self._on_fsm_transition)
         if self._voice_controller is not None:
@@ -243,6 +253,81 @@ class Orchestrator:
         """Attach or replace the async event sink."""
         self._event_sink = event_sink
 
+    async def _pause_background_media(self) -> None:
+        """Pause any actively playing MPRIS media players before voice capture."""
+        if self._paused_media_players:
+            return
+        playerctl = shutil.which("playerctl")
+        if playerctl is None:
+            return
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                playerctl,
+                "-l",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=1.5)
+            if proc.returncode != 0:
+                return
+            players = [
+                p.strip()
+                for p in stdout.decode("utf-8", errors="replace").splitlines()
+                if p.strip()
+            ]
+            paused: list[str] = []
+            for player in players:
+                st_proc = await asyncio.create_subprocess_exec(
+                    playerctl,
+                    "-p",
+                    player,
+                    "status",
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                st_out, _ = await asyncio.wait_for(st_proc.communicate(), timeout=1.0)
+                is_playing = (
+                    st_proc.returncode == 0
+                    and st_out.decode("utf-8", errors="replace").strip().lower() == "playing"
+                )
+                if is_playing:
+                    p_proc = await asyncio.create_subprocess_exec(
+                        playerctl,
+                        "-p",
+                        player,
+                        "pause",
+                        stdout=asyncio.subprocess.DEVNULL,
+                        stderr=asyncio.subprocess.DEVNULL,
+                    )
+                    await asyncio.wait_for(p_proc.wait(), timeout=1.0)
+                    paused.append(player)
+            self._paused_media_players = paused
+        except Exception:
+            pass
+
+    async def _resume_background_media(self) -> None:
+        """Resume any MPRIS media players that Champo paused for a voice interaction."""
+        players = list(self._paused_media_players)
+        self._paused_media_players.clear()
+        if not players:
+            return
+        playerctl = shutil.which("playerctl")
+        if playerctl is None:
+            return
+        for player in players:
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    playerctl,
+                    "-p",
+                    player,
+                    "play",
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                await asyncio.wait_for(proc.wait(), timeout=1.0)
+            except Exception:
+                pass
+
     async def _on_fsm_transition(
         self,
         prev_state: AssistantState,
@@ -250,6 +335,8 @@ class Orchestrator:
         turn_id: str | None,
         reason: str,
     ) -> None:
+        if state is AssistantState.IDLE and self._paused_media_players:
+            asyncio.create_task(self._resume_background_media())
         if self._event_sink is not None:
             await self._event_sink.on_state_changed(
                 state=state,
@@ -644,6 +731,15 @@ class Orchestrator:
             finally:
                 self._barge_in_pending = False
 
+        # Pause any playing background media (Firefox, Spotify, etc.) before listening
+        # so background audio doesn't bleed into the mic.
+        await self._pause_background_media()
+
+        if self._sfx_player is not None:
+            # Await the activation chime before opening pw-record so the mic never
+            # captures our own speaker beep as user speech.
+            await self._sfx_player.play("listen")
+
         try:
             await vc.start_listening()
         except Exception:
@@ -664,8 +760,6 @@ class Orchestrator:
             reason="barge_in" if was_speaking else "ptt_started",
         )
         await self._emit_voice_updated(await vc.status_dict())
-        if self._sfx_player is not None:
-            self._sfx_player.play_async("listen")
         await self._stop_ptt_partial_task()
         self._ptt_partial_task = asyncio.create_task(self._ptt_partial_loop(vc))
         return {"listening": True}
@@ -694,6 +788,8 @@ class Orchestrator:
         last_text = ""
         saw_speech = False
         quiet_sec = 0.0
+        idle_sec = 0.0
+        idle_timeout_sec = 5.0
         elapsed_since_stt = 0.0
         tick_sec = 0.2
         try:
@@ -717,14 +813,27 @@ class Orchestrator:
                 if speaking_now is True:
                     saw_speech = True
                     quiet_sec = 0.0
+                    idle_sec = 0.0
                 elif speaking_now is False and saw_speech:
                     quiet_sec += tick_sec
                     if quiet_sec >= 1.0:
                         self._ptt_partial_task = None
                         await self.stop_ptt()
                         return
+                elif not saw_speech:
+                    idle_sec += tick_sec
+                    if idle_sec >= idle_timeout_sec:
+                        self._ptt_partial_task = None
+                        await vc.abort_listening()
+                        if self._fsm.state is AssistantState.LISTENING:
+                            await self._fsm.transition(
+                                AssistantState.IDLE,
+                                reason="ptt_idle_timeout",
+                            )
+                        await self._emit_voice_updated(await vc.status_dict())
+                        return
 
-                if elapsed_since_stt < 1.0:
+                if not saw_speech or elapsed_since_stt < 1.0:
                     continue
                 elapsed_since_stt = 0.0
 
@@ -1067,15 +1176,25 @@ class Orchestrator:
             )
         return True
 
-    async def _effective_system_prompt(self) -> str:
-        """Build the per-turn system prompt, appending saved user preferences if available."""
+    async def _effective_system_prompt(self, user_text: str = "") -> str:
+        """Build the per-turn system prompt with saved preferences and live desktop context."""
+        from champo.tools.desktop.desktop_context_tools import build_desktop_context_block
+
+        parts: list[str] = [self._system_prompt]
         list_prefs = getattr(self._session_store, "list_preferences", None)
         if callable(list_prefs):
             prefs = await list_prefs()
             if isinstance(prefs, dict) and prefs:
                 pairs = "; ".join(f"{k}={v}" for k, v in prefs.items())
-                return f"{self._system_prompt}\n\nKnown user preferences: {pairs}"
-        return self._system_prompt
+                parts.append(f"Known user preferences: {pairs}")
+        if user_text:
+            desktop_ctx = build_desktop_context_block(user_text)
+            if desktop_ctx:
+                parts.append(
+                    "Use the following live local desktop data to answer the user directly:\n"
+                    + desktop_ctx
+                )
+        return "\n\n".join(parts)
 
     async def set_provider(
         self,
@@ -1372,7 +1491,7 @@ class Orchestrator:
                 round_tool_calls: list[ToolCall] = []
                 round_provider_metadata: dict[str, Any] = {}
                 fallback_error_emitted = False
-                effective_system_prompt = await self._effective_system_prompt()
+                effective_system_prompt = await self._effective_system_prompt(user_msg.content)
 
                 async for envelope in self._provider_manager.stream_with_fallback(
                     messages=request_messages,

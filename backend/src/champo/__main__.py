@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import contextlib
 import logging
+import os
 import signal
 from pathlib import Path
 from typing import Any
@@ -18,6 +19,11 @@ from champo.providers.gemini_provider import GeminiProvider
 from champo.providers.groq_provider import GroqProvider
 from champo.providers.manager import ProviderManager
 from champo.providers.ollama_provider import OllamaProvider
+from champo.providers.openai_compat_provider import (
+    CloudflareProvider,
+    NvidiaProvider,
+    OpenRouterProvider,
+)
 from champo.security.secrets import SecretStore
 from champo.storage.sqlite_store import SqliteMemoryStore
 from champo.tools.builtin import register_builtin_tools
@@ -42,6 +48,28 @@ from champo.voice import (
 logger = logging.getLogger("champo.daemon")
 
 
+def _load_dotenv_into_environ(paths: tuple[Path, ...]) -> None:
+    """Load simple KEY=VALUE env files into os.environ without overwriting existing vars."""
+    for path in paths:
+        if not path.is_file():
+            continue
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            continue
+        for raw_line in lines:
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            if line.startswith("export "):
+                line = line[len("export ") :].strip()
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip().strip('"').strip("'")
+            if key and val and not os.environ.get(key):
+                os.environ[key] = val
+
+
 def _build_runtime_components(
     config: ChampoConfig | None = None,
 ) -> tuple[
@@ -56,6 +84,19 @@ def _build_runtime_components(
     secret_store = SecretStore()
     groq_provider = GroqProvider(secret_store=secret_store)
     gemini_provider = GeminiProvider(secret_store=secret_store)
+    openrouter_provider = OpenRouterProvider(
+        secret_store=secret_store,
+        default_model=cfg.default_openrouter_model,
+    )
+    nvidia_provider = NvidiaProvider(
+        secret_store=secret_store,
+        default_model=cfg.default_nvidia_model,
+    )
+    cloudflare_provider = CloudflareProvider(
+        secret_store=secret_store,
+        account_id=cfg.cloudflare_account_id,
+        default_model=cfg.default_cloudflare_model,
+    )
     ollama_provider = OllamaProvider(
         base_url=cfg.ollama_base_url,
         default_model=cfg.default_ollama_model,
@@ -66,6 +107,12 @@ def _build_runtime_components(
         active_model = cfg.default_groq_model
     elif cfg.default_provider == "gemini":
         active_model = cfg.default_gemini_model
+    elif cfg.default_provider == "openrouter":
+        active_model = cfg.default_openrouter_model
+    elif cfg.default_provider == "nvidia":
+        active_model = cfg.default_nvidia_model
+    elif cfg.default_provider == "cloudflare":
+        active_model = cfg.default_cloudflare_model
     elif cfg.default_provider == "ollama":
         active_model = cfg.default_ollama_model
 
@@ -73,6 +120,9 @@ def _build_runtime_components(
         providers={
             "groq": groq_provider,
             "gemini": gemini_provider,
+            "openrouter": openrouter_provider,
+            "nvidia": nvidia_provider,
+            "cloudflare": cloudflare_provider,
             "ollama": ollama_provider,
         },
         secret_store=secret_store,
@@ -167,6 +217,8 @@ async def run_daemon(config: ChampoConfig | None = None) -> None:
 
     if isinstance(orchestrator.session_store, SqliteMemoryStore):
         await orchestrator.session_store.initialize()
+    if orchestrator.voice_controller is not None:
+        await orchestrator.voice_controller.recover_ducking()
     await knowledge_index.initialize()
     await mcp_manager.start(orchestrator.tool_registry)
 
@@ -213,6 +265,12 @@ def main(argv: list[str] | None = None) -> None:
         format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
     )
     args = _parse_args(argv)
+    _load_dotenv_into_environ(
+        (
+            Path.home() / ".config" / "champo" / "secrets.env",
+            Path.home() / ".config" / "llama-xd" / "env",
+        )
+    )
     cfg = ChampoConfig.load()
     updates: dict[str, Any] = {}
     if args.dev_tools:

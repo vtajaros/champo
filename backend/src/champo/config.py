@@ -78,6 +78,10 @@ class ChampoConfig(BaseSettings):
     default_provider: str = "groq"
     default_groq_model: str = "openai/gpt-oss-20b"
     default_gemini_model: str = "gemini-3.5-flash-lite"
+    default_openrouter_model: str = "openrouter/free"
+    default_nvidia_model: str = "nvidia/nemotron-3.5-lightning-30b-a3b"
+    default_cloudflare_model: str = "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
+    cloudflare_account_id: str | None = None
     ollama_base_url: str = "http://127.0.0.1:11434"
     default_ollama_model: str = "qwen3:4b"
     routing_mode: RoutingMode = RoutingMode.AUTO
@@ -96,7 +100,7 @@ class ChampoConfig(BaseSettings):
     sfx_enabled: bool = True
     audio_input_target: str = "auto_internal"
     stt_mode: STTMode = STTMode.AUTO
-    ducking_enabled: bool = True
+    ducking_enabled: bool = False
     duck_factor: float = 0.45
     piper_model_path: Path | None = None
     kokoro_voice: str = "am_puck"

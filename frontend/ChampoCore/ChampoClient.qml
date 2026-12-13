@@ -219,10 +219,6 @@ Item {
             if (Array.isArray(msg.providers) && msg.providers.length > 0) {
                 root.providers = msg.providers;
             }
-            if (prevProvider !== root.activeProvider && root.messages.length > 0) {
-                root.lastToast = "Switched to " + root.activeProvider + " (conversation context carried over)";
-                toastClearTimer.restart();
-            }
             root.pendingTransfer = null;
             return;
         }
@@ -284,11 +280,6 @@ Item {
                     completion_tokens: Number(root.usageSession.completion_tokens || 0) + Number(msg.usage.completion_tokens || 0),
                     by_provider: prevByProv
                 };
-            }
-            if (msg.fallback_used) {
-                root.lastToast = "Fallback used: " + String(msg.provider || "")
-                    + (msg.context_isolated ? " (turn isolated)" : "");
-                toastClearTimer.restart();
             }
             root.turnCompleted(msg);
             return;
@@ -396,9 +387,14 @@ Item {
         }
 
         if (msg.type === "error") {
-            root.lastError = String(msg.message || msg.code || "Unknown error");
-            errorAutoClearTimer.restart();
             root.errorReceived(msg);
+            // Suppress silent recoverable fallback notices (e.g. Groq rate-limited -> fell back)
+            var errMsg = String(msg.message || msg.code || "Unknown error");
+            if (Boolean(msg.recoverable) && (msg.code === "RATE_LIMIT" || errMsg.indexOf("fell back to") !== -1)) {
+                return;
+            }
+            root.lastError = errMsg;
+            errorAutoClearTimer.restart();
             return;
         }
 
@@ -543,7 +539,16 @@ Item {
     }
 
     function togglePtt(callback) {
-        if (root.listening) return stopPtt(callback);
+        if (root.speaking || root.state === "SPEAKING") {
+            if (root.busy) return cancelTurn(callback);
+            return stopTts(callback);
+        }
+        if (root.listening || root.state === "LISTENING") {
+            return cancelTurn(callback);
+        }
+        if (root.busy) {
+            return cancelTurn(callback);
+        }
         return startPtt(callback);
     }
 

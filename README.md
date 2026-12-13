@@ -23,28 +23,32 @@
 
 ---
 
-**CHAMPO** pairs a pure-view **Quickshell (QML)** Wayland overlay with a single-source-of-truth **Python `asyncio`** daemon (`champo-daemon`) and a **3.5 MB native Rust** always-on wake listener (`champo-ear`) communicating over a local Unix Domain Socket (`$XDG_RUNTIME_DIR/champo.sock`) via NDJSON v1. All API keys, memory, voiceprints, and tools stay local on your machine—QML never touches secrets or calls LLM APIs directly.
+**CHAMPO** pairs a pure-view **Quickshell (QML)** Wayland overlay with a single-source-of-truth **Python `asyncio`** daemon (`champo-daemon`) and a **3.5 MB native Rust** always-on wake listener (`champo-ear`) communicating over a local Unix Domain Socket (`$XDG_RUNTIME_DIR/champo.sock`) via NDJSON v1. It supports six AI provider adapters, local-first memory and desktop tools, and hands-free voice; API keys and voiceprints stay local—QML never touches secrets or calls LLM APIs directly.
 
 | Pillar | What It Does |
 |---|---|
-| **Multi-Provider AI & Auto Routing** | Smart load-balancing across **Groq** and **Google Gemini**, with automatic 3rd-tier offline failover to local **Ollama** (`qwen3:4b`). |
-| **Native Rust Voice & Kokoro TTS** | Always-on **3.5 MB** Rust `"Hey Champo"` voiceprint listener, FFT adaptive VAD, live dictation, 2.5s follow-up window, and local **Kokoro-82M** neural TTS. |
-| **Safe 3-Tier Desktop Automation** | Zero `shell=True` and zero file-delete tools—Hyprland Lua/legacy control, workspace app launcher, Weather, Tether timers, media, and Tier-2 `ffmpeg` / MCP. |
+| **Multi-Provider AI & Auto Routing** | Deterministic routing and retryable fallback across configured **Groq**, **Gemini**, **OpenRouter**, **NVIDIA NIM**, and **Cloudflare Workers AI**, with optional local **Ollama** fallback. |
+| **Native Rust Voice & Kokoro TTS** | Always-on **3.5 MB** Rust `"Hey Champo"` voiceprint listener, FFT adaptive VAD, live dictation, 2.5s follow-up window, PipeWire media ducking, and local **Kokoro-82M** neural TTS. |
+| **Safe 3-Tier Desktop Automation** | Zero `shell=True` and zero file-delete tools—Hyprland control, workspace app launcher, Weather/calendar/AI quota context, Tether timers, media, and Tier-2 `ffmpeg` / MCP. |
 | **Local Memory & Obsidian RAG** | Encrypted-permission (`0600`) SQLite `WAL` + `FTS5` for sessions, auto-injected user preferences, reminders, and local Markdown vault search. |
-| **Caelestia Quickshell UI** | Wallpaper-synced right-edge concave-fillet drawer, avatar-only wake tab, 2×3 Bento quick actions, collapsible Settings, and interactive mascot easter egg. |
+| **Caelestia Quickshell UI** | Wallpaper-synced right-edge drawer, grouped provider/model picker, Auto/Manual routing and thinking controls, per-provider usage strip, 2×3 Bento actions, and inline LaTeX rendering. |
 
 ---
 
 ## Features
 
-### 🧠 Multi-Provider AI, Auto Load-Balancing & 3-Tier Failover
+### 🧠 Multi-Provider AI, Auto Routing & Fallback
 
-- **Three Backends Behind One Interface (`BaseAIProvider`)**:
+- **Six Provider Adapters Behind One Interface (`BaseAIProvider`)**:
   - **Groq**: `openai/gpt-oss-20b`, `openai/gpt-oss-120b`, `qwen/qwen3.8-27b`
   - **Google Gemini**: `gemini-3.5-flash-lite`, `gemini-4-hydrogen`, `gemini-3.8-flash` (with native `thinking_level` & `thought_signature` preservation)
+  - **OpenRouter**: OpenAI-compatible streaming API, including `openrouter/free`, `openrouter/auto`, and selected free models.
+  - **NVIDIA NIM**: OpenAI-compatible streaming API with Nemotron models and tool calling.
+  - **Cloudflare Workers AI**: OpenAI-compatible streaming API with Llama and Qwen models (text generation; configure an account ID).
   - **Ollama (Offline Local)**: `qwen3:4b` (or any installed local model at `127.0.0.1:11434`)
-- **Smart Auto Routing & 3-Tier Cascade**: Alternates everyday turns across Groq and Gemini to protect free-tier quotas, routes long/complex reasoning to Gemini, and cascades automatically (`Primary → Secondary → Local Ollama`) on `429` rate limits or outages.
-- **Hands-Free Always Auto; Manual in Drawer**: Voice turns always use Auto routing, while opening the drawer lets you manually switch providers, models, or thinking levels alongside a live per-provider token usage bar.
+- **Smart Auto Routing & Fallback**: Routes long prompts, attachments, and deep-reasoning requests to Gemini; balances ordinary turns across configured remote providers; and retries other available providers on retryable failures before falling back to reachable local Ollama.
+- **Provider and Model Controls**: The drawer shows provider readiness, groups models by provider, and exposes Auto/Manual routing, supported thinking levels, and a live per-provider input/output token usage strip. Provider switches can ask whether to carry the conversation over or start with isolated context.
+- **Hands-Free Always Auto; Manual in Drawer**: Voice turns always use Auto routing, while the drawer provides the same provider, model, route, and thinking controls.
 
 ### 🎙️ Native Rust Hands-Free Voice & Local Neural TTS
 
@@ -54,12 +58,13 @@
   - Rising two-tone PipeWire wake beep on `"Hey Champo"` and `Super+Space`.
   - Live interim dictation streamed directly into the drawer chatbox (`voice.speech_partial`).
   - Polite instant submit cues (*"please"*, *"thanks"*, *"thank you"*) and a **2.5s post-response follow-up listening window** (no wake word needed for follow-ups).
-  - Voice prompts speak replies aloud via lazy-loaded **Kokoro-82M** (`am_puck`, auto-unloads after 5m idle to keep RAM low) with gentle PipeWire audio ducking; typed drawer chats stay text-only.
+  - Voice prompts speak replies aloud via lazy-loaded **Kokoro-82M** (`am_puck`, auto-unloads after 5m idle to keep RAM low) with optional PipeWire media ducking and recovery after daemon restarts; typed drawer chats stay text-only.
+  - Sentence-aware TTS cleans Markdown and reads common LaTeX math and clock times naturally; inline and display LaTeX in chat renders as Unicode math without a WebEngine.
 
 ### 🖥️ Safe Desktop Automation (3-Tier Permission Model)
 
 - **Strict Safety Contract**: No arbitrary shell execution (`shell=True` forbidden), Pydantic argument validation, `shutil.which` dependency checks, and zero destructive file-delete tools.
-- **Tier 0 (Read-Only — Silent Auto-Execute)**: `get_current_time`, `get_system_summary`, `get_weather` (reads Quickshell's local `hyprdeck-weather` cache in <1ms), `list_windows`, `find_files` (`fd`), `search_text` (`rg`), memory & Obsidian vault search.
+- **Tier 0 (Read-Only — Silent Auto-Execute)**: `get_current_time`, `get_system_summary`, `get_weather` (reads Quickshell's local `hyprdeck-weather` cache in <1ms), `get_calendar_events`, `get_ai_usage`, `list_windows`, `find_files` (`fd`), `search_text` (`rg`), memory & Obsidian vault search.
 - **Tier 1 (Reversible — Auto-Execute + Status Pill)**:
   - **Hyprland Control**: `switch_workspace`, `focus_window`, `close_window` (supports both Hyprland Lua `hl.dsp.*` and legacy dispatchers).
   - **Apps & Browser**: `launch_app` (`.desktop`-only with optional `workspace=N` targeting) and `web_search` (detached Firefox tab/window with workspace targeting).
@@ -72,11 +77,14 @@
 - **SQLite (`WAL`, `chmod 600`) + `FTS5`**: Persists conversation sessions, full-text searchable history (`search_memory`), reminders (`add_reminder`, `list_reminders`), and user preferences (`set_preference` / `get_preference`).
 - **Automatic Preference Injection**: Saved names, nicknames, and personal preferences are injected into the system prompt on every turn across all sessions and reboots.
 - **Local Markdown / Obsidian RAG**: Indexes local notes into `knowledge.db` (`FTS5`) for instant `search_notes` and `read_note` retrieval.
+- **Relevant Desktop Context**: Weather, upcoming calendar events, and AI-provider quota summaries are read from local Quickshell caches when a prompt asks about them; explicit read-only tools are also available.
 
 ### 🎨 Caelestia Quickshell UI & Mascot Easter Egg
 
 - **Morphing Wayland Overlays**: Wallpaper-synced right-edge concave-fillet drawer (`ChampoDrawer.qml`) and an ultra-minimal avatar-only wake tab (`ChampoWakePill.qml`) that auto-opens the drawer as soon as Champo begins outputting or speaking.
-- **Clean Layout**: Time-aware empty-state hero with a **2×3 Bento Quick-Action Grid** (`Weather`, `Timer 5m`, `Windows`, `System`, `Media`, `Reminders`), compact merged model + usage row, collapsible **Settings (`󰒓`)**, and auto-dismissing error banners.
+- **Provider Controls & Usage**: Grouped provider/model picker with credential readiness, Auto/Manual route toggle, supported thinking-level controls, and a collapsible per-provider token usage breakdown.
+- **Clean Layout**: Time-aware empty-state hero with a **2×3 Bento Quick-Action Grid** (`Weather`, `Timer 5m`, `Windows`, `System`, `Media`, `Reminders`), collapsible **Settings (`󰒓`)**, and auto-dismissing error banners.
+- **Math in Chat**: Common inline/display LaTeX is rendered as Unicode symbols and scripts without embedding a browser engine.
 - **Cat Petting Easter Egg**: Click Champo's avatar (hero or header) 3 times for a synthesized **`meow`** (`Meow~ 🐾`), or 5 times for a warm 25Hz **`purr`** (`purrrr… 🐾`)!
 
 ---
@@ -92,6 +100,8 @@
 | End with **"please"** / **"thanks"** | Submit voice prompt immediately without waiting for silence |
 | Speak within **2.5s** after reply | Follow-up conversation without repeating *"Hey Champo"* |
 | Click Champo avatar **3× / 5×** | Synthesized **Meow~** / **Purr** easter egg |
+| `/model`, `/route`, `/think` | Browse models or change routing and thinking level |
+| `/voice`, `/mute`, `/stop`, `/history`, `/settings`, `/status` | Control voice, playback, history, settings, and inspect current usage |
 
 ---
 
@@ -112,7 +122,7 @@ sudo systemctl enable --now ollama
 ollama pull qwen3:4b
 ```
 
-Ollama keeps `qwen3:4b` unloaded when idle and automatically steps in whenever both Groq and Gemini are rate-limited or offline.
+Ollama keeps `qwen3:4b` unloaded when idle and can act as the local fallback when configured remote providers fail with retryable errors.
 
 </details>
 
@@ -123,7 +133,7 @@ git clone https://github.com/vtajaros/champo.git
 cd champo
 
 # Python 3.12 daemon + voice dependencies
-uv sync --extra dev --extra voice
+uv sync --group dev
 
 # Native Rust wake listener (champo-ear) & sub-5ms CLI (champo-ctl)
 cd rust && cargo build --release && cd ..
@@ -136,15 +146,21 @@ Store keys in your system keyring or create `~/.config/champo/secrets.env` (`chm
 ```env
 CHAMPO_GROQ_API_KEY=gsk_...
 CHAMPO_GEMINI_API_KEY=AIza...
+CHAMPO_OPENROUTER_API_KEY=sk-or-...
+CHAMPO_NVIDIA_API_KEY=nvapi-...
+CHAMPO_CLOUDFLARE_API_KEY=...
+CHAMPO_CLOUDFLARE_ACCOUNT_ID=...
 ```
+
+Only configure the providers you use. Keys can also be stored in the system keyring; Cloudflare requires both an API token and account ID. Local Ollama does not require an API key.
 
 ### 4. Enable `systemd --user` Services & Quickshell
 
 ```bash
 # Install and start user services
-cp systemd/champo.service systemd/champo-wake.service ~/.config/systemd/user/
+cp systemd/champo.service systemd/champo-ear.service ~/.config/systemd/user/
 systemctl --user daemon-reload
-systemctl --user enable --now champo.service champo-wake.service
+systemctl --user enable --now champo.service champo-ear.service
 
 # Symlink the reusable QML module into Quickshell
 ln -s "$(pwd)/frontend/ChampoCore" ~/.config/quickshell/ChampoCore
@@ -158,9 +174,9 @@ Open the Champo drawer (`Super+Shift+C`), click **`󰒓` Settings**, and record 
 |---|---|---|
 | `uv run champo-daemon` | repo root | Run backend daemon in foreground |
 | `uv run champo-cli` | repo root | Headless interactive IPC CLI client |
-| `uv run pytest -q` | repo root | Run offline Python unit & IPC test suite (236 tests) |
+| `uv run pytest -q` | repo root | Run the offline Python unit & IPC test suite |
 | `uv run ruff check .` | repo root | Lint Python codebase |
-| `uv run mypy backend/src` | repo root | Strict static type checking across 56 modules |
+| `uv run mypy backend/src` | repo root | Strict static type checking across 58 modules |
 | `cargo test` | `rust/` | Run Rust `champo-ctl` & `champo-ear` tests (16 tests) |
 | `cargo build --release` | `rust/` | Build optimized native Rust binaries |
 
@@ -181,8 +197,8 @@ flowchart LR
     end
     subgraph Daemon [Python asyncio — champo-daemon]
         IPC[NDJSON Unix Socket] --> Orch[Orchestrator &amp; FSM]
-        Orch --> PM[ProviderManager<br/>Groq ↔ Gemini → Ollama]
-        Orch --> Tools[3-Tier ToolRegistry<br/>Hyprland / Weather / Tether / MCP]
+        Orch --> PM[ProviderManager<br/>Groq · Gemini · OpenRouter · NVIDIA · Cloudflare · Ollama]
+        Orch --> Tools[3-Tier ToolRegistry<br/>Hyprland / Weather / Calendar / AI usage / Tether / MCP]
         Orch --> Mem[SQLite WAL + FTS5<br/>Memory &amp; Vault RAG]
         Orch --> TTS[Kokoro-82M Neural TTS<br/>Lazy-Load / 5m Idle Unload]
     end
@@ -198,18 +214,18 @@ champo/
 ├── backend/src/champo/
 │   ├── core/            # FSM, Orchestrator, Pydantic models, typed errors
 │   ├── ipc/             # Unix socket NDJSON v1 server & protocol schemas
-│   ├── providers/       # Groq, Gemini, Ollama adapters, Auto router & 3-tier fallback
+│   ├── providers/       # Groq, Gemini, Ollama, OpenRouter, NVIDIA, Cloudflare & Auto routing
 │   ├── security/        # Keyring + 0600 secrets.env loader (never exposed to QML)
 │   ├── storage/         # SQLite WAL + FTS5 sessions, preferences, reminders & Vault RAG
-│   ├── tools/           # 3-tier ToolRegistry, Hyprland, Weather, Tether, search, ffmpeg, MCP
+│   ├── tools/           # 3-tier ToolRegistry, Hyprland, Weather, Calendar, AI usage, Tether, ffmpeg, MCP
 │   └── voice/           # Kokoro-82M / Piper TTS, Groq / whisper.cpp STT, ducking, SFX
-├── frontend/ChampoCore/ # Reusable QML components (ChampoClient, ChatView, Mascot, Bento grid)
+├── frontend/ChampoCore/ # Reusable QML components (provider controls, usage strip, math renderer, chat)
 ├── rust/
 │   ├── champo-ear/      # Pure-Rust always-on voiceprint wake + FFT VAD + follow-up daemon
 │   └── champo-ctl/      # Sub-5ms native CLI client for Hyprland scripts/hotkeys
-├── systemd/             # systemd --user service units (champo.service, champo-wake.service)
+├── systemd/             # systemd --user service units (champo.service, champo-ear.service)
 ├── docs/                # ARCHITECTURE.md & SOCKET_CONTRACT.md
-└── tests/               # 236 offline pytest unit & IPC integration tests
+└── tests/               # Offline pytest unit & IPC integration tests
 ```
 
 ---

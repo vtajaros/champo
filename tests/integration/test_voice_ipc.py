@@ -334,7 +334,7 @@ async def test_voice_ptt_full_flow_transcript_chunks_tts_and_done(
             ]
             assert len(speaking_true) >= 1
             assert all(e["turn_id"] == turn_id for e in speaking_true)
-            assert tts.spoken == ["Good morning, sir.", "It is 09:36."]
+            assert tts.spoken == ["Good morning, sir.", "It is 9 36 AM."]
             assert len(ducker.duck_calls) == 1
             assert ducker.restore_calls >= 1
         finally:

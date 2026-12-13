@@ -56,6 +56,11 @@ class VoiceController:
         self._sentence_buffer = SentenceBuffer()
         self._speech_queue: asyncio.Queue[str | None] = asyncio.Queue()
         self._speaker_task: asyncio.Task[None] | None = None
+        self._duck_task: asyncio.Task[None] | None = None
+
+    async def recover_ducking(self) -> None:
+        """Restore any stale ducked streams left behind by a prior daemon crash/restart."""
+        await self._ducker.restore()
 
     @property
     def stt_manager(self) -> STTManager:
@@ -175,6 +180,12 @@ class VoiceController:
             with contextlib.suppress(asyncio.CancelledError):
                 await task
 
+        duck_task = self._duck_task
+        self._duck_task = None
+        if duck_task is not None and not duck_task.done():
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await duck_task
+
         # Ensure ducking is restored even if the speaker task had not yet entered finally.
         await self._ducker.restore()
         if self._speaking:
@@ -280,6 +291,7 @@ class VoiceController:
                     self._speaking = True
                     if self.ducking_enabled:
                         duck_task = asyncio.create_task(self._ducker.duck(self._duck_factor))
+                        self._duck_task = duck_task
                         ducked = True
                 await self._emit_speaking_changed(True, chunk)
                 await self._tts_engine.speak_sentence(chunk)
@@ -293,6 +305,8 @@ class VoiceController:
             if duck_task is not None and not duck_task.done():
                 with contextlib.suppress(Exception):
                     await duck_task
+            if self._duck_task is duck_task:
+                self._duck_task = None
             if ducked:
                 await self._ducker.restore()
             if self._speaking:
@@ -339,6 +353,7 @@ class VoiceController:
                     self._speaking = True
                     if self.ducking_enabled:
                         duck_task = asyncio.create_task(self._ducker.duck(self._duck_factor))
+                        self._duck_task = duck_task
                         ducked = True
                 if player_proc is None:
                     player_proc = await kokoro.open_stream_player()
@@ -359,6 +374,8 @@ class VoiceController:
             if duck_task is not None and not duck_task.done():
                 with contextlib.suppress(Exception):
                     await duck_task
+            if self._duck_task is duck_task:
+                self._duck_task = None
             if ducked:
                 await self._ducker.restore()
             if self._speaking:

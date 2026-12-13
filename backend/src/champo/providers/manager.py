@@ -35,6 +35,13 @@ class _ReachableProvider(Protocol):
     async def is_reachable(self) -> bool: ...
 
 
+@runtime_checkable
+class _ReadyProvider(Protocol):
+    """Optional readiness probe for providers requiring extra config (e.g. account_id)."""
+
+    async def is_ready(self) -> bool: ...
+
+
 @dataclass(frozen=True)
 class StreamChunkEnvelope:
     """Provider-annotated stream event yielded by ProviderManager.stream_with_fallback."""
@@ -156,15 +163,25 @@ class ProviderManager:
             return "proceed_isolated"
         return "ask_user"
 
+    async def _provider_availability(self) -> dict[str, bool]:
+        """Compute live availability per registered provider without exposing secrets."""
+        key_status = await self.secret_store.status_map(self.providers.keys())
+        availability: dict[str, bool] = {}
+        for pid, provider in self.providers.items():
+            if pid == "ollama" and isinstance(provider, _ReachableProvider):
+                availability[pid] = bool(await provider.is_reachable())
+            elif isinstance(provider, _ReadyProvider):
+                availability[pid] = bool(await provider.is_ready())
+            else:
+                availability[pid] = bool(key_status.get(pid, False))
+        return availability
+
     async def provider_catalog_snapshot(self) -> list[dict[str, Any]]:
         """Return SOCKET_CONTRACT.md §3.1 providers payload exposing has_key: bool ONLY."""
-        key_status = await self.secret_store.status_map(self.providers.keys())
+        availability = await self._provider_availability()
         snapshot: list[dict[str, Any]] = []
         for provider in self.providers.values():
-            if provider.provider_id == "ollama" and isinstance(provider, _ReachableProvider):
-                has_key = bool(await provider.is_reachable())
-            else:
-                has_key = bool(key_status.get(provider.provider_id, False))
+            has_key = bool(availability.get(provider.provider_id, False))
             snapshot.append(
                 {
                     "id": provider.provider_id,
@@ -194,7 +211,7 @@ class ProviderManager:
         force_auto: bool = False,
     ) -> RouteDecision:
         """Resolve a RouteDecision using current manager state and live key availability."""
-        available_keys = await self.secret_store.status_map(self.providers.keys())
+        available_keys = await self._provider_availability()
         groq_provider = self.providers.get("groq")
         gemini_provider = self.providers.get("gemini")
         default_groq = (
@@ -205,6 +222,11 @@ class ProviderManager:
             if gemini_provider is not None
             else "gemini-3.5-flash-lite"
         )
+        balanced_pool: list[tuple[str, str]] = [
+            (pid, prov.default_model)
+            for pid, prov in self.providers.items()
+            if pid != "ollama" and available_keys.get(pid, False)
+        ]
 
         if provider_override is not None and not force_auto:
             resolved_provider, resolved_model, _ = self.validate_selection(
@@ -220,6 +242,7 @@ class ProviderManager:
                 default_gemini_model=default_gemini,
                 has_attachments=has_attachments,
                 available_keys=available_keys,
+                balanced_pool=balanced_pool,
             )
 
         effective_mode = RoutingMode.AUTO if force_auto else self.routing_mode
@@ -239,6 +262,7 @@ class ProviderManager:
             has_attachments=has_attachments,
             available_keys=available_keys,
             balance_turn_index=balance_idx,
+            balanced_pool=balanced_pool,
         )
 
     def record_usage(self, usage: Usage, *, provider_id: str | None = None) -> None:
@@ -320,7 +344,11 @@ class ProviderManager:
                 raise
 
             candidates: list[tuple[str, str]] = []
-            if (
+            if route.fallback_chain:
+                for fb_id, fb_model in route.fallback_chain:
+                    if fb_id in self.providers and all(cid != fb_id for cid, _ in candidates):
+                        candidates.append((fb_id, fb_model))
+            elif (
                 route.fallback_provider_id is not None
                 and route.fallback_model is not None
                 and route.fallback_provider_id in self.providers

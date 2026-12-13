@@ -64,7 +64,7 @@ impl Default for EarConfig {
             audio_target: "auto_internal".to_string(),
             silence_ms: 1000,
             max_utterance_ms: 12_000,
-            followup_timeout_ms: 2500,
+            followup_timeout_ms: 0,
             trigger_file: None,
         }
     }
@@ -80,7 +80,7 @@ fn usage() -> &'static str {
        --audio-target <name>        PipeWire source ('auto_internal', 'default', or node name)\n\
        --silence-ms <u64>           Trailing silence end-of-speech ms (default: 1000)\n\
        --max-utterance-ms <u64>     Max utterance duration ms (default: 12000)\n\
-       --followup-timeout-ms <u64>  Post-response follow-up timeout ms (default: 2500)\n\
+       --followup-timeout-ms <u64>  Post-response follow-up timeout ms (default: 0 = disabled)\n\
        --trigger-file <path>        Optional file path polled to trigger wake\n"
 }
 
@@ -450,8 +450,11 @@ fn run(cfg: EarConfig) -> Result<(), String> {
                 continue;
             }
 
-            // 2.5s post-response follow-up listening window (no wake word required)
+            // Optional post-response follow-up listening window (disabled when followup_timeout_ms == 0)
             if !capture.active && ipc.take_followup_ready() {
+                if cfg.followup_timeout_ms == 0 {
+                    continue;
+                }
                 vp_buf.clear();
                 vp_in_speech = false;
                 vp_quiet_frames = 0;
@@ -477,7 +480,7 @@ fn run(cfg: EarConfig) -> Result<(), String> {
                     vad.reset();
                     match result {
                         Some((wav_bytes, duration_ms)) => {
-                            ipc.set_awaiting_followup(true);
+                            ipc.set_awaiting_followup(cfg.followup_timeout_ms > 0);
                             eprintln!(
                                 "champo-ear: speech ended ({duration_ms} ms, {} bytes WAV)",
                                 wav_bytes.len()
