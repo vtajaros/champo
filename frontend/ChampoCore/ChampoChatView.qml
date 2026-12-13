@@ -49,8 +49,8 @@ ColumnLayout {
         spacing: 8
 
         ChampoMascot {
-            implicitWidth: 32
-            implicitHeight: 32
+            implicitWidth: 44
+            implicitHeight: 44
             state: client.state
             connected: client.connected
             listening: client.listening

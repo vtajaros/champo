@@ -46,8 +46,8 @@ Item {
 
         ChampoMascot {
             Layout.alignment: Qt.AlignHCenter
-            implicitWidth: 68
-            implicitHeight: 68
+            implicitWidth: 96
+            implicitHeight: 96
             state: client.state
             connected: client.connected
             listening: client.listening

@@ -193,6 +193,8 @@ class Orchestrator:
         self._active_turn: ActiveTurnState | None = None
         self._speaking_turn_id: str | None = None
         self._barge_in_pending: bool = False
+        self._enrolling_wake: bool = False
+        self._enroll_cooldown_until_ms: int = 0
         self._ptt_partial_task: asyncio.Task[None] | None = None
 
         self._fsm.add_listener(self._on_fsm_transition)
@@ -788,13 +790,22 @@ class Orchestrator:
         confidence: float = 1.0,
     ) -> dict[str, Any]:
         """Handle wake-word detection: barge-in if SPEAKING, transition to LISTENING, broadcast."""
-        if self.is_busy or self._fsm.state in (
-            AssistantState.PROCESSING,
-            AssistantState.EXECUTING,
+        if (
+            self._enrolling_wake
+            or self._now_ms() < self._enroll_cooldown_until_ms
+            or self.is_busy
+            or self._fsm.state in (
+                AssistantState.PROCESSING,
+                AssistantState.EXECUTING,
+            )
         ):
             raise ChampoError(
                 code=ErrorCode.BUSY,
-                message="Cannot handle voice wake while a turn is active.",
+                message=(
+                    "Voice enrollment in progress."
+                    if (self._enrolling_wake or self._now_ms() < self._enroll_cooldown_until_ms)
+                    else "Cannot handle voice wake while a turn is active."
+                ),
                 recoverable=True,
             )
 
@@ -878,23 +889,28 @@ class Orchestrator:
         }
 
     async def enroll_wake_sample(self, sample_index: int) -> dict[str, Any]:
-        """Record a 2.2s 'Hey Champo' sample (1..3) for personal voiceprint matching."""
+        """Record a 2.2s 'Hey Champo' sample (1..5) for personal voiceprint matching."""
         from champo.voice.voiceprint import VoiceprintMatcher
 
         vc = self._require_voice_controller()
-        if self.is_busy or vc.listening:
+        if self.is_busy or vc.listening or self._enrolling_wake:
             raise ChampoError(ErrorCode.BUSY, "Cannot enroll voice while active.")
-        await vc._recorder.start()
+        self._enrolling_wake = True
         try:
-            await asyncio.sleep(2.2)
-            wav_bytes = await vc._recorder.stop()
-        except Exception:
-            await vc._recorder.abort()
-            raise
-        matcher = VoiceprintMatcher()
-        res = matcher.save_sample(sample_index, wav_bytes)
-        await self._emit_voice_updated(await vc.status_dict())
-        return res
+            await vc._recorder.start()
+            try:
+                await asyncio.sleep(2.2)
+                wav_bytes = await vc._recorder.stop()
+            except Exception:
+                await vc._recorder.abort()
+                raise
+            matcher = VoiceprintMatcher()
+            res = matcher.save_sample(sample_index, wav_bytes)
+            await self._emit_voice_updated(await vc.status_dict())
+            return res
+        finally:
+            self._enrolling_wake = False
+            self._enroll_cooldown_until_ms = self._now_ms() + 1500
 
     async def clear_wake_enrollment(self) -> dict[str, Any]:
         """Clear saved personal wake-word enrollment samples."""
