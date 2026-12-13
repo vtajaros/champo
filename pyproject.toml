@@ -16,6 +16,7 @@ dependencies = [
     "pydantic-settings>=2.7.0",
     "keyring>=25.5.0",
     "psutil>=6.1.0",
+    "edge-tts>=7.4.2",
 ]
 
 [project.scripts]

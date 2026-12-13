@@ -23,6 +23,8 @@ from champo.tools.builtin import register_builtin_tools
 from champo.tools.desktop import register_desktop_tools
 from champo.tools.registry import ConfirmationGate, ToolRegistry
 from champo.voice import (
+    EdgeTTSEngine,
+    FallbackTTSEngine,
     GroqWhisperSTTEngine,
     PiperTTSEngine,
     PipeWireDucker,
@@ -81,7 +83,10 @@ def build_runtime(
             groq=GroqWhisperSTTEngine(secret_store=secret_store),
             mode=cfg.stt_mode,
         ),
-        tts_engine=PiperTTSEngine(model_path=cfg.piper_model_path),
+        tts_engine=FallbackTTSEngine(
+            primary=EdgeTTSEngine(voice=cfg.edge_tts_voice),
+            fallback=PiperTTSEngine(model_path=cfg.piper_model_path),
+        ),
         ducker=PipeWireDucker(),
         tts_enabled=cfg.tts_enabled,
         ducking_enabled=cfg.ducking_enabled,

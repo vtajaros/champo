@@ -187,3 +187,204 @@ class PiperTTSEngine(BaseTTSEngine):
                 proc.kill()
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(proc.wait(), timeout=0.5)
+
+
+DEFAULT_EDGE_TTS_VOICE = "en-US-AndrewMultilingualNeural"
+_EDGE_PCM_SAMPLE_RATE = 24000
+
+
+class EdgeTTSEngine(BaseTTSEngine):
+    """Expressive free neural TTS via ``edge-tts`` -> ``ffmpeg`` -> PipeWire ``pw-play``."""
+
+    def __init__(
+        self,
+        *,
+        voice: str = DEFAULT_EDGE_TTS_VOICE,
+        rate: str = "+4%",
+        ffmpeg_binary: str | None = None,
+        player_binary: str | None = None,
+        process_factory: ProcessFactory | None = None,
+    ) -> None:
+        self._voice = voice
+        self._rate = rate
+        self._ffmpeg_binary = ffmpeg_binary
+        self._player_binary = player_binary
+        self._process_factory = process_factory
+        self._active_ffmpeg: Any | None = None
+        self._active_player: Any | None = None
+        self._stop_requested: bool = False
+
+    def _resolve_ffmpeg(self) -> str | None:
+        if self._ffmpeg_binary is not None:
+            if self._process_factory is not None:
+                return self._ffmpeg_binary
+            return shutil.which(self._ffmpeg_binary)
+        return shutil.which("ffmpeg")
+
+    def _resolve_player(self) -> str | None:
+        if self._player_binary is not None:
+            if self._process_factory is not None:
+                return self._player_binary
+            return shutil.which(self._player_binary)
+        return shutil.which("pw-play")
+
+    def is_available(self) -> bool:
+        """Return True if ``edge_tts``, ``ffmpeg``, and ``pw-play`` are all available."""
+        try:
+            import edge_tts as _edge_tts  # noqa: F401
+        except ImportError:
+            return False
+        return self._resolve_ffmpeg() is not None and self._resolve_player() is not None
+
+    async def speak_sentence(self, text: str) -> None:
+        """Stream expressive neural audio from ``edge-tts`` through ``ffmpeg`` into ``pw-play``."""
+        cleaned = text.strip()
+        if not cleaned:
+            return
+
+        ffmpeg_bin = self._resolve_ffmpeg()
+        player_bin = self._resolve_player()
+        if ffmpeg_bin is None or player_bin is None:
+            raise ChampoError(
+                ErrorCode.NOT_FOUND,
+                "ffmpeg or pw-play is unavailable for Edge TTS.",
+            )
+
+        import edge_tts
+
+        factory: ProcessFactory = (
+            self._process_factory
+            if self._process_factory is not None
+            else asyncio.create_subprocess_exec
+        )
+
+        self._stop_requested = False
+        ffmpeg_proc = await factory(
+            ffmpeg_bin,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "mp3",
+            "-i",
+            "pipe:0",
+            "-f",
+            "s16le",
+            "-ac",
+            "1",
+            "-ar",
+            str(_EDGE_PCM_SAMPLE_RATE),
+            "pipe:1",
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        player_proc = await factory(
+            player_bin,
+            "--raw",
+            "--rate",
+            str(_EDGE_PCM_SAMPLE_RATE),
+            "--channels",
+            "1",
+            "--format",
+            "s16",
+            "-",
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        self._active_ffmpeg = ffmpeg_proc
+        self._active_player = player_proc
+
+        async def _feed_mp3() -> None:
+            comm = edge_tts.Communicate(cleaned, voice=self._voice, rate=self._rate)
+            try:
+                async for chunk in comm.stream():
+                    if self._stop_requested:
+                        break
+                    if chunk.get("type") == "audio" and ffmpeg_proc.stdin is not None:
+                        data = chunk.get("data")
+                        if isinstance(data, (bytes, bytearray)) and data:
+                            ffmpeg_proc.stdin.write(data)
+                            await ffmpeg_proc.stdin.drain()
+            finally:
+                if ffmpeg_proc.stdin is not None:
+                    with contextlib.suppress(Exception):
+                        ffmpeg_proc.stdin.close()
+
+        async def _pump_pcm() -> None:
+            if ffmpeg_proc.stdout is None or player_proc.stdin is None:
+                return
+            try:
+                while not self._stop_requested:
+                    pcm: bytes = await ffmpeg_proc.stdout.read(_PIPE_CHUNK_BYTES)
+                    if not pcm:
+                        break
+                    player_proc.stdin.write(pcm)
+                    await player_proc.stdin.drain()
+            finally:
+                with contextlib.suppress(Exception):
+                    player_proc.stdin.close()
+
+        try:
+            await asyncio.gather(_feed_mp3(), _pump_pcm())
+            await asyncio.gather(
+                ffmpeg_proc.wait(),
+                player_proc.wait(),
+                return_exceptions=True,
+            )
+        except (BrokenPipeError, ConnectionResetError):
+            if not self._stop_requested:
+                logger.debug("Edge TTS audio pipe closed early.")
+        finally:
+            if self._active_ffmpeg is ffmpeg_proc:
+                self._active_ffmpeg = None
+            if self._active_player is player_proc:
+                self._active_player = None
+
+    async def stop(self) -> None:
+        """Immediately kill active ``ffmpeg`` and ``pw-play`` processes for instant barge-in."""
+        self._stop_requested = True
+        procs = [self._active_player, self._active_ffmpeg]
+        self._active_player = None
+        self._active_ffmpeg = None
+        for proc in procs:
+            if proc is None or proc.returncode is not None:
+                continue
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(proc.wait(), timeout=0.5)
+
+
+class FallbackTTSEngine(BaseTTSEngine):
+    """Uses an expressive primary TTS engine with automatic local Piper offline fallback."""
+
+    def __init__(self, primary: BaseTTSEngine, fallback: BaseTTSEngine) -> None:
+        self._primary = primary
+        self._fallback = fallback
+        self._stopped = False
+
+    def is_available(self) -> bool:
+        return self._primary.is_available() or self._fallback.is_available()
+
+    async def speak_sentence(self, text: str) -> None:
+        self._stopped = False
+        if self._primary.is_available():
+            try:
+                await self._primary.speak_sentence(text)
+                return
+            except Exception as exc:
+                if self._stopped:
+                    return
+                logger.warning("Primary TTS failed (%s); falling back to local Piper.", exc)
+        if not self._stopped and self._fallback.is_available():
+            await self._fallback.speak_sentence(text)
+
+    async def stop(self) -> None:
+        self._stopped = True
+        await asyncio.gather(
+            self._primary.stop(),
+            self._fallback.stop(),
+            return_exceptions=True,
+        )
