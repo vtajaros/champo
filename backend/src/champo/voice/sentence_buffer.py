@@ -40,9 +40,39 @@ _ABBREVIATIONS: frozenset[str] = frozenset(
 )
 
 
+def _normalize_latex_for_speech(text: str) -> str:
+    """Convert common inline/display LaTeX math into natural spoken English for TTS."""
+    if "$" not in text and "\\" not in text:
+        return text
+    s = text.replace("$$", " ").replace("$", " ")
+    s = s.replace(r"\[", " ").replace(r"\]", " ").replace(r"\(", " ").replace(r"\)", " ")
+    s = re.sub(r"\\sqrt\{([^{}]+)\}", r" square root of \1 ", s)
+    s = re.sub(r"\\[dt]?frac\{([^{}]+)\}\{([^{}]+)\}", r" \1 over \2 ", s)
+    replacements = (
+        (r"\approx", " is approximately "),
+        (r"\times", " times "),
+        (r"\cdot", " times "),
+        (r"\div", " divided by "),
+        (r"\pm", " plus or minus "),
+        (r"\neq", " is not equal to "),
+        (r"\leq", " is less than or equal to "),
+        (r"\geq", " is greater than or equal to "),
+        (r"\pi", " pi "),
+        (r"\theta", " theta "),
+        (r"\omega", " omega "),
+        (r"\Omega", " ohms "),
+        (r"\infty", " infinity "),
+    )
+    for cmd, spoken in replacements:
+        s = s.replace(cmd, spoken)
+    s = re.sub(r"\\[A-Za-z]+", " ", s)
+    return s.replace("{", " ").replace("}", " ")
+
+
 def strip_markdown_for_speech(text: str) -> str:
     """Strip markdown syntax so TTS reads natural prose."""
     cleaned = _FENCED_CODE_RE.sub(" code snippet ", text)
+    cleaned = _normalize_latex_for_speech(cleaned)
     cleaned = _IMAGE_RE.sub(r"\1", cleaned)
     cleaned = _LINK_RE.sub(r"\1", cleaned)
     cleaned = re.sub(r"(?m)^\s*\|?(?:\s*:?-+:?\s*\|)+\s*$", " ", cleaned)

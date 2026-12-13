@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Layouts
+import "MathFormat.js" as MathFormat
 
 // Scrollable conversation transcript with dedicated live streaming footer + inline tool badges.
 Item {
@@ -193,7 +194,9 @@ Item {
                                 selectionColor: theme.accent
                                 font.family: theme.fontFamily
                                 font.pixelSize: theme.fontSize
-                                text: String(modelData.content || "")
+                                text: msgDelegate.isUser
+                                    ? String(modelData.content || "")
+                                    : MathFormat.formatLatex(String(modelData.content || ""))
                             }
 
                             Text {
@@ -271,8 +274,9 @@ Item {
                         color: client.streamingText.length > 0 ? theme.fg : theme.muted
                         font.family: theme.fontFamily
                         font.pixelSize: theme.fontSize
+                        textFormat: Text.MarkdownText
                         text: client.streamingText.length > 0
-                            ? client.streamingText
+                            ? MathFormat.formatLatex(client.streamingText)
                             : (client.state === "EXECUTING" ? "Running tool…" : "Thinking…")
                     }
 

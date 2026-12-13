@@ -242,6 +242,16 @@ def test_strip_markdown_never_leaves_stray_asterisks() -> None:
     assert "Weather & Calendar: Real-time local weather." in cleaned
 
 
+def test_strip_markdown_speaks_latex_naturally() -> None:
+    from champo.voice.sentence_buffer import strip_markdown_for_speech
+
+    cleaned = strip_markdown_for_speech(r"$10,000\sqrt{2} \approx 14,142.1356$")
+    assert "\\" not in cleaned
+    assert "$" not in cleaned
+    assert "square root of 2" in cleaned
+    assert "approximately" in cleaned
+
+
 async def test_stream_with_fallback_cascades_to_ollama_when_cloud_rate_limited() -> None:
     from collections.abc import AsyncIterator
     from typing import Any
