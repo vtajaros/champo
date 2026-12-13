@@ -45,7 +45,7 @@ def synthesize_tone_pcm(
 
 
 # Pre-synthesized tiny PCM chimes (generated once, <15 KB total in RAM)
-CHIME_LISTEN_PCM: bytes = synthesize_tone_pcm([(523.25, 0.055), (659.25, 0.075)], volume=0.13)
+CHIME_LISTEN_PCM: bytes = synthesize_tone_pcm([(659.25, 0.065), (880.0, 0.095)], volume=0.32)
 CHIME_CONFIRM_PCM: bytes = synthesize_tone_pcm([(880.0, 0.09), (1174.66, 0.13)], volume=0.15)
 CHIME_ERROR_PCM: bytes = synthesize_tone_pcm([(329.63, 0.08), (261.63, 0.11)], volume=0.12)
 

@@ -11,7 +11,8 @@ Rectangle {
     property bool recording: false
     property int currentStep: 1
     property int enrolledCount: 0
-    property string statusHint: "Record 3 samples of your voice saying 'Hey Champo'."
+    property int maxSamples: 5
+    property string statusHint: "Record 3–5 samples saying 'Hey Champo' (5 is best!)."
 
     visible: open
     implicitHeight: visible ? col.implicitHeight + 20 : 0
@@ -29,7 +30,7 @@ Rectangle {
         RowLayout {
             Layout.fillWidth: true
             Text {
-                text: "Enroll 'Hey Champo' (" + root.enrolledCount + "/3)"
+                text: "Enroll 'Hey Champo' (" + root.enrolledCount + "/" + root.maxSamples + ")"
                 color: theme.fg
                 font.family: theme.fontFamily
                 font.pixelSize: Math.max(11, theme.fontSize - 1)
@@ -56,7 +57,7 @@ Rectangle {
             font.family: theme.fontFamily
             font.pixelSize: Math.max(11, theme.fontSize - 2)
             text: root.recording
-                ? ("Listening… say 'Hey Champo' now (" + root.currentStep + "/3)")
+                ? ("Listening… say 'Hey Champo' now (" + root.currentStep + "/" + root.maxSamples + ")")
                 : root.statusHint
         }
 
@@ -75,7 +76,7 @@ Rectangle {
                     anchors.centerIn: parent
                     text: root.recording
                         ? "Recording (2.2s)…"
-                        : ("Record sample " + root.currentStep + "/3")
+                        : ("Record sample " + root.currentStep + "/" + root.maxSamples)
                     color: theme.bg
                     font.family: theme.fontFamily
                     font.pixelSize: Math.max(11, theme.fontSize - 1)
@@ -93,12 +94,15 @@ Rectangle {
                             root.recording = false;
                             if (ok && data) {
                                 root.enrolledCount = Number(data.enrolled_count || step);
-                                if (root.enrolledCount >= 3) {
+                                if (root.enrolledCount >= root.maxSamples) {
                                     root.currentStep = 1;
-                                    root.statusHint = "Voice enrolled (3/3)! Say 'Hey Champo' hands-free.";
+                                    root.statusHint = "Voice enrolled (5/5)! Say 'Hey Champo' hands-free.";
+                                } else if (root.enrolledCount >= 3) {
+                                    root.currentStep = Math.min(root.maxSamples, step + 1);
+                                    root.statusHint = "Active (" + root.enrolledCount + "/5) — record " + (root.maxSamples - root.enrolledCount) + " more for best accuracy.";
                                 } else {
-                                    root.currentStep = Math.min(3, step + 1);
-                                    root.statusHint = "Saved sample " + step + "/3. Click again for next sample.";
+                                    root.currentStep = Math.min(root.maxSamples, step + 1);
+                                    root.statusHint = "Saved sample " + step + "/" + root.maxSamples + ". Click again for next sample.";
                                 }
                             } else {
                                 root.statusHint = err || "Recording failed — try again.";

@@ -180,10 +180,10 @@ class SessionDeleteRequest(_BaseClientRequest):
 
 
 class VoiceEnrollSampleRequest(_BaseClientRequest):
-    """Record 1 of 3 personal 'Hey Champo' wake-word voiceprint samples."""
+    """Record 1 of 5 personal 'Hey Champo' wake-word voiceprint samples."""
 
     op: Literal["voice.enroll_sample"]
-    sample_index: int = Field(ge=1, le=3)
+    sample_index: int = Field(ge=1, le=5)
 
 
 class VoiceEnrollClearRequest(_BaseClientRequest):

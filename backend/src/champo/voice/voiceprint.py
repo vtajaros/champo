@@ -16,6 +16,7 @@ logger = logging.getLogger(__name__)
 SAMPLE_RATE = 16000
 DEFAULT_ENROLL_DIR = Path.home() / ".local" / "share" / "champo" / "wake" / "enrollments"
 REQUIRED_ENROLLMENT_SAMPLES = 3
+MAX_ENROLLMENT_SAMPLES = 5
 
 
 def _hz_to_mel(hz: float) -> float:
@@ -63,8 +64,34 @@ def wav_to_pcm16(wav_bytes: bytes) -> bytes:
         return wf.readframes(wf.getnframes())
 
 
+def trim_silence(pcm_bytes: bytes, *, sample_rate: int = SAMPLE_RATE) -> bytes:
+    """Trim leading/trailing silence so 2.2s enrolled clips match live VAD speech bursts."""
+    aligned = len(pcm_bytes) - (len(pcm_bytes) % 2)
+    if aligned < 1024:
+        return pcm_bytes[:aligned]
+    samples = np.frombuffer(pcm_bytes[:aligned], dtype="<i2").astype(np.float32) / 32768.0
+    win = max(1, int(0.020 * sample_rate))  # 20ms windows
+    n_wins = len(samples) // win
+    if n_wins < 4:
+        return pcm_bytes[:aligned]
+    framed = samples[: n_wins * win].reshape(n_wins, win)
+    rms = np.sqrt(np.mean(framed * framed, axis=1))
+    peak = float(np.max(rms))
+    if peak < 1e-4:
+        return pcm_bytes[:aligned]
+    # Adaptive threshold: 18% of peak RMS (keeps consonants/onset while dropping room noise)
+    thresh = max(0.008, peak * 0.18)
+    active = np.flatnonzero(rms >= thresh)
+    if active.size == 0:
+        return pcm_bytes[:aligned]
+    start_w = max(0, int(active[0]) - 3)  # 60ms pre-speech pad
+    end_w = min(n_wins, int(active[-1]) + 4)  # 80ms post-speech pad
+    return pcm_bytes[start_w * win * 2 : end_w * win * 2]
+
+
 def extract_mfcc(pcm_bytes: bytes, *, sample_rate: int = SAMPLE_RATE) -> np.ndarray:
     """Compute normalized 13-dim MFCC sequence (T, 13) from 16kHz mono s16le PCM."""
+    pcm_bytes = trim_silence(pcm_bytes, sample_rate=sample_rate)
     aligned = len(pcm_bytes) - (len(pcm_bytes) % 2)
     if aligned < 1024:
         return np.zeros((0, 13), dtype=np.float32)
@@ -140,19 +167,20 @@ class VoiceprintMatcher:
 
     def status(self) -> dict[str, Any]:
         indices: list[int] = []
-        for idx in range(1, REQUIRED_ENROLLMENT_SAMPLES + 1):
+        for idx in range(1, MAX_ENROLLMENT_SAMPLES + 1):
             if (self._enroll_dir / f"sample_{idx}.wav").is_file():
                 indices.append(idx)
         return {
             "enrolled_count": len(indices),
             "required": REQUIRED_ENROLLMENT_SAMPLES,
+            "max_samples": MAX_ENROLLMENT_SAMPLES,
             "ready": len(indices) >= REQUIRED_ENROLLMENT_SAMPLES,
             "indices": indices,
         }
 
     def save_sample(self, index: int, wav_bytes: bytes) -> dict[str, Any]:
-        if index < 1 or index > REQUIRED_ENROLLMENT_SAMPLES:
-            raise ValueError(f"sample_index must be 1..{REQUIRED_ENROLLMENT_SAMPLES}")
+        if index < 1 or index > MAX_ENROLLMENT_SAMPLES:
+            raise ValueError(f"sample_index must be 1..{MAX_ENROLLMENT_SAMPLES}")
         self._enroll_dir.mkdir(parents=True, exist_ok=True)
         path = self._enroll_dir / f"sample_{index}.wav"
         path.write_bytes(wav_bytes)
@@ -161,7 +189,7 @@ class VoiceprintMatcher:
         return self.status()
 
     def clear_samples(self) -> dict[str, Any]:
-        for idx in range(1, REQUIRED_ENROLLMENT_SAMPLES + 1):
+        for idx in range(1, MAX_ENROLLMENT_SAMPLES + 1):
             p = self._enroll_dir / f"sample_{idx}.wav"
             if p.is_file():
                 p.unlink()

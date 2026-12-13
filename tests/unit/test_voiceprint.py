@@ -136,7 +136,7 @@ def test_voiceprint_matcher_enroll_match_and_clear(tmp_path: Path) -> None:
 def test_voiceprint_matcher_rejects_invalid_index(tmp_path: Path) -> None:
     matcher = VoiceprintMatcher(enroll_dir=tmp_path / "enroll")
     with pytest.raises(ValueError, match="sample_index"):
-        matcher.save_sample(4, b"RIFF")
+        matcher.save_sample(6, b"RIFF")
 
 
 def test_auto_router_balances_groq_and_gemini_and_keeps_failover() -> None:

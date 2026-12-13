@@ -817,6 +817,8 @@ class Orchestrator:
             turn_id=speaking_tid if was_speaking else None,
             reason="barge_in" if was_speaking else "voice_wake",
         )
+        if wake_word != "followup" and self._sfx_player is not None:
+            self._sfx_player.play_async("listen")
         await self._emit_voice_wake(wake_word, confidence)
         return {
             "listening": True,
