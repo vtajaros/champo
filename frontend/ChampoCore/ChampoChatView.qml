@@ -278,11 +278,12 @@ ColumnLayout {
             }
 
             Rectangle {
+                readonly property bool canStop: client.busy || client.speaking
                 Layout.preferredWidth: 56
                 Layout.preferredHeight: 28
                 Layout.alignment: Qt.AlignBottom
                 radius: 7
-                color: client.busy
+                color: canStop
                     ? theme.alpha(theme.critical, 0.85)
                     : (promptInput.text.trim().length > 0 && client.connected
                         ? theme.accent
@@ -290,8 +291,8 @@ ColumnLayout {
 
                 Text {
                     anchors.centerIn: parent
-                    text: client.busy ? "Stop" : "Send"
-                    color: client.busy
+                    text: parent.canStop ? "Stop" : "Send"
+                    color: parent.canStop
                         ? "#ffffff"
                         : (promptInput.text.trim().length > 0 && client.connected ? theme.bg : theme.muted)
                     font.family: theme.fontFamily
@@ -304,6 +305,7 @@ ColumnLayout {
                     cursorShape: Qt.PointingHandCursor
                     onClicked: {
                         if (client.busy) client.cancelTurn();
+                        else if (client.speaking) client.stopTts();
                         else root.submitPrompt();
                     }
                 }

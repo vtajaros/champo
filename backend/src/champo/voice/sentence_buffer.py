@@ -45,6 +45,8 @@ def strip_markdown_for_speech(text: str) -> str:
     cleaned = _FENCED_CODE_RE.sub(" code snippet ", text)
     cleaned = _IMAGE_RE.sub(r"\1", cleaned)
     cleaned = _LINK_RE.sub(r"\1", cleaned)
+    cleaned = re.sub(r"(?m)^\s*\|?(?:\s*:?-+:?\s*\|)+\s*$", " ", cleaned)
+    cleaned = cleaned.replace("|", ", ")
     cleaned = _INLINE_CODE_RE.sub(r"\1", cleaned)
     cleaned = _HEADING_RE.sub("", cleaned)
     # Apply emphasis stripping twice to handle nested formatting like **_text_**.

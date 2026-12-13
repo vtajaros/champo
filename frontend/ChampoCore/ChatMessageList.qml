@@ -118,6 +118,7 @@ Item {
                                 Layout.fillWidth: true
                                 readOnly: true
                                 selectByMouse: true
+                                textFormat: msgDelegate.isUser ? TextEdit.PlainText : TextEdit.MarkdownText
                                 wrapMode: TextEdit.Wrap
                                 color: theme.fg
                                 selectedTextColor: theme.bg
