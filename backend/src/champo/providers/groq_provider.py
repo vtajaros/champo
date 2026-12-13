@@ -64,7 +64,7 @@ class GroqProvider(BaseAIProvider):
         self._client_factory: Callable[[str], Any] = (
             client_factory
             if client_factory is not None
-            else (lambda key: groq.AsyncGroq(api_key=key))
+            else (lambda key: groq.AsyncGroq(api_key=key, max_retries=0))
         )
         self._client: Any | None = None
         self._client_key: str | None = None

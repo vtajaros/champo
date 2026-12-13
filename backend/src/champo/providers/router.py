@@ -84,6 +84,7 @@ class ProviderRouter:
         default_gemini_model: str,
         has_attachments: bool = False,
         available_keys: dict[str, bool] | None = None,
+        balance_turn_index: int | None = None,
     ) -> RouteDecision:
         """Select primary and fallback (provider_id, model) for a single user turn."""
         if routing_mode is RoutingMode.MANUAL:
@@ -119,10 +120,20 @@ class ProviderRouter:
             primary_id = "gemini"
             primary_model = default_gemini_model
             reason = "auto_analysis_cue"
+        elif (
+            balance_turn_index is not None
+            and balance_turn_index % 2 == 1
+            and _key_available(available_keys, "gemini")
+        ):
+            primary_id = "gemini"
+            primary_model = default_gemini_model
+            reason = "auto_balanced_gemini"
         else:
             primary_id = "groq"
             primary_model = default_groq_model
-            reason = "auto_fast_default"
+            reason = (
+                "auto_balanced_groq" if balance_turn_index is not None else "auto_fast_default"
+            )
 
         sec_id, sec_model = _secondary_target(
             primary_id,

@@ -87,6 +87,7 @@ class ProviderManager:
             pid: {"requests": 0, "prompt_tokens": 0, "completion_tokens": 0}
             for pid in self.providers
         }
+        self._auto_turn_counter: int = 0
 
     def get_provider(self, provider_id: str) -> BaseAIProvider:
         """Return a registered provider adapter or raise INVALID_REQUEST."""
@@ -190,6 +191,7 @@ class ProviderManager:
         has_attachments: bool = False,
         provider_override: str | None = None,
         model_override: str | None = None,
+        force_auto: bool = False,
     ) -> RouteDecision:
         """Resolve a RouteDecision using current manager state and live key availability."""
         available_keys = await self.secret_store.status_map(self.providers.keys())
@@ -204,7 +206,7 @@ class ProviderManager:
             else "gemini-3.5-flash-lite"
         )
 
-        if provider_override is not None:
+        if provider_override is not None and not force_auto:
             resolved_provider, resolved_model, _ = self.validate_selection(
                 provider_override, model_override, None
             )
@@ -220,16 +222,23 @@ class ProviderManager:
                 available_keys=available_keys,
             )
 
+        effective_mode = RoutingMode.AUTO if force_auto else self.routing_mode
+        balance_idx: int | None = None
+        if effective_mode is RoutingMode.AUTO:
+            balance_idx = self._auto_turn_counter
+            self._auto_turn_counter += 1
+
         return self.router.decide(
             user_text,
             active_provider=self.active_provider,
             active_model=self.active_model,
-            routing_mode=self.routing_mode,
+            routing_mode=effective_mode,
             fallback_enabled=self.fallback_enabled,
             default_groq_model=default_groq,
             default_gemini_model=default_gemini,
             has_attachments=has_attachments,
             available_keys=available_keys,
+            balance_turn_index=balance_idx,
         )
 
     def record_usage(self, usage: Usage, *, provider_id: str | None = None) -> None:

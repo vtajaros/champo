@@ -285,7 +285,7 @@ def test_config_defaults_and_socket_path_resolution(monkeypatch: pytest.MonkeyPa
     assert cfg.default_provider == "groq"
     assert cfg.default_groq_model == "openai/gpt-oss-20b"
     assert cfg.default_gemini_model == "gemini-3.5-flash-lite"
-    assert cfg.routing_mode is RoutingMode.MANUAL
+    assert cfg.routing_mode is RoutingMode.AUTO
     assert cfg.fallback_enabled is True
     assert cfg.context_transfer_policy is ContextTransferPolicy.ASK
     assert cfg.thinking_level is None
@@ -347,7 +347,7 @@ def test_config_load_toml_and_env_precedence(
     missing = ChampoConfig.load(tmp_path / "does-not-exist.toml")
     assert missing.default_provider == "groq"
     assert missing.max_tool_rounds == 8
-    assert missing.routing_mode is RoutingMode.MANUAL
+    assert missing.routing_mode is RoutingMode.AUTO
 
 
 def test_config_voice_defaults_toml_and_env(

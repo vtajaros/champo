@@ -137,3 +137,52 @@ def test_voiceprint_matcher_rejects_invalid_index(tmp_path: Path) -> None:
     matcher = VoiceprintMatcher(enroll_dir=tmp_path / "enroll")
     with pytest.raises(ValueError, match="sample_index"):
         matcher.save_sample(4, b"RIFF")
+
+
+def test_auto_router_balances_groq_and_gemini_and_keeps_failover() -> None:
+    from champo.core.models import RoutingMode
+    from champo.providers.router import ProviderRouter
+
+    router = ProviderRouter()
+    keys = {"groq": True, "gemini": True}
+
+    r0 = router.decide(
+        "open firefox",
+        active_provider="groq",
+        active_model="openai/gpt-oss-20b",
+        routing_mode=RoutingMode.AUTO,
+        fallback_enabled=True,
+        default_groq_model="openai/gpt-oss-20b",
+        default_gemini_model="gemini-3.5-flash-lite",
+        available_keys=keys,
+        balance_turn_index=0,
+    )
+    r1 = router.decide(
+        "what time is it",
+        active_provider="groq",
+        active_model="openai/gpt-oss-20b",
+        routing_mode=RoutingMode.AUTO,
+        fallback_enabled=True,
+        default_groq_model="openai/gpt-oss-20b",
+        default_gemini_model="gemini-3.5-flash-lite",
+        available_keys=keys,
+        balance_turn_index=1,
+    )
+    assert r0.provider_id == "groq"
+    assert r0.fallback_provider_id == "gemini"
+    assert r1.provider_id == "gemini"
+    assert r1.fallback_provider_id == "groq"
+
+
+def test_wake_listener_schedules_followup_after_speaking_ends(tmp_path: Path) -> None:
+    from champo.voice.wake_listener import WakeDaemon
+
+    listener = WakeDaemon(socket_path=tmp_path / "champo.sock")
+    assert listener._followup_ready_at is None
+
+    listener._on_remote_state("SPEAKING")
+    assert listener._awaiting_followup is True
+    assert listener._followup_ready_at is None
+
+    listener._on_remote_state("IDLE")
+    assert listener._followup_ready_at is not None

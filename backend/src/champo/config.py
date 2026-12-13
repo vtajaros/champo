@@ -80,7 +80,7 @@ class ChampoConfig(BaseSettings):
     default_gemini_model: str = "gemini-3.5-flash-lite"
     ollama_base_url: str = "http://127.0.0.1:11434"
     default_ollama_model: str = "qwen3:4b"
-    routing_mode: RoutingMode = RoutingMode.MANUAL
+    routing_mode: RoutingMode = RoutingMode.AUTO
     fallback_enabled: bool = True
     context_transfer_policy: ContextTransferPolicy = ContextTransferPolicy.ASK
     thinking_level: ThinkingLevel | None = None

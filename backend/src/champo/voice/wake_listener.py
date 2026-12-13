@@ -11,6 +11,7 @@ import logging
 import math
 import signal
 import struct
+import time
 from pathlib import Path
 from typing import Any
 
@@ -189,9 +190,23 @@ class WakeDaemon:
         self._vad_threshold = vad_threshold
 
         self._remote_state: str = "IDLE"
+        self._awaiting_followup: bool = False
+        self._followup_ready_at: float | None = None
+        self._followup_timeout_ms: int = 2500
         self._writer: asyncio.StreamWriter | None = None
         self._req_seq: int = 0
         self._stop_event = asyncio.Event()
+
+    def _on_remote_state(self, new_state: str) -> None:
+        prev = self._remote_state
+        self._remote_state = new_state
+        if new_state == "SPEAKING":
+            self._awaiting_followup = True
+            self._followup_ready_at = None
+        elif prev == "SPEAKING" and new_state == "IDLE" and self._awaiting_followup:
+            self._followup_ready_at = time.monotonic() + 0.25
+        elif new_state in ("PROCESSING", "EXECUTING"):
+            self._followup_ready_at = None
 
     def _build_spotter(self) -> Any:
         import sherpa_onnx  # type: ignore[import-untyped]
@@ -251,9 +266,9 @@ class WakeDaemon:
                         continue
                     mtype = msg.get("type")
                     if mtype in ("snapshot", "state.changed") and isinstance(msg.get("state"), str):
-                        self._remote_state = msg["state"]
+                        self._on_remote_state(msg["state"])
                     elif mtype == "tts.speaking":
-                        self._remote_state = "SPEAKING" if msg.get("speaking") else "IDLE"
+                        self._on_remote_state("SPEAKING" if msg.get("speaking") else "IDLE")
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -284,6 +299,12 @@ class WakeDaemon:
             speech_threshold=self._vad_threshold,
             silence_end_ms=1000,
         )
+        followup_capture = WakeUtteranceCapture(
+            speech_threshold=self._vad_threshold,
+            silence_end_ms=1000,
+            no_speech_timeout_ms=self._followup_timeout_ms,
+        )
+        active_capture = capture
         capturing = False
         vp_speech_buf = bytearray()
         vp_in_speech = False
@@ -324,10 +345,39 @@ class WakeDaemon:
                         silero.reset()
                     continue
 
+                # Post-response 2.5s follow-up listening window (no wake word needed)
+                if (
+                    not capturing
+                    and self._remote_state == "IDLE"
+                    and self._followup_ready_at is not None
+                    and time.monotonic() >= self._followup_ready_at
+                ):
+                    self._followup_ready_at = None
+                    self._awaiting_followup = False
+                    vp_speech_buf.clear()
+                    vp_in_speech = False
+                    vp_quiet_frames = 0
+                    kws_buf.clear()
+                    kws_active_frames = 0
+                    if use_silero:
+                        silero.reset()
+                    if await self._send_op(
+                        "voice.wake",
+                        {"wake_word": "followup", "confidence": 1.0},
+                    ):
+                        active_capture = followup_capture
+                        active_capture.reset()
+                        capturing = True
+                        logger.info("Opened 2.5s follow-up listening window.")
+                    continue
+
                 speech_now: bool | None = silero.is_speech(raw) if use_silero else None
 
                 if capturing:
-                    done, wav_bytes, duration_ms = capture.feed(raw, is_speech_override=speech_now)
+                    done, wav_bytes, duration_ms = active_capture.feed(
+                        raw,
+                        is_speech_override=speech_now,
+                    )
                     if done:
                         capturing = False
                         spotter.reset_stream(stream)
@@ -336,12 +386,14 @@ class WakeDaemon:
                         kws_buf.clear()
                         kws_active_frames = 0
                         if wav_bytes is not None:
+                            self._awaiting_followup = True
                             b64 = base64.b64encode(wav_bytes).decode("ascii")
                             await self._send_op(
                                 "voice.speech_end",
                                 {"audio_wav_b64": b64, "duration_ms": duration_ms},
                             )
                         else:
+                            self._awaiting_followup = False
                             await self._send_op("chat.cancel", {})
                     continue
 
@@ -372,7 +424,8 @@ class WakeDaemon:
                                         "voice.wake",
                                         {"wake_word": "hey_champo", "confidence": round(conf, 3)},
                                     ):
-                                        capture.reset()
+                                        active_capture = capture
+                                        active_capture.reset()
                                         capturing = True
                     continue
 
@@ -411,7 +464,8 @@ class WakeDaemon:
                         "voice.wake",
                         {"wake_word": "hey_champo", "confidence": 1.0},
                     ):
-                        capture.reset()
+                        active_capture = capture
+                        active_capture.reset()
                         capturing = True
         finally:
             if proc.returncode is None:

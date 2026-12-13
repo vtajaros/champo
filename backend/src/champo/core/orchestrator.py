@@ -438,6 +438,7 @@ class Orchestrator:
         provider: str | None = None,
         model: str | None = None,
         speak_reply: bool = False,
+        force_auto: bool = False,
     ) -> tuple[str, str]:
         """Validate and launch a non-blocking turn task, returning (turn_id, session_id)."""
         cleaned_text = text.strip()
@@ -506,6 +507,7 @@ class Orchestrator:
             cleaned_text,
             provider_override=effective_provider_override,
             model_override=model,
+            force_auto=force_auto,
         )
 
         turn_id = f"turn_{uuid.uuid4().hex[:12]}"
@@ -761,7 +763,11 @@ class Orchestrator:
         cleaned = result.text.strip()
         if cleaned:
             await self._emit_voice_transcript(result)
-            turn_id, session_id = await self.start_turn(cleaned, speak_reply=True)
+            turn_id, session_id = await self.start_turn(
+                cleaned,
+                speak_reply=True,
+                force_auto=True,
+            )
             return {
                 "text": result.text,
                 "engine": result.engine,
@@ -851,7 +857,11 @@ class Orchestrator:
         cleaned = result.text.strip()
         if cleaned:
             await self._emit_voice_transcript(result)
-            turn_id, session_id = await self.start_turn(cleaned, speak_reply=True)
+            turn_id, session_id = await self.start_turn(
+                cleaned,
+                speak_reply=True,
+                force_auto=True,
+            )
             return {
                 "text": result.text,
                 "engine": result.engine,
