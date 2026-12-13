@@ -36,6 +36,7 @@ ColumnLayout {
         var txt = promptInput.text.trim();
         if (!txt || !client.connected || client.busy) return;
         promptInput.text = "";
+        client.liveTranscript = "";
         client.sendChat(txt);
     }
 

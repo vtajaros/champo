@@ -468,6 +468,20 @@ class Orchestrator:
             session = await self._session_store.get_or_create_active()
 
         if self._voice_controller is not None and (
+            self._voice_controller.listening or self._fsm.state is AssistantState.LISTENING
+        ):
+            await self._stop_ptt_partial_task()
+            await self._voice_controller.abort_listening()
+            if self._fsm.state is AssistantState.LISTENING:
+                await self._fsm.transition(
+                    AssistantState.IDLE,
+                    reason="chat_send_stopped_listening",
+                )
+            await self._emit_voice_updated(await self._voice_controller.status_dict())
+            if self._voice_controller.tts_enabled:
+                speak_reply = True
+
+        if self._voice_controller is not None and (
             self._voice_controller.speaking
             or self._voice_controller.is_speaking_or_queued
             or self._fsm.state is AssistantState.SPEAKING
