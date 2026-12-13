@@ -78,6 +78,7 @@ Item {
     signal confirmRequested(var request)
     signal toolToast(var status)
     signal turnCompleted(var payload)
+    signal wakeDetected(var payload)
     signal errorReceived(var err)
 
     Timer {
@@ -333,6 +334,14 @@ Item {
             if (!exists) list.push(msg);
             root.pendingConfirmations = list;
             root.confirmRequested(msg);
+            return;
+        }
+
+        if (msg.type === "voice.wake") {
+            root.listening = true;
+            root.lastToast = "Wake word detected (" + String(msg.wake_word || "hey_champo") + ")";
+            toastClearTimer.restart();
+            root.wakeDetected(msg);
             return;
         }
 

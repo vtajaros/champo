@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 from dataclasses import dataclass, field
 from typing import Any
@@ -28,7 +29,17 @@ from champo.storage.session import InMemorySessionStore
 from champo.tools.base import ConfirmationRequest, ToolStatusUpdate
 from champo.tools.builtin import register_builtin_tools
 from champo.tools.registry import ConfirmationGate, ToolRegistry
-from champo.voice.base import TranscriptResult
+from champo.voice.base import (
+    AudioCaptureBackend,
+    AudioDucker,
+    BaseSTTEngine,
+    BaseTTSEngine,
+    STTMode,
+    TranscriptResult,
+)
+from champo.voice.capture import pcm16_to_wav
+from champo.voice.manager import VoiceController
+from champo.voice.stt import STTManager
 from tests.conftest import FakeAIProvider, ScriptedResponse
 
 
@@ -43,6 +54,7 @@ class RecordingEventSink:
     turn_dones: list[dict[str, Any]] = field(default_factory=list)
     errors: list[dict[str, Any]] = field(default_factory=list)
     voice_transcripts: list[TranscriptResult] = field(default_factory=list)
+    voice_wakes: list[dict[str, Any]] = field(default_factory=list)
     tts_speakings: list[dict[str, Any]] = field(default_factory=list)
     voice_updates: list[dict[str, Any]] = field(default_factory=list)
 
@@ -146,6 +158,9 @@ class RecordingEventSink:
     async def on_voice_transcript(self, result: TranscriptResult) -> None:
         self.voice_transcripts.append(result)
 
+    async def on_voice_wake(self, wake_word: str, confidence: float) -> None:
+        self.voice_wakes.append({"wake_word": wake_word, "confidence": confidence})
+
     async def on_tts_speaking(
         self,
         turn_id: str | None,
@@ -175,6 +190,7 @@ def _build_orchestrator(
     enable_dev_tools: bool = False,
     confirm_timeout_sec: float = 60.0,
     max_tool_rounds: int = 6,
+    voice_controller: VoiceController | None = None,
 ) -> tuple[
     Orchestrator,
     FakeAIProvider,
@@ -214,6 +230,7 @@ def _build_orchestrator(
         session_store=store,
         confirmation_gate=gate,
         event_sink=sink,
+        voice_controller=voice_controller,
     )
     return orch, groq_prov, gemini_prov, sink, store, fsm
 
@@ -1052,3 +1069,208 @@ async def test_build_snapshot_schema_and_security_invariants(
 
     assert orch.resolve_confirmation(pending["confirm_id"], True) is True
     await orch.wait_for_active_turn()
+
+
+# ---------------------------------------------------------------------------
+# 9. Phase 2B Voice wake & speech_end orchestration
+# ---------------------------------------------------------------------------
+
+
+class _UnitRecorder(AudioCaptureBackend):
+    def is_available(self) -> bool:
+        return True
+
+    async def start(self) -> None:
+        return None
+
+    async def stop(self) -> bytes:
+        return pcm16_to_wav(b"\x00\x01" * 160)
+
+    async def abort(self) -> None:
+        return None
+
+
+class _UnitSTTEngine(BaseSTTEngine):
+    def __init__(self, text: str = "Hello Champo", engine_id: str = "groq") -> None:
+        self.engine_id = engine_id
+        self.text = text
+        self.received_wavs: list[bytes] = []
+
+    async def is_available(self) -> bool:
+        return True
+
+    async def transcribe(
+        self,
+        wav_bytes: bytes,
+        *,
+        language: str | None = None,
+    ) -> TranscriptResult:
+        self.received_wavs.append(wav_bytes)
+        return TranscriptResult(
+            text=self.text,
+            engine=self.engine_id,
+            language=language or "en",
+            duration_ms=250,
+        )
+
+
+class _UnitTTSEngine(BaseTTSEngine):
+    def __init__(self, block_event: asyncio.Event | None = None) -> None:
+        self._block_event = block_event
+        self.stop_calls = 0
+        self.spoken: list[str] = []
+        self.started = asyncio.Event()
+
+    def is_available(self) -> bool:
+        return True
+
+    async def speak_sentence(self, text: str) -> None:
+        self.spoken.append(text)
+        self.started.set()
+        if self._block_event is not None:
+            await self._block_event.wait()
+
+    async def stop(self) -> None:
+        self.stop_calls += 1
+        if self._block_event is not None:
+            self._block_event.set()
+
+
+class _UnitDucker(AudioDucker):
+    async def duck(self, factor: float = 0.25) -> None:
+        return None
+
+    async def restore(self) -> None:
+        return None
+
+
+def _make_unit_voice_controller(
+    *,
+    transcript_text: str = "Hello Champo",
+    tts_block_event: asyncio.Event | None = None,
+) -> tuple[VoiceController, _UnitSTTEngine, _UnitTTSEngine]:
+    stt_engine = _UnitSTTEngine(text=transcript_text)
+    tts_engine = _UnitTTSEngine(block_event=tts_block_event)
+    vc = VoiceController(
+        recorder=_UnitRecorder(),
+        stt_manager=STTManager(local=None, groq=stt_engine, mode=STTMode.GROQ),
+        tts_engine=tts_engine,
+        ducker=_UnitDucker(),
+        tts_enabled=True,
+        ducking_enabled=False,
+    )
+    return vc, stt_engine, tts_engine
+
+
+async def test_handle_voice_wake_from_idle_error_speaking_and_busy(
+    fake_secret_store: SecretStore,
+) -> None:
+    block = asyncio.Event()
+    vc, _, tts = _make_unit_voice_controller(tts_block_event=block)
+    groq = FakeAIProvider(
+        "groq",
+        responses=[
+            ScriptedResponse(text_chunks=["Speaking reply."]),
+            ScriptedResponse(text_chunks=["Busy ", "turn."], chunk_delay_sec=0.08),
+        ],
+    )
+    orch, _, _, sink, _, fsm = _build_orchestrator(
+        fake_secret_store,
+        groq=groq,
+        voice_controller=vc,
+    )
+
+    # 1) IDLE -> LISTENING
+    res = await orch.handle_voice_wake(wake_word="hey_champo", confidence=0.91)
+    assert res == {"listening": True, "wake_word": "hey_champo", "confidence": 0.91}
+    assert fsm.state is AssistantState.LISTENING
+    assert sink.voice_wakes[-1] == {"wake_word": "hey_champo", "confidence": 0.91}
+
+    # 2) ERROR -> IDLE -> LISTENING recovery
+    await fsm.transition(AssistantState.ERROR, reason="test_error")
+    res_err = await orch.handle_voice_wake(wake_word="hey_champo", confidence=0.88)
+    assert res_err == {"listening": True, "wake_word": "hey_champo", "confidence": 0.88}
+    assert fsm.state is AssistantState.LISTENING
+
+    # 3) SPEAKING -> instant barge-in -> LISTENING
+    await fsm.transition(AssistantState.IDLE, reason="reset_for_speak")
+    await orch.start_turn("Speak to me", speak_reply=True)
+    await asyncio.wait_for(tts.started.wait(), timeout=2.0)
+    assert fsm.state is AssistantState.SPEAKING
+
+    res_barge = await orch.handle_voice_wake(wake_word="hey_champo", confidence=0.95)
+    assert res_barge == {"listening": True, "wake_word": "hey_champo", "confidence": 0.95}
+    assert fsm.state is AssistantState.LISTENING
+    assert tts.stop_calls >= 1
+
+    # 4) PROCESSING -> BUSY
+    await fsm.transition(AssistantState.IDLE, reason="reset_for_busy")
+    sink.first_chunk_event.clear()
+    await orch.start_turn("Hold on")
+    await asyncio.wait_for(sink.first_chunk_event.wait(), timeout=2.0)
+
+    with pytest.raises(ChampoError) as exc_info:
+        await orch.handle_voice_wake()
+    assert exc_info.value.code is ErrorCode.BUSY
+    await orch.wait_for_active_turn()
+
+
+async def test_handle_voice_speech_end_valid_empty_invalid_and_no_voice(
+    fake_secret_store: SecretStore,
+) -> None:
+    # 1) No voice_controller -> NOT_FOUND
+    orch_nv, _, _, _, _, _ = _build_orchestrator(fake_secret_store)
+    with pytest.raises(ChampoError) as err_nv:
+        await orch_nv.handle_voice_speech_end(audio_wav_b64="UklGRg==")
+    assert err_nv.value.code is ErrorCode.NOT_FOUND
+
+    # 2) Valid base64 WAV -> LISTENING -> IDLE -> transcript -> spoken turn
+    vc, stt, tts = _make_unit_voice_controller(transcript_text="What time is it?")
+    groq = FakeAIProvider(
+        "groq",
+        responses=[ScriptedResponse(text_chunks=["It is noon, sir."])],
+    )
+    orch, _, _, sink, _, fsm = _build_orchestrator(
+        fake_secret_store,
+        groq=groq,
+        voice_controller=vc,
+    )
+    await orch.handle_voice_wake()
+    assert fsm.state is AssistantState.LISTENING
+
+    wav_bytes = pcm16_to_wav(b"\x00\x01" * 160)
+    wav_b64 = base64.b64encode(wav_bytes).decode("ascii")
+    res = await orch.handle_voice_speech_end(audio_wav_b64=wav_b64, duration_ms=1200)
+    assert res["text"] == "What time is it?"
+    assert res["engine"] == "groq"
+    assert isinstance(res["turn_id"], str)
+    assert isinstance(res["session_id"], str)
+    assert stt.received_wavs == [wav_bytes]
+    assert len(sink.voice_transcripts) == 1
+    assert sink.voice_transcripts[0].text == "What time is it?"
+
+    await orch.wait_for_active_turn()
+    await vc.wait_until_spoken()
+    assert tts.spoken == ["It is noon, sir."]
+    assert fsm.state is AssistantState.IDLE
+
+    # 3) Empty transcript -> no turn launched
+    stt.text = "   "
+    await orch.handle_voice_wake()
+    empty_res = await orch.handle_voice_speech_end(audio_wav_b64=wav_b64, duration_ms=400)
+    assert empty_res == {
+        "text": "",
+        "engine": "groq",
+        "turn_id": None,
+        "session_id": None,
+    }
+    assert fsm.state is AssistantState.IDLE
+
+    # 4) Invalid base64 or empty payload -> INVALID_REQUEST
+    with pytest.raises(ChampoError) as err_bad:
+        await orch.handle_voice_speech_end(audio_wav_b64="!!!not-base64!!!")
+    assert err_bad.value.code is ErrorCode.INVALID_REQUEST
+
+    with pytest.raises(ChampoError) as err_empty:
+        await orch.handle_voice_speech_end(audio_wav_b64="")
+    assert err_empty.value.code is ErrorCode.INVALID_REQUEST

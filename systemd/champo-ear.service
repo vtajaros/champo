@@ -1,0 +1,13 @@
+[Unit]
+Description=CHAMPO Native Rust Voice Ear Sidecar (Wake + VAD)
+PartOf=graphical-session.target
+After=champo.service pipewire.service
+
+[Service]
+Type=simple
+ExecStart=%h/.local/share/champo/rust/target/release/champo-ear
+Restart=on-failure
+RestartSec=2s
+
+[Install]
+WantedBy=graphical-session.target

@@ -12,11 +12,17 @@ mkdir -p "${QS_DIR}" "${SYSTEMD_USER_DIR}" "${CHAMPO_CFG_DIR}"
 ln -sfn "${REPO_DIR}/frontend/ChampoCore" "${QS_DIR}/ChampoCore"
 echo "Linked ${QS_DIR}/ChampoCore -> ${REPO_DIR}/frontend/ChampoCore"
 
-# 2. Install user systemd service with resolved local repo ExecStart path
-rm -f "${SYSTEMD_USER_DIR}/champo.service"
+# 2. Install user systemd services with resolved local repo ExecStart paths
+rm -f "${SYSTEMD_USER_DIR}/champo.service" "${SYSTEMD_USER_DIR}/champo-ear.service"
 sed "s|ExecStart=.*|ExecStart=${REPO_DIR}/.venv/bin/champo-daemon|" \
     "${REPO_DIR}/systemd/champo.service" > "${SYSTEMD_USER_DIR}/champo.service"
 echo "Installed ${SYSTEMD_USER_DIR}/champo.service (ExecStart=${REPO_DIR}/.venv/bin/champo-daemon)"
+
+if [ -f "${REPO_DIR}/systemd/champo-ear.service" ]; then
+    sed "s|ExecStart=.*|ExecStart=${REPO_DIR}/rust/target/release/champo-ear|" \
+        "${REPO_DIR}/systemd/champo-ear.service" > "${SYSTEMD_USER_DIR}/champo-ear.service"
+    echo "Installed ${SYSTEMD_USER_DIR}/champo-ear.service (ExecStart=${REPO_DIR}/rust/target/release/champo-ear)"
+fi
 
 # 3. Create chmod 600 secrets.env template if absent
 if [ ! -f "${CHAMPO_CFG_DIR}/secrets.env" ]; then

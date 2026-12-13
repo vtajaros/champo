@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 from pathlib import Path
 from typing import Any
@@ -635,3 +636,267 @@ def test_build_runtime_wires_voice_controller_from_config(tmp_path: Path) -> Non
     assert orchestrator.voice_controller.tts_enabled is False
     assert orchestrator.voice_controller.stt_mode is STTMode.LOCAL
     assert orchestrator.voice_controller.ducking_enabled is False
+
+
+async def test_voice_wake_from_idle_and_barge_in_broadcasts_voice_wake(
+    tmp_path: Path,
+    fake_secret_store: SecretStore,
+) -> None:
+    sock = tmp_path / "champo_wake.sock"
+    block = asyncio.Event()
+    _, server, _, tts, ducker = _make_voice_stack(
+        sock,
+        fake_secret_store,
+        groq_responses=[ScriptedResponse(text_chunks=["Long spoken response."])],
+        transcript_text="Speak now",
+        tts_block_event=block,
+    )
+    await server.start()
+    try:
+        ear = await _RawClient.connect(sock)
+        ui = await _RawClient.connect(sock)
+        try:
+            assert (await ear.recv())["type"] == "snapshot"
+            assert (await ui.recv())["type"] == "snapshot"
+
+            # 1) voice.wake from IDLE -> LISTENING + broadcast voice.wake to UI
+            await ear.send(
+                {
+                    "op": "voice.wake",
+                    "req_id": "w1",
+                    "wake_word": "hey_champo",
+                    "confidence": 0.92,
+                }
+            )
+            ear_evts, ui_evts = await asyncio.gather(
+                ear.recv_until(lambda e: e.get("type") == "response" and e.get("req_id") == "w1"),
+                ui.recv_until(lambda e: e.get("type") == "voice.wake"),
+            )
+            resp = ear_evts[-1]
+            assert resp["ok"] is True
+            assert resp["data"] == {
+                "listening": True,
+                "wake_word": "hey_champo",
+                "confidence": 0.92,
+            }
+            assert ui_evts[-1] == {
+                "type": "voice.wake",
+                "wake_word": "hey_champo",
+                "confidence": 0.92,
+            }
+            assert any(
+                e["type"] == "state.changed"
+                and e["prev_state"] == "IDLE"
+                and e["state"] == "LISTENING"
+                for e in ui_evts
+            )
+
+            # 2) Enter SPEAKING via voice.speech_end, then barge-in with voice.wake
+            wav_b64 = base64.b64encode(pcm16_to_wav(b"\x00\x01" * 160)).decode("ascii")
+            await ear.send(
+                {
+                    "op": "voice.speech_end",
+                    "req_id": "w2",
+                    "audio_wav_b64": wav_b64,
+                    "duration_ms": 900,
+                }
+            )
+            await asyncio.wait_for(tts.started_event.wait(), timeout=2.0)
+            await ui.recv_until(
+                lambda e: e.get("type") == "state.changed" and e.get("state") == "SPEAKING"
+            )
+
+            await ear.send(
+                {
+                    "op": "voice.wake",
+                    "req_id": "w3",
+                    "wake_word": "hey_champo",
+                    "confidence": 0.97,
+                }
+            )
+            barge_ear, barge_ui = await asyncio.gather(
+                ear.recv_until(lambda e: e.get("type") == "response" and e.get("req_id") == "w3"),
+                ui.recv_until(
+                    lambda e: e.get("type") == "voice.wake" and e.get("confidence") == 0.97
+                ),
+            )
+            assert barge_ear[-1]["ok"] is True
+            assert tts.stop_calls >= 1
+            assert ducker.restore_calls >= 1
+            assert any(
+                e["type"] == "state.changed"
+                and e["prev_state"] == "SPEAKING"
+                and e["state"] == "LISTENING"
+                for e in barge_ui
+            )
+        finally:
+            await ear.close()
+            await ui.close()
+    finally:
+        await server.stop()
+
+
+async def test_voice_speech_end_valid_wav_and_invalid_base64(
+    tmp_path: Path,
+    fake_secret_store: SecretStore,
+) -> None:
+    sock = tmp_path / "champo_speech_end.sock"
+    _, server, _, tts, _ = _make_voice_stack(
+        sock,
+        fake_secret_store,
+        groq_responses=[
+            ScriptedResponse(
+                text_chunks=["Good evening, sir. ", "All systems nominal."],
+                usage=Usage(prompt_tokens=15, completion_tokens=7),
+            )
+        ],
+        transcript_text="System status?",
+    )
+    await server.start()
+    try:
+        client = await _RawClient.connect(sock)
+        try:
+            assert (await client.recv())["type"] == "snapshot"
+
+            # Invalid base64 -> INVALID_REQUEST
+            await client.send(
+                {
+                    "op": "voice.speech_end",
+                    "req_id": "se-bad",
+                    "audio_wav_b64": "not valid base64!!!",
+                    "duration_ms": 500,
+                }
+            )
+            bad_evts = await client.recv_until(
+                lambda e: e.get("type") == "response" and e.get("req_id") == "se-bad"
+            )
+            assert bad_evts[-1]["ok"] is False
+            assert bad_evts[-1]["error_code"] == "INVALID_REQUEST"
+
+            # Valid wake + speech_end -> voice.transcript -> spoken turn + chat.done
+            await client.send({"op": "voice.wake", "req_id": "se-wake"})
+            await client.recv_until(
+                lambda e: e.get("type") == "response" and e.get("req_id") == "se-wake"
+            )
+
+            wav_b64 = base64.b64encode(pcm16_to_wav(b"\x00\x01" * 160)).decode("ascii")
+            await client.send(
+                {
+                    "op": "voice.speech_end",
+                    "req_id": "se-ok",
+                    "audio_wav_b64": wav_b64,
+                    "duration_ms": 1400,
+                }
+            )
+            all_events: list[dict[str, Any]] = []
+            seen_done = False
+            seen_resp = False
+            seen_final_idle = False
+            deadline = asyncio.get_running_loop().time() + 3.0
+            while not (seen_done and seen_resp and seen_final_idle):
+                remaining = deadline - asyncio.get_running_loop().time()
+                assert remaining > 0, f"Timed out; received={all_events}"
+                evt = await client.recv(timeout_sec=remaining)
+                all_events.append(evt)
+                if evt["type"] == "chat.done":
+                    seen_done = True
+                if evt["type"] == "response" and evt.get("req_id") == "se-ok":
+                    seen_resp = True
+                if (
+                    evt["type"] == "state.changed"
+                    and evt["prev_state"] == "SPEAKING"
+                    and evt["state"] == "IDLE"
+                ):
+                    seen_final_idle = True
+
+            resp = next(
+                e for e in all_events if e["type"] == "response" and e.get("req_id") == "se-ok"
+            )
+            assert resp["ok"] is True
+            assert resp["data"]["text"] == "System status?"
+            assert resp["data"]["engine"] == "groq"
+            assert isinstance(resp["data"]["turn_id"], str)
+            assert any(
+                e["type"] == "voice.transcript" and e["text"] == "System status?"
+                for e in all_events
+            )
+            assert tts.spoken == ["Good evening, sir.", "All systems nominal."]
+        finally:
+            await client.close()
+    finally:
+        await server.stop()
+
+
+async def test_client_hello_subscription_filtering(
+    tmp_path: Path,
+    fake_secret_store: SecretStore,
+) -> None:
+    sock = tmp_path / "champo_sub.sock"
+    _, server, _, _, _ = _make_voice_stack(
+        sock,
+        fake_secret_store,
+        groq_responses=[
+            ScriptedResponse(text_chunks=["Delta one. ", "Delta two."]),
+            ScriptedResponse(text_chunks=["Unfiltered reply."]),
+        ],
+    )
+    await server.start()
+    try:
+        ear = await _RawClient.connect(sock)
+        ui = await _RawClient.connect(sock)
+        try:
+            assert (await ear.recv())["type"] == "snapshot"
+            assert (await ui.recv())["type"] == "snapshot"
+
+            # Subscribe ear only to state.changed and tts.speaking
+            await ear.send(
+                {
+                    "op": "client.hello",
+                    "req_id": "h1",
+                    "role": "ear",
+                    "subscribe": ["state.changed", "tts.speaking"],
+                }
+            )
+            hello_evts = await ear.recv_until(
+                lambda e: e.get("type") == "response" and e.get("req_id") == "h1"
+            )
+            assert hello_evts[-1]["ok"] is True
+            assert hello_evts[-1]["data"] == {"protocol_version": 1, "role": "ear"}
+
+            # Trigger a multi-chunk chat turn from UI
+            await ui.send({"op": "chat.send", "req_id": "c1", "text": "Hello"})
+            ui_evts = await ui.recv_until(lambda e: e.get("type") == "chat.done")
+            assert any(e["type"] == "chat.chunk" for e in ui_evts)
+
+            # Send ping on ear to act as a fence so all preceding broadcasts are flushed
+            await ear.send({"op": "ping", "req_id": "p1"})
+            ear_evts = await ear.recv_until(
+                lambda e: e.get("type") == "response" and e.get("req_id") == "p1"
+            )
+            assert ear_evts[-1]["ok"] is True
+            assert ear_evts[-1]["data"]["pong"] is True
+            assert any(e["type"] == "state.changed" for e in ear_evts)
+            assert not any(e["type"] == "chat.chunk" for e in ear_evts)
+            assert not any(e["type"] == "chat.done" for e in ear_evts)
+
+            # Clear subscription filter with subscribe: null -> now receives chat.chunk
+            await ear.send(
+                {
+                    "op": "client.hello",
+                    "req_id": "h2",
+                    "role": "ear",
+                    "subscribe": None,
+                }
+            )
+            await ear.recv_until(
+                lambda e: e.get("type") == "response" and e.get("req_id") == "h2"
+            )
+
+            await ui.send({"op": "chat.send", "req_id": "c2", "text": "Second"})
+            ear_evts2 = await ear.recv_until(lambda e: e.get("type") == "chat.done")
+            assert any(e["type"] == "chat.chunk" for e in ear_evts2)
+        finally:
+            await ear.close()
+            await ui.close()
+    finally:
+        await server.stop()

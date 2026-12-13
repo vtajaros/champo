@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import contextlib
 import time
 import uuid
@@ -107,6 +109,8 @@ class OrchestratorEventSink(Protocol):
     ) -> None: ...
 
     async def on_voice_transcript(self, result: TranscriptResult) -> None: ...
+
+    async def on_voice_wake(self, wake_word: str, confidence: float) -> None: ...
 
     async def on_tts_speaking(
         self,
@@ -319,6 +323,10 @@ class Orchestrator:
     async def _emit_voice_transcript(self, result: TranscriptResult) -> None:
         if self._event_sink is not None:
             await self._event_sink.on_voice_transcript(result)
+
+    async def _emit_voice_wake(self, wake_word: str, confidence: float) -> None:
+        if self._event_sink is not None:
+            await self._event_sink.on_voice_wake(wake_word, confidence)
 
     async def _emit_tts_speaking(
         self,
@@ -642,6 +650,96 @@ class Orchestrator:
                 )
             await self._emit_voice_updated(await vc.status_dict())
 
+        cleaned = result.text.strip()
+        if cleaned:
+            await self._emit_voice_transcript(result)
+            turn_id, session_id = await self.start_turn(cleaned, speak_reply=True)
+            return {
+                "text": result.text,
+                "engine": result.engine,
+                "turn_id": turn_id,
+                "session_id": session_id,
+            }
+        return {
+            "text": "",
+            "engine": result.engine,
+            "turn_id": None,
+            "session_id": None,
+        }
+
+    async def handle_voice_wake(
+        self,
+        *,
+        wake_word: str = "hey_champo",
+        confidence: float = 1.0,
+    ) -> dict[str, Any]:
+        """Handle wake-word detection: barge-in if SPEAKING, transition to LISTENING, broadcast."""
+        if self.is_busy or self._fsm.state in (
+            AssistantState.PROCESSING,
+            AssistantState.EXECUTING,
+        ):
+            raise ChampoError(
+                code=ErrorCode.BUSY,
+                message="Cannot handle voice wake while a turn is active.",
+                recoverable=True,
+            )
+
+        was_speaking = self._fsm.state is AssistantState.SPEAKING
+        speaking_tid = self._speaking_turn_id
+        vc = self._voice_controller
+        if vc is not None and (was_speaking or vc.speaking or vc.is_speaking_or_queued):
+            self._barge_in_pending = True
+            try:
+                await vc.stop_speaking()
+            finally:
+                self._barge_in_pending = False
+            self._speaking_turn_id = None
+
+        if self._fsm.state is AssistantState.ERROR:
+            await self._fsm.transition(AssistantState.IDLE, reason="recover_from_error")
+
+        await self._fsm.transition(
+            AssistantState.LISTENING,
+            turn_id=speaking_tid if was_speaking else None,
+            reason="barge_in" if was_speaking else "voice_wake",
+        )
+        await self._emit_voice_wake(wake_word, confidence)
+        return {
+            "listening": True,
+            "wake_word": wake_word,
+            "confidence": confidence,
+        }
+
+    async def handle_voice_speech_end(
+        self,
+        *,
+        audio_wav_b64: str,
+        duration_ms: int = 0,
+    ) -> dict[str, Any]:
+        """Decode base64 WAV from champo-ear, transcribe via STTManager, and start a spoken turn."""
+        vc = self._require_voice_controller()
+        try:
+            wav_bytes = base64.b64decode(audio_wav_b64, validate=True)
+        except (ValueError, binascii.Error) as exc:
+            raise ChampoError(
+                code=ErrorCode.INVALID_REQUEST,
+                message="Invalid base64 audio payload.",
+                recoverable=True,
+            ) from exc
+        if not wav_bytes:
+            raise ChampoError(
+                code=ErrorCode.INVALID_REQUEST,
+                message="Audio payload must not be empty.",
+                recoverable=True,
+            )
+
+        if self._fsm.state is AssistantState.LISTENING:
+            await self._fsm.transition(
+                AssistantState.IDLE,
+                reason="voice_speech_end",
+            )
+
+        result = await vc.stt_manager.transcribe(wav_bytes)
         cleaned = result.text.strip()
         if cleaned:
             await self._emit_voice_transcript(result)

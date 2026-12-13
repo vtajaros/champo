@@ -54,6 +54,11 @@ class VoiceController:
         self._speaker_task: asyncio.Task[None] | None = None
 
     @property
+    def stt_manager(self) -> STTManager:
+        """Return the underlying STTManager for direct WAV transcription."""
+        return self._stt_manager
+
+    @property
     def stt_mode(self) -> STTMode:
         """Return active STT routing mode."""
         return self._stt_manager.mode

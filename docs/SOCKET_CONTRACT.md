@@ -351,16 +351,21 @@ Standard `code` values: `AUTH`, `RATE_LIMIT`, `CONTEXT_LENGTH`, `BAD_REQUEST`, `
 ### 4.1 Client -> Server (`op`)
 - `voice.ptt_start`: `{"op": "voice.ptt_start", "req_id": "qs-8"}` — begins PipeWire mic capture (`LISTENING`); if currently `SPEAKING`, immediately stops TTS (barge-in) and transitions `SPEAKING -> LISTENING`.
 - `voice.ptt_stop`: `{"op": "voice.ptt_stop", "req_id": "qs-9"}` — stops capture, transcribes via `STTManager` (`whisper.cpp` primary / Groq `whisper-large-v3-turbo` fallback), emits `voice.transcript`, and starts a spoken chat turn if non-empty.
+- `voice.wake`: `{"op": "voice.wake", "req_id": "ear-1", "wake_word": "hey_champo", "confidence": 0.92}` — emitted by `champo-ear` on wake-word detection; stops active TTS if `SPEAKING` (barge-in), transitions FSM to `LISTENING`, and broadcasts `voice.wake` so the UI opens.
+- `voice.speech_end`: `{"op": "voice.speech_end", "req_id": "ear-2", "audio_wav_b64": "<base64-wav>", "duration_ms": 2100}` — emitted by `champo-ear` after VAD end-of-speech; decodes WAV, runs `STTManager.transcribe(...)`, broadcasts `voice.transcript`, and starts a spoken turn (`speak_reply=true`).
 - `voice.set`: `{"op": "voice.set", "req_id": "qs-10", "tts_enabled": true, "stt_mode": "auto", "ducking_enabled": true}` — patches voice settings (`stt_mode`: `"auto" | "local" | "groq"`). Broadcasts `voice.updated`.
 - `tts.stop`: `{"op": "tts.stop", "req_id": "qs-11"}` — immediately interrupts active Piper TTS playback, restores PipeWire volume, and transitions `SPEAKING -> IDLE`.
 
 ### 4.2 Server -> Client (`type`)
+- `voice.wake`: `{"type": "voice.wake", "wake_word": "hey_champo", "confidence": 0.92}`
 - `voice.transcript`: `{"type": "voice.transcript", "text": "What time is it?", "engine": "groq", "language": "en", "duration_ms": 1420}`
 - `tts.speaking`: `{"type": "tts.speaking", "turn_id": "turn_01", "speaking": true, "sentence": "Good morning, sir."}`
 - `voice.updated`: `{"type": "voice.updated", "tts_enabled": true, "stt_mode": "auto", "ducking_enabled": true, "listening": false, "speaking": false, "stt_engines": {"local": false, "groq": true}, "tts_available": true}`
 
 `snapshot` also includes `"voice": { ... }` matching the `voice.updated` payload shape (minus `"type"`).
 
-### 4.3 Reserved Phase 2B+ / Phase 4–6 Namespaces
-- `voice.wake`, `voice.vad`, `voice.speech_end` — Phase 2B Rust `champo-ear` sidecar -> backend
+### 4.3 `client.hello` Event Subscription Filtering (Active in Phase 2B)
+When a client sends `client.hello` with a non-null `"subscribe": ["state.changed", "tts.speaking"]` list, the server filters future broadcast events to only those `"type"` values (always delivering `"response"` replies to the requesting client) so 24/7 sidecars like `champo-ear` are never woken by high-rate `chat.chunk` streams.
+
+### 4.4 Reserved Phase 4–6 Namespaces
 - `session.*` (`session.list`, `session.load`, `session.delete`) — Phase 4 SQLite + FTS5

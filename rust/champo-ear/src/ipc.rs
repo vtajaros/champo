@@ -1,0 +1,429 @@
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine;
+use serde::Serialize;
+use serde_json::Value;
+use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+/// Mirrors the backend FSM states from `docs/SOCKET_CONTRACT.md` §3.3.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssistantState {
+    Idle,
+    Listening,
+    Processing,
+    Speaking,
+    Executing,
+    Error,
+}
+
+impl AssistantState {
+    pub fn from_wire(s: &str) -> Option<Self> {
+        match s {
+            "IDLE" => Some(Self::Idle),
+            "LISTENING" => Some(Self::Listening),
+            "PROCESSING" => Some(Self::Processing),
+            "SPEAKING" => Some(Self::Speaking),
+            "EXECUTING" => Some(Self::Executing),
+            "ERROR" => Some(Self::Error),
+            _ => None,
+        }
+    }
+}
+
+/// Resolves the CHAMPO Unix domain socket path according to `SOCKET_CONTRACT.md`.
+pub fn resolve_socket_path(cli_override: Option<&str>) -> PathBuf {
+    if let Some(path) = cli_override.filter(|p| !p.trim().is_empty()) {
+        return PathBuf::from(path);
+    }
+    if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
+        if !dir.trim().is_empty() {
+            return PathBuf::from(dir).join("champo.sock");
+        }
+    }
+    // SAFETY: `getuid` is a thread-safe POSIX syscall with no preconditions.
+    let uid = unsafe { libc::getuid() };
+    PathBuf::from(format!("/run/user/{uid}/champo.sock"))
+}
+
+/// Computes the next exponential reconnect backoff clamped to `[1s, 10s]`.
+pub fn next_backoff(current: Duration) -> Duration {
+    let doubled = current.saturating_mul(2);
+    doubled.clamp(Duration::from_secs(1), Duration::from_secs(10))
+}
+
+#[derive(Serialize)]
+struct ClientHello<'a> {
+    op: &'static str,
+    req_id: &'a str,
+    role: &'static str,
+    subscribe: &'static [&'static str],
+}
+
+#[derive(Serialize)]
+struct VoiceWake<'a> {
+    op: &'static str,
+    req_id: String,
+    wake_word: &'a str,
+    confidence: f32,
+}
+
+#[derive(Serialize)]
+struct VoiceSpeechEnd {
+    op: &'static str,
+    req_id: String,
+    audio_wav_b64: String,
+    duration_ms: u64,
+}
+
+/// Persistent NDJSON IPC client for `champo-ear`.
+/// Runs a background reader/reconnect thread that keeps `assistant_state` synchronized
+/// for echo-guard suppression while never subscribing to `chat.chunk`.
+pub struct EarIpcClient {
+    assistant_state: Arc<Mutex<AssistantState>>,
+    writer: Arc<Mutex<Option<UnixStream>>>,
+    shutdown: Arc<AtomicBool>,
+    req_seq: AtomicU64,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl EarIpcClient {
+    pub fn start(socket_path: PathBuf) -> Self {
+        let assistant_state = Arc::new(Mutex::new(AssistantState::Idle));
+        let writer = Arc::new(Mutex::new(None));
+        let shutdown = Arc::new(AtomicBool::new(false));
+
+        let state_bg = Arc::clone(&assistant_state);
+        let writer_bg = Arc::clone(&writer);
+        let shutdown_bg = Arc::clone(&shutdown);
+
+        let worker = thread::Builder::new()
+            .name("champo-ear-ipc".to_string())
+            .spawn(move || {
+                connection_loop(socket_path, state_bg, writer_bg, shutdown_bg);
+            })
+            .expect("failed to spawn champo-ear-ipc thread");
+
+        Self {
+            assistant_state,
+            writer,
+            shutdown,
+            req_seq: AtomicU64::new(0),
+            worker: Some(worker),
+        }
+    }
+
+    pub fn assistant_state(&self) -> AssistantState {
+        *self
+            .assistant_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Echo guard: suppresses wake-word / VAD self-triggering while the assistant
+    /// is `SPEAKING` unless the microphone energy exceeds `barge_in_threshold`.
+    pub fn should_suppress_for_echo(&self, frame_rms: f32, barge_in_threshold: f32) -> bool {
+        self.assistant_state() == AssistantState::Speaking && frame_rms < barge_in_threshold
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.writer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
+    fn next_req_id(&self) -> String {
+        let n = self.req_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        format!("ear-{n}")
+    }
+
+    fn send_serialized<T: Serialize>(&self, payload: &T) -> Result<(), String> {
+        let mut line =
+            serde_json::to_string(payload).map_err(|e| format!("json serialize error: {e}"))?;
+        line.push('\n');
+
+        let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(stream) = guard.as_mut() else {
+            return Err("not connected to champo.sock".to_string());
+        };
+        if let Err(err) = stream.write_all(line.as_bytes()).and_then(|()| stream.flush()) {
+            *guard = None;
+            return Err(format!("socket write error: {err}"));
+        }
+        Ok(())
+    }
+
+    /// Emits `voice.wake` to `champo.sock`.
+    pub fn send_wake(&self, wake_word: &str, confidence: f32) -> Result<(), String> {
+        let payload = VoiceWake {
+            op: "voice.wake",
+            req_id: self.next_req_id(),
+            wake_word,
+            confidence,
+        };
+        self.send_serialized(&payload)
+    }
+
+    /// Emits `voice.speech_end` with base64-encoded WAV audio to `champo.sock`.
+    pub fn send_speech_end(&self, wav_bytes: &[u8], duration_ms: u64) -> Result<(), String> {
+        let payload = VoiceSpeechEnd {
+            op: "voice.speech_end",
+            req_id: self.next_req_id(),
+            audio_wav_b64: BASE64_STANDARD.encode(wav_bytes),
+            duration_ms,
+        };
+        self.send_serialized(&payload)
+    }
+
+    pub fn shutdown(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+    }
+}
+
+impl Drop for EarIpcClient {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn sleep_interruptible(duration: Duration, shutdown: &AtomicBool) {
+    let step = Duration::from_millis(100);
+    let mut elapsed = Duration::ZERO;
+    while elapsed < duration && !shutdown.load(Ordering::Relaxed) {
+        let remaining = duration.saturating_sub(elapsed);
+        thread::sleep(remaining.min(step));
+        elapsed += step;
+    }
+}
+
+fn apply_server_event(frame: &Value, state_lock: &Mutex<AssistantState>) {
+    let Some(msg_type) = frame.get("type").and_then(Value::as_str) else {
+        return;
+    };
+
+    match msg_type {
+        "snapshot" | "state.changed" => {
+            if let Some(raw_state) = frame.get("state").and_then(Value::as_str) {
+                if let Some(parsed) = AssistantState::from_wire(raw_state) {
+                    *state_lock.lock().unwrap_or_else(|e| e.into_inner()) = parsed;
+                }
+            }
+        }
+        "tts.speaking" => {
+            if let Some(speaking) = frame.get("speaking").and_then(Value::as_bool) {
+                let mut guard = state_lock.lock().unwrap_or_else(|e| e.into_inner());
+                if speaking {
+                    *guard = AssistantState::Speaking;
+                } else if *guard == AssistantState::Speaking {
+                    *guard = AssistantState::Idle;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn connection_loop(
+    socket_path: PathBuf,
+    state_lock: Arc<Mutex<AssistantState>>,
+    writer_lock: Arc<Mutex<Option<UnixStream>>>,
+    shutdown: Arc<AtomicBool>,
+) {
+    let mut backoff = Duration::from_secs(1);
+
+    while !shutdown.load(Ordering::Relaxed) {
+        match UnixStream::connect(&socket_path) {
+            Ok(stream) => {
+                backoff = Duration::from_secs(1);
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+
+                let Ok(mut write_half) = stream.try_clone() else {
+                    sleep_interruptible(backoff, &shutdown);
+                    backoff = next_backoff(backoff);
+                    continue;
+                };
+
+                // Immediately register role & minimal subscription filter so we are
+                // never woken by high-rate `chat.chunk` streams.
+                let hello = ClientHello {
+                    op: "client.hello",
+                    req_id: "ear-hello",
+                    role: "ear",
+                    subscribe: &["state.changed", "tts.speaking"],
+                };
+                let Ok(mut hello_line) = serde_json::to_string(&hello) else {
+                    sleep_interruptible(backoff, &shutdown);
+                    backoff = next_backoff(backoff);
+                    continue;
+                };
+                hello_line.push('\n');
+                if write_half.write_all(hello_line.as_bytes()).is_err()
+                    || write_half.flush().is_err()
+                {
+                    sleep_interruptible(backoff, &shutdown);
+                    backoff = next_backoff(backoff);
+                    continue;
+                }
+
+                {
+                    let mut guard = writer_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    *guard = Some(write_half);
+                }
+
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+
+                while !shutdown.load(Ordering::Relaxed) {
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) => break, // server closed socket
+                        Ok(_) => {
+                            let trimmed = line.trim();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                                apply_server_event(&val, &state_lock);
+                            }
+                        }
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                ErrorKind::WouldBlock
+                                    | ErrorKind::TimedOut
+                                    | ErrorKind::Interrupted
+                            ) =>
+                        {
+                            continue;
+                        }
+                        Err(_) => break,
+                    }
+                }
+
+                {
+                    let mut guard = writer_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    *guard = None;
+                }
+            }
+            Err(_) => {
+                sleep_interruptible(backoff, &shutdown);
+                backoff = next_backoff(backoff);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::os::unix::net::UnixListener;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn exponential_backoff_clamps_between_1s_and_10s() {
+        let mut d = Duration::from_secs(1);
+        d = next_backoff(d);
+        assert_eq!(d, Duration::from_secs(2));
+        d = next_backoff(d);
+        assert_eq!(d, Duration::from_secs(4));
+        d = next_backoff(d);
+        assert_eq!(d, Duration::from_secs(8));
+        d = next_backoff(d);
+        assert_eq!(d, Duration::from_secs(10));
+        d = next_backoff(d);
+        assert_eq!(d, Duration::from_secs(10));
+    }
+
+    #[test]
+    fn ipc_client_sends_hello_tracks_state_and_emits_voice_events() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let sock_path = std::env::temp_dir().join(format!("champo_ear_ipc_{nanos}.sock"));
+        let _ = std::fs::remove_file(&sock_path);
+
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let server_thread = thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            // Push initial snapshot
+            conn.write_all(b"{\"type\":\"snapshot\",\"state\":\"IDLE\"}\n")
+                .unwrap();
+            conn.flush().unwrap();
+
+            let mut reader = BufReader::new(conn.try_clone().unwrap());
+            let mut received = Vec::new();
+
+            // Expect client.hello
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            received.push(serde_json::from_str::<Value>(line.trim()).unwrap());
+
+            // Push state.changed -> SPEAKING
+            conn.write_all(b"{\"type\":\"state.changed\",\"state\":\"SPEAKING\"}\n")
+                .unwrap();
+            conn.flush().unwrap();
+
+            // Expect voice.wake
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            received.push(serde_json::from_str::<Value>(line.trim()).unwrap());
+
+            // Expect voice.speech_end
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            received.push(serde_json::from_str::<Value>(line.trim()).unwrap());
+
+            received
+        });
+
+        let client = EarIpcClient::start(sock_path.clone());
+
+        // Wait up to 2s for connection & SPEAKING state update
+        for _ in 0..40 {
+            if client.is_connected() && client.assistant_state() == AssistantState::Speaking {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+
+        assert!(client.is_connected());
+        assert_eq!(client.assistant_state(), AssistantState::Speaking);
+        assert!(client.should_suppress_for_echo(0.03, 0.12));
+        assert!(!client.should_suppress_for_echo(0.20, 0.12));
+
+        client.send_wake("hey_champo", 0.95).unwrap();
+        client.send_speech_end(b"RIFFtest", 1250).unwrap();
+
+        let received = server_thread.join().unwrap();
+        drop(client);
+        let _ = std::fs::remove_file(&sock_path);
+
+        assert_eq!(received[0]["op"], "client.hello");
+        assert_eq!(received[0]["role"], "ear");
+        assert_eq!(
+            received[0]["subscribe"],
+            json!(["state.changed", "tts.speaking"])
+        );
+
+        assert_eq!(received[1]["op"], "voice.wake");
+        assert_eq!(received[1]["wake_word"], "hey_champo");
+
+        assert_eq!(received[2]["op"], "voice.speech_end");
+        assert_eq!(received[2]["duration_ms"], 1250);
+        assert_eq!(
+            received[2]["audio_wav_b64"],
+            BASE64_STANDARD.encode(b"RIFFtest")
+        );
+    }
+}

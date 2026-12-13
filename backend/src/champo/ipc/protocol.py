@@ -127,6 +127,22 @@ class VoicePttStopRequest(_BaseClientRequest):
     op: Literal["voice.ptt_stop"]
 
 
+class VoiceWakeRequest(_BaseClientRequest):
+    """Wake-word detection signal from champo-ear."""
+
+    op: Literal["voice.wake"]
+    wake_word: str = "hey_champo"
+    confidence: float = 1.0
+
+
+class VoiceSpeechEndRequest(_BaseClientRequest):
+    """End-of-speech audio payload from champo-ear after VAD."""
+
+    op: Literal["voice.speech_end"]
+    audio_wav_b64: str
+    duration_ms: int = 0
+
+
 class VoiceSetRequest(_BaseClientRequest):
     """Patch voice settings (TTS enabled, STT mode, ducking enabled)."""
 
@@ -153,6 +169,8 @@ ClientRequest = Annotated[
     | ToolConfirmRequest
     | VoicePttStartRequest
     | VoicePttStopRequest
+    | VoiceWakeRequest
+    | VoiceSpeechEndRequest
     | VoiceSetRequest
     | TtsStopRequest,
     Field(discriminator="op"),
@@ -375,6 +393,15 @@ def make_error(
         "provider": provider,
         "turn_id": turn_id,
         "req_id": req_id,
+    }
+
+
+def make_voice_wake(wake_word: str, confidence: float) -> dict[str, Any]:
+    """Build a SOCKET_CONTRACT.md §4.2 'voice.wake' frame."""
+    return {
+        "type": "voice.wake",
+        "wake_word": wake_word,
+        "confidence": confidence,
     }
 
 

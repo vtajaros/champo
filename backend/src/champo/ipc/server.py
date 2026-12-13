@@ -34,6 +34,8 @@ from champo.ipc.protocol import (
     VoicePttStartRequest,
     VoicePttStopRequest,
     VoiceSetRequest,
+    VoiceSpeechEndRequest,
+    VoiceWakeRequest,
     encode_ndjson,
     make_chat_chunk,
     make_chat_done,
@@ -47,6 +49,7 @@ from champo.ipc.protocol import (
     make_tts_speaking,
     make_voice_transcript,
     make_voice_updated,
+    make_voice_wake,
     parse_client_request,
 )
 from champo.tools.base import ConfirmationRequest, ToolStatusUpdate
@@ -66,7 +69,7 @@ class _ClientConnection:
     queue: asyncio.Queue[bytes | None]
     writer_task: asyncio.Task[None] | None = None
     role: str | None = None
-    subscribe: list[str] | None = None
+    subscriptions: set[str] | None = None
     closed: bool = False
     _close_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
@@ -183,11 +186,14 @@ class ChampoIPCServer(OrchestratorEventSink):
             self._schedule_drop(conn)
 
     def _broadcast(self, payload: dict[str, Any]) -> None:
-        """Broadcast a single frame to all connected clients without head-of-line blocking."""
+        """Broadcast a single frame to all subscribed clients without head-of-line blocking."""
         if not self._clients:
             return
+        event_type = payload.get("type")
         frame = encode_ndjson(payload)
         for conn in list(self._clients):
+            if conn.subscriptions is not None and event_type not in conn.subscriptions:
+                continue
             if not conn.enqueue(frame):
                 self._schedule_drop(conn)
 
@@ -322,7 +328,9 @@ class ChampoIPCServer(OrchestratorEventSink):
         try:
             if isinstance(request, ClientHelloRequest):
                 conn.role = request.role
-                conn.subscribe = request.subscribe
+                conn.subscriptions = (
+                    set(request.subscribe) if request.subscribe is not None else None
+                )
                 self._send_to_client(
                     conn,
                     make_response(
@@ -486,6 +494,28 @@ class ChampoIPCServer(OrchestratorEventSink):
                 )
                 return
 
+            if isinstance(request, VoiceWakeRequest):
+                data = await self._orchestrator.handle_voice_wake(
+                    wake_word=request.wake_word,
+                    confidence=request.confidence,
+                )
+                self._send_to_client(
+                    conn,
+                    make_response(request.req_id, ok=True, data=data),
+                )
+                return
+
+            if isinstance(request, VoiceSpeechEndRequest):
+                data = await self._orchestrator.handle_voice_speech_end(
+                    audio_wav_b64=request.audio_wav_b64,
+                    duration_ms=request.duration_ms,
+                )
+                self._send_to_client(
+                    conn,
+                    make_response(request.req_id, ok=True, data=data),
+                )
+                return
+
             if isinstance(request, VoiceSetRequest):
                 data = await self._orchestrator.set_voice(
                     tts_enabled=request.tts_enabled,
@@ -623,6 +653,9 @@ class ChampoIPCServer(OrchestratorEventSink):
 
     async def on_voice_transcript(self, result: TranscriptResult) -> None:
         self._broadcast(make_voice_transcript(result))
+
+    async def on_voice_wake(self, wake_word: str, confidence: float) -> None:
+        self._broadcast(make_voice_wake(wake_word, confidence))
 
     async def on_tts_speaking(
         self,

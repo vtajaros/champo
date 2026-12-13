@@ -458,3 +458,63 @@ def test_parse_phase2_voice_requests_and_build_voice_events() -> None:
         "stt_engines": {"local": False, "groq": True},
         "tts_available": True,
     }
+
+
+def test_parse_phase2b_voice_wake_speech_end_and_build_wake_event() -> None:
+    from champo.ipc.protocol import (
+        VoiceSpeechEndRequest,
+        VoiceWakeRequest,
+        make_voice_wake,
+    )
+
+    wake_default = parse_client_request(json.dumps({"op": "voice.wake", "req_id": "ear-1"}))
+    assert isinstance(wake_default, VoiceWakeRequest)
+    assert wake_default.req_id == "ear-1"
+    assert wake_default.wake_word == "hey_champo"
+    assert wake_default.confidence == 1.0
+
+    wake_custom = parse_client_request(
+        json.dumps(
+            {
+                "op": "voice.wake",
+                "req_id": "ear-2",
+                "wake_word": "hey_champo",
+                "confidence": 0.92,
+            }
+        )
+    )
+    assert isinstance(wake_custom, VoiceWakeRequest)
+    assert wake_custom.confidence == 0.92
+
+    speech_end = parse_client_request(
+        json.dumps(
+            {
+                "op": "voice.speech_end",
+                "req_id": "ear-3",
+                "audio_wav_b64": "UklGRg==",
+                "duration_ms": 2100,
+            }
+        )
+    )
+    assert isinstance(speech_end, VoiceSpeechEndRequest)
+    assert speech_end.req_id == "ear-3"
+    assert speech_end.audio_wav_b64 == "UklGRg=="
+    assert speech_end.duration_ms == 2100
+
+    speech_end_default_dur = parse_client_request(
+        json.dumps({"op": "voice.speech_end", "audio_wav_b64": "UklGRg=="})
+    )
+    assert isinstance(speech_end_default_dur, VoiceSpeechEndRequest)
+    assert speech_end_default_dur.duration_ms == 0
+
+    with pytest.raises(ProtocolError) as exc_info:
+        parse_client_request(json.dumps({"op": "voice.speech_end", "req_id": "ear-4"}))
+    assert exc_info.value.code is ErrorCode.INVALID_REQUEST
+    assert exc_info.value.req_id == "ear-4"
+
+    wake_evt = make_voice_wake("hey_champo", 0.92)
+    assert wake_evt == {
+        "type": "voice.wake",
+        "wake_word": "hey_champo",
+        "confidence": 0.92,
+    }
