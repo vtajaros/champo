@@ -59,6 +59,12 @@ Item {
     property var activeTools: []
     property string lastError: ""
     property string lastToast: ""
+
+    Timer {
+        id: errorAutoClearTimer
+        interval: 5500
+        onTriggered: root.lastError = ""
+    }
     property real serverClockOffsetMs: 0
 
     property int _reconnectDelayMs: 1000
@@ -362,6 +368,7 @@ Item {
         if (msg.type === "voice.transcript") {
             root.listening = false;
             root.liveTranscript = "";
+            root.lastError = "";
             root.transcriptCommitted();
             var txt = String(msg.text || "").trim();
             if (txt.length > 0) {
@@ -390,6 +397,7 @@ Item {
 
         if (msg.type === "error") {
             root.lastError = String(msg.message || msg.code || "Unknown error");
+            errorAutoClearTimer.restart();
             root.errorReceived(msg);
             return;
         }

@@ -1409,10 +1409,11 @@ class Orchestrator:
                                 if envelope.context_isolated
                                 else ""
                             )
+                            src_label = (fb_err.provider or "Primary").capitalize()
                             await self._emit_error(
                                 code=fb_err.code,
                                 message=(
-                                    f"{fb_err.message}; fell back to "
+                                    f"{src_label} rate-limited — fell back to "
                                     f"{active_provider}{iso_note}."
                                 ),
                                 recoverable=True,

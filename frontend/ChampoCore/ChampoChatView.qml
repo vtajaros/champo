@@ -273,27 +273,55 @@ ColumnLayout {
         theme: root.theme
     }
 
-    // Inline error or toast banner
+    // Compact auto-dismissing error or toast banner (click ✕ to dismiss immediately)
     Rectangle {
+        id: statusBanner
         readonly property string bannerText: client.lastError.length > 0 ? client.lastError : client.lastToast
         readonly property bool isError: client.lastError.length > 0
         visible: bannerText.length > 0
         Layout.fillWidth: true
-        implicitHeight: bannerLabel.implicitHeight + 12
+        implicitHeight: bannerRow.implicitHeight + 10
         radius: 7
-        color: isError ? theme.alpha(theme.critical, 0.18) : theme.alpha(theme.accent, 0.16)
+        color: isError ? theme.alpha(theme.critical, 0.16) : theme.alpha(theme.accent, 0.14)
         border.width: 1
-        border.color: isError ? theme.alpha(theme.critical, 0.65) : theme.alpha(theme.accent, 0.5)
+        border.color: isError ? theme.alpha(theme.critical, 0.55) : theme.alpha(theme.accent, 0.45)
 
-        Text {
-            id: bannerLabel
+        RowLayout {
+            id: bannerRow
             anchors.fill: parent
-            anchors.margins: 6
-            wrapMode: Text.WordWrap
-            color: theme.fg
-            font.family: theme.fontFamily
-            font.pixelSize: Math.max(11, theme.fontSize - 2)
-            text: parent.bannerText
+            anchors.leftMargin: 8
+            anchors.rightMargin: 8
+            anchors.topMargin: 5
+            anchors.bottomMargin: 5
+            spacing: 8
+
+            Text {
+                id: bannerLabel
+                Layout.fillWidth: true
+                wrapMode: Text.WordWrap
+                maximumLineCount: 2
+                elide: Text.ElideRight
+                color: theme.fg
+                font.family: theme.fontFamily
+                font.pixelSize: Math.max(10, theme.fontSize - 2)
+                text: statusBanner.bannerText
+            }
+
+            Text {
+                text: "✕"
+                color: theme.muted
+                font.family: theme.fontFamily
+                font.pixelSize: Math.max(10, theme.fontSize - 2)
+                MouseArea {
+                    anchors.fill: parent
+                    anchors.margins: -4
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: {
+                        client.lastError = "";
+                        client.lastToast = "";
+                    }
+                }
+            }
         }
     }
 
