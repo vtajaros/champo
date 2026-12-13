@@ -54,6 +54,8 @@ Item {
 
     // Elevated empty state: glowing hero mascot + time-aware greeting + 2x3 Bento grid
     ColumnLayout {
+        id: emptyState
+        z: 2
         anchors.centerIn: parent
         width: Math.min(parent.width - 20, 440)
         spacing: 14
@@ -118,6 +120,7 @@ Item {
     Flickable {
         id: flick
         anchors.fill: parent
+        visible: !emptyState.visible
         clip: true
         contentWidth: width
         contentHeight: msgColumn.implicitHeight + 12
