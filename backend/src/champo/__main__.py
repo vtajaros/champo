@@ -116,7 +116,7 @@ def build_runtime(
 
 async def run_daemon(config: ChampoConfig | None = None) -> None:
     """Start the CHAMPO Unix socket daemon and serve until SIGINT/SIGTERM."""
-    _, server, provider_manager = build_runtime(config)
+    orchestrator, server, provider_manager = build_runtime(config)
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
 
@@ -133,9 +133,19 @@ async def run_daemon(config: ChampoConfig | None = None) -> None:
 
     await server.start()
     logger.info("CHAMPO daemon listening on %s", server.socket_path)
+    warmup_task: asyncio.Task[None] | None = None
+    if orchestrator.voice_controller is not None:
+        tts_eng = getattr(orchestrator.voice_controller, "_tts_engine", None)
+        warmup_fn = getattr(tts_eng, "warmup", None)
+        if callable(warmup_fn):
+            warmup_task = asyncio.create_task(warmup_fn())
     try:
         await stop_event.wait()
     finally:
+        if warmup_task is not None and not warmup_task.done():
+            warmup_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await warmup_task
         for sig in installed_signals:
             loop.remove_signal_handler(sig)
         logger.info("Shutting down CHAMPO daemon...")

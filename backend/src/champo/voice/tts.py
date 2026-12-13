@@ -261,6 +261,79 @@ class KokoroTTSEngine(BaseTTSEngine):
         self._kokoro = Kokoro(str(model_path), str(voices_path))
         return self._kokoro
 
+    async def warmup(self) -> None:
+        """Pre-load ONNX weights and JIT-warm the graph silently at daemon startup."""
+        if not self.is_available():
+            return
+        try:
+            kokoro = await asyncio.to_thread(self._get_kokoro)
+            await asyncio.to_thread(
+                kokoro.create,
+                "Hi.",
+                voice=self._voice,
+                speed=self._speed,
+                lang=self._lang,
+            )
+            logger.info("Kokoro TTS warmed up (voice=%s).", self._voice)
+        except Exception as exc:
+            logger.warning("Kokoro TTS warmup failed: %s", exc)
+
+    async def synthesize_pcm(self, text: str) -> bytes:
+        """Synthesize ``text`` to raw 24kHz mono s16le PCM bytes without opening a player."""
+        cleaned = text.strip()
+        if not cleaned:
+            return b""
+        import numpy as np
+
+        kokoro = await asyncio.to_thread(self._get_kokoro)
+        samples, _sr = await asyncio.to_thread(
+            kokoro.create,
+            cleaned,
+            voice=self._voice,
+            speed=self._speed,
+            lang=self._lang,
+        )
+        return bytes((np.clip(samples, -1.0, 1.0) * 32767.0).astype("<i2").tobytes())
+
+    async def open_stream_player(self) -> Any:
+        """Open a single persistent ``pw-play`` 24kHz mono s16le stream for a full spoken turn."""
+        player_bin = self._resolve_player()
+        if player_bin is None:
+            raise ChampoError(ErrorCode.NOT_FOUND, "pw-play is unavailable for Kokoro TTS.")
+        factory: ProcessFactory = (
+            self._process_factory
+            if self._process_factory is not None
+            else asyncio.create_subprocess_exec
+        )
+        self._stop_requested = False
+        proc = await factory(
+            player_bin,
+            "--raw",
+            "--rate",
+            str(_KOKORO_SAMPLE_RATE),
+            "--channels",
+            "1",
+            "--format",
+            "s16",
+            "-",
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        self._active_player = proc
+        return proc
+
+    async def close_stream_player(self, proc: Any) -> None:
+        """Close stdin on the persistent ``pw-play`` stream and wait for clean drain."""
+        try:
+            if proc.stdin is not None:
+                with contextlib.suppress(Exception):
+                    proc.stdin.close()
+            await proc.wait()
+        finally:
+            if self._active_player is proc:
+                self._active_player = None
+
     async def speak_sentence(self, text: str) -> None:
         """Synthesize expressive local neural audio and stream raw PCM directly to ``pw-play``."""
         cleaned = text.strip()
@@ -523,6 +596,15 @@ class FallbackTTSEngine(BaseTTSEngine):
         self._primary = primary
         self._fallback = fallback
         self._stopped = False
+
+    @property
+    def primary(self) -> BaseTTSEngine:
+        return self._primary
+
+    async def warmup(self) -> None:
+        fn = getattr(self._primary, "warmup", None)
+        if callable(fn):
+            await fn()
 
     def is_available(self) -> bool:
         return self._primary.is_available() or self._fallback.is_available()

@@ -206,7 +206,7 @@ class VoiceController:
         except Exception as exc:
             logger.warning("on_speaking_changed callback raised: %s", exc)
 
-    async def _coalesce_queued(self, first: str) -> tuple[str, bool]:
+    async def _coalesce_queued(self, first: str, *, wait_window: bool = True) -> tuple[str, bool]:
         """Coalesce queued sentences into one smooth chunk to avoid TTS gaps across periods."""
         if self._coalesce_max_chars <= 0:
             return first, False
@@ -215,8 +215,13 @@ class VoiceController:
         total = len(first)
         saw_sentinel = False
 
-        # Brief micro-window for short opening sentences so fast LLM streams arrive together.
-        if total < 140 and self._coalesce_window_sec > 0 and self._speech_queue.empty():
+        # Only wait on follow-up chunks, never delay the very first sentence of a reply.
+        if (
+            wait_window
+            and total < 140
+            and self._coalesce_window_sec > 0
+            and self._speech_queue.empty()
+        ):
             await asyncio.sleep(self._coalesce_window_sec)
 
         while total < self._coalesce_max_chars:
@@ -232,18 +237,43 @@ class VoiceController:
 
         return " ".join(parts), saw_sentinel
 
+    def _resolve_pipelined_kokoro(self) -> Any | None:
+        """Return KokoroTTSEngine if active primary supports pipelined PCM streaming."""
+        eng: Any = self._tts_engine
+        if hasattr(eng, "primary"):
+            eng = eng.primary
+        if (
+            hasattr(eng, "synthesize_pcm")
+            and hasattr(eng, "open_stream_player")
+            and hasattr(eng, "close_stream_player")
+            and eng.is_available()
+        ):
+            return eng
+        return None
+
     async def _speaker_loop(self) -> None:
         ducked = False
+        duck_task: asyncio.Task[None] | None = None
+        kokoro = self._resolve_pipelined_kokoro()
         try:
+            if kokoro is not None:
+                await self._speaker_loop_pipelined(kokoro)
+                return
+
+            first_chunk = True
             while True:
                 item = await self._speech_queue.get()
                 if item is None:
                     break
-                chunk, saw_sentinel = await self._coalesce_queued(item)
+                chunk, saw_sentinel = await self._coalesce_queued(
+                    item,
+                    wait_window=not first_chunk,
+                )
+                first_chunk = False
                 if not self._speaking:
                     self._speaking = True
                     if self.ducking_enabled:
-                        await self._ducker.duck(self._duck_factor)
+                        duck_task = asyncio.create_task(self._ducker.duck(self._duck_factor))
                         ducked = True
                 await self._emit_speaking_changed(True, chunk)
                 await self._tts_engine.speak_sentence(chunk)
@@ -254,6 +284,75 @@ class VoiceController:
         except Exception as exc:
             logger.warning("TTS speaker loop error: %s", exc)
         finally:
+            if duck_task is not None and not duck_task.done():
+                with contextlib.suppress(Exception):
+                    await duck_task
+            if ducked:
+                await self._ducker.restore()
+            if self._speaking:
+                self._speaking = False
+                await self._emit_speaking_changed(False, "")
+            if self._speaker_task is asyncio.current_task():
+                self._speaker_task = None
+
+    async def _speaker_loop_pipelined(self, kokoro: Any) -> None:
+        """Pipelined single-stream playback: synthesize sentence N+1 while sentence N plays."""
+        ducked = False
+        duck_task: asyncio.Task[None] | None = None
+        pcm_queue: asyncio.Queue[tuple[str, bytes] | None] = asyncio.Queue(maxsize=4)
+        player_proc: Any | None = None
+
+        async def _producer() -> None:
+            try:
+                first_chunk = True
+                while True:
+                    item = await self._speech_queue.get()
+                    if item is None:
+                        break
+                    chunk, saw_sentinel = await self._coalesce_queued(
+                        item,
+                        wait_window=not first_chunk,
+                    )
+                    first_chunk = False
+                    pcm = await kokoro.synthesize_pcm(chunk)
+                    if pcm:
+                        await pcm_queue.put((chunk, pcm))
+                    if saw_sentinel:
+                        break
+            finally:
+                await pcm_queue.put(None)
+
+        producer_task = asyncio.create_task(_producer())
+        try:
+            while True:
+                entry = await pcm_queue.get()
+                if entry is None:
+                    break
+                sentence, pcm = entry
+                if not self._speaking:
+                    self._speaking = True
+                    if self.ducking_enabled:
+                        duck_task = asyncio.create_task(self._ducker.duck(self._duck_factor))
+                        ducked = True
+                if player_proc is None:
+                    player_proc = await kokoro.open_stream_player()
+                await self._emit_speaking_changed(True, sentence)
+                if player_proc.stdin is not None:
+                    player_proc.stdin.write(pcm)
+                    await player_proc.stdin.drain()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            if not producer_task.done():
+                producer_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await producer_task
+            if player_proc is not None:
+                with contextlib.suppress(Exception):
+                    await kokoro.close_stream_player(player_proc)
+            if duck_task is not None and not duck_task.done():
+                with contextlib.suppress(Exception):
+                    await duck_task
             if ducked:
                 await self._ducker.restore()
             if self._speaking:
