@@ -1,82 +1,135 @@
-<p align="center">
-  <img src="frontend/ChampoCore/assets/champo-mascot.png" alt="CHAMPO Mascot" width="140" />
-</p>
+<div align="center">
+  <img src="frontend/ChampoCore/assets/champo-mascot.png" alt="CHAMPO Logo" width="110" />
+  <h1>🐾 CHAMPO</h1>
+  <p><strong>Lightweight, privacy-first AI desktop butler for Arch Linux, Hyprland &amp; Quickshell — with native Rust hands-free voice, local neural TTS, and safe desktop automation.</strong></p>
 
-<h1 align="center">CHAMPO</h1>
+  <p>
+    <img src="https://img.shields.io/badge/version-0.1.0-00C853.svg?style=flat-square" alt="version" />
+    <img src="https://img.shields.io/badge/Python-3.12-3776AB.svg?style=flat-square&logo=python&logoColor=white" alt="Python 3.12" />
+    <img src="https://img.shields.io/badge/Rust-champo--ear%20%7C%20ctl-DEA584.svg?style=flat-square&logo=rust&logoColor=black" alt="Rust" />
+    <img src="https://img.shields.io/badge/Quickshell-QML%20%2F%20Wayland-41CD52.svg?style=flat-square&logo=qt&logoColor=white" alt="Quickshell" />
+    <img src="https://img.shields.io/badge/SQLite-WAL%20%2B%20FTS5-003B57.svg?style=flat-square&logo=sqlite&logoColor=white" alt="SQLite" />
+    <img src="https://img.shields.io/badge/Platform-Arch%20Linux%20%2F%20Hyprland-1793D1.svg?style=flat-square&logo=archlinux&logoColor=white" alt="Arch Linux / Hyprland" />
+  </p>
 
-<p align="center">
-  <strong>Lightweight, privacy-first AI desktop butler for Arch Linux, Hyprland &amp; Quickshell</strong>
-</p>
+  <p>
+    <a href="#features">Features</a> •
+    <a href="#hotkeys--voice-cheatsheet">Hotkeys &amp; Voice</a> •
+    <a href="#getting-started">Getting Started</a> •
+    <a href="#architecture">Architecture</a> •
+    <a href="#footprint--performance">Footprint</a>
+  </p>
+</div>
 
-**CHAMPO** is a modular, open-source AI desktop assistant (mascot: a Siamese cat butler) built for **Arch Linux + Hyprland + Quickshell (QML)**.
+---
 
-It separates a pure-view Wayland/Quickshell overlay from a single-source-of-truth Python `asyncio` daemon (`champo-daemon`) communicating over a local Unix Domain Socket (`$XDG_RUNTIME_DIR/champo.sock`) with NDJSON v1 streaming.
+**CHAMPO** pairs a pure-view **Quickshell (QML)** Wayland overlay with a single-source-of-truth **Python `asyncio`** daemon (`champo-daemon`) and a **3.5 MB native Rust** always-on wake listener (`champo-ear`) communicating over a local Unix Domain Socket (`$XDG_RUNTIME_DIR/champo.sock`) via NDJSON v1. All API keys, memory, voiceprints, and tools stay local on your machine—QML never touches secrets or calls LLM APIs directly.
+
+| Pillar | What It Does |
+|---|---|
+| **Multi-Provider AI & Auto Routing** | Smart load-balancing across **Groq** and **Google Gemini**, with automatic 3rd-tier offline failover to local **Ollama** (`qwen3:4b`). |
+| **Native Rust Voice & Kokoro TTS** | Always-on **3.5 MB** Rust `"Hey Champo"` voiceprint listener, FFT adaptive VAD, live dictation, 2.5s follow-up window, and local **Kokoro-82M** neural TTS. |
+| **Safe 3-Tier Desktop Automation** | Zero `shell=True` and zero file-delete tools—Hyprland Lua/legacy control, workspace app launcher, Weather, Tether timers, media, and Tier-2 `ffmpeg` / MCP. |
+| **Local Memory & Obsidian RAG** | Encrypted-permission (`0600`) SQLite `WAL` + `FTS5` for sessions, auto-injected user preferences, reminders, and local Markdown vault search. |
+| **Caelestia Quickshell UI** | Wallpaper-synced right-edge concave-fillet drawer, avatar-only wake tab, 2×3 Bento quick actions, collapsible Settings, and interactive mascot easter egg. |
 
 ---
 
 ## Features
 
-- **Multi-Provider AI with Auto Load-Balancing & Instant Failover**
-  - **Groq** (`openai/gpt-oss-20b`, `openai/gpt-oss-120b`, `qwen/qwen3.8-27b`)
-  - **Google Gemini** (`gemini-3.5-flash-lite`, `gemini-4-hydrogen`, `gemini-3.8-flash`)
-  - **Ollama** local offline fallback (`qwen3:4b` or any installed Ollama model)
-  - Smart **Auto** routing alternates everyday turns across Groq & Gemini, routes complex/long prompts to Gemini, and fails over automatically on `429`/rate limits.
-  - Per-provider session usage bar in the drawer UI.
-- **Hands-Free Voice & Live Dictation**
-  - Always-on local **"Hey Champo"** wake-word listener (`champo-wake.service`) with **3–5 sample personal voiceprint enrollment** (MFCC + DTW) and **neural Silero VAD** (ignores room/fan noise).
-  - Push-to-talk (`Super+Space`), Stop TTS (`Super+Shift+Space`), live dictation directly in the chatbox, polite instant submit cues (*"please"*, *"thanks"*), and a **2.5s post-response follow-up listening window**.
-  - Local pre-warmed **Kokoro-82M** neural TTS (`am_puck`) with single-stream PipeWire playback and gentle PipeWire audio ducking (offline Piper fallback included).
-  - Voice turns speak replies aloud; typed drawer chats stay text-only.
-- **Safe Desktop Automation (3-Tier Permission Model)**
-  - Zero arbitrary shell execution (`shell=True` is forbidden; no file-delete tools).
-  - **Tier 0** (read-only): `get_current_time`, `get_system_summary`, `list_windows`, `find_files` (`fd`), `search_text` (`rg`), memory & Obsidian vault RAG search.
-  - **Tier 1** (reversible): Hyprland workspace/window control (supports both Hyprland Lua `hl.dsp.*` and legacy dispatchers), `.desktop` app launcher with workspace targeting, Firefox web search, volume/media/brightness/clipboard/notifications, and **Tether** timer/task integration.
-  - **Tier 2** (explicit Approve/Deny confirmation in UI): safe `ffmpeg` media presets and external stdio **MCP** tool servers.
-- **Persistent Local Memory & Vault RAG**
-  - SQLite (`WAL`, `0600`) + `FTS5` full-text search for conversation history, user preferences, and reminders.
-  - Local Markdown / Obsidian vault indexer (`search_notes`, `read_note`).
-- **Native Rust Sidecars (`rust/`)**
-  - `champo-ctl`: sub-5ms native CLI client for Hyprland keybinds/scripts.
-  - `champo-ear`: low-overhead Rust mic capture + wake/VAD sidecar speaking the same `champo.sock` NDJSON protocol.
+### 🧠 Multi-Provider AI, Auto Load-Balancing & 3-Tier Failover
+
+- **Three Backends Behind One Interface (`BaseAIProvider`)**:
+  - **Groq**: `openai/gpt-oss-20b`, `openai/gpt-oss-120b`, `qwen/qwen3.8-27b`
+  - **Google Gemini**: `gemini-3.5-flash-lite`, `gemini-4-hydrogen`, `gemini-3.8-flash` (with native `thinking_level` & `thought_signature` preservation)
+  - **Ollama (Offline Local)**: `qwen3:4b` (or any installed local model at `127.0.0.1:11434`)
+- **Smart Auto Routing & 3-Tier Cascade**: Alternates everyday turns across Groq and Gemini to protect free-tier quotas, routes long/complex reasoning to Gemini, and cascades automatically (`Primary → Secondary → Local Ollama`) on `429` rate limits or outages.
+- **Hands-Free Always Auto; Manual in Drawer**: Voice turns always use Auto routing, while opening the drawer lets you manually switch providers, models, or thinking levels alongside a live per-provider token usage bar.
+
+### 🎙️ Native Rust Hands-Free Voice & Local Neural TTS
+
+- **3.5 MB Native Rust Listener (`rust/champo-ear`)**: Zero-ML-runtime pure-Rust 512-point FFT, 26-band Mel filterbank, 13-dim MFCC + silence trimming, banded cosine DTW matcher, and a `300–3400 Hz` adaptive speech-band VAD that ignores laptop fan noise.
+- **Personal 3–5 Sample *"Hey Champo"* Enrollment**: Enroll your own voice in the drawer (**Settings `󰒓` → Enroll**) or via `champo-wake --enroll`; `champo-ear` hot-reloads `~/.local/share/champo/wake/enrollments/sample_{1..5}.wav` automatically with echo-guard and enrollment lockout.
+- **Seamless Siri-Like Flow**:
+  - Rising two-tone PipeWire wake beep on `"Hey Champo"` and `Super+Space`.
+  - Live interim dictation streamed directly into the drawer chatbox (`voice.speech_partial`).
+  - Polite instant submit cues (*"please"*, *"thanks"*, *"thank you"*) and a **2.5s post-response follow-up listening window** (no wake word needed for follow-ups).
+  - Voice prompts speak replies aloud via lazy-loaded **Kokoro-82M** (`am_puck`, auto-unloads after 5m idle to keep RAM low) with gentle PipeWire audio ducking; typed drawer chats stay text-only.
+
+### 🖥️ Safe Desktop Automation (3-Tier Permission Model)
+
+- **Strict Safety Contract**: No arbitrary shell execution (`shell=True` forbidden), Pydantic argument validation, `shutil.which` dependency checks, and zero destructive file-delete tools.
+- **Tier 0 (Read-Only — Silent Auto-Execute)**: `get_current_time`, `get_system_summary`, `get_weather` (reads Quickshell's local `hyprdeck-weather` cache in <1ms), `list_windows`, `find_files` (`fd`), `search_text` (`rg`), memory & Obsidian vault search.
+- **Tier 1 (Reversible — Auto-Execute + Status Pill)**:
+  - **Hyprland Control**: `switch_workspace`, `focus_window`, `close_window` (supports both Hyprland Lua `hl.dsp.*` and legacy dispatchers).
+  - **Apps & Browser**: `launch_app` (`.desktop`-only with optional `workspace=N` targeting) and `web_search` (detached Firefox tab/window with workspace targeting).
+  - **System & Media**: `control_volume` (`wpctl`), `control_media` (`playerctl`), `control_brightness` (`brightnessctl`), Wayland clipboard, desktop notifications.
+  - **Tether Integration**: Direct Unix socket tools (`tether_add_timer`, `tether_add_task`, `tether_pomodoro`, `tether_status`).
+- **Tier 2 (Explicit Approve/Deny Confirmation Card in UI)**: Safe `ffmpeg` media presets (`convert_media`) and external stdio **MCP** tool servers.
+
+### 🗄️ Local-First Memory & Obsidian Vault RAG
+
+- **SQLite (`WAL`, `chmod 600`) + `FTS5`**: Persists conversation sessions, full-text searchable history (`search_memory`), reminders (`add_reminder`, `list_reminders`), and user preferences (`set_preference` / `get_preference`).
+- **Automatic Preference Injection**: Saved names, nicknames, and personal preferences are injected into the system prompt on every turn across all sessions and reboots.
+- **Local Markdown / Obsidian RAG**: Indexes local notes into `knowledge.db` (`FTS5`) for instant `search_notes` and `read_note` retrieval.
+
+### 🎨 Caelestia Quickshell UI & Mascot Easter Egg
+
+- **Morphing Wayland Overlays**: Wallpaper-synced right-edge concave-fillet drawer (`ChampoDrawer.qml`) and an ultra-minimal avatar-only wake tab (`ChampoWakePill.qml`) that auto-opens the drawer as soon as Champo begins outputting or speaking.
+- **Clean Layout**: Time-aware empty-state hero with a **2×3 Bento Quick-Action Grid** (`Weather`, `Timer 5m`, `Windows`, `System`, `Media`, `Reminders`), compact merged model + usage row, collapsible **Settings (`󰒓`)**, and auto-dismissing error banners.
+- **Cat Petting Easter Egg**: Click Champo's avatar (hero or header) 3 times for a synthesized **`meow`** (`Meow~ 🐾`), or 5 times for a warm 25Hz **`purr`** (`purrrr… 🐾`)!
 
 ---
 
-## Architecture
+## Hotkeys & Voice Cheatsheet
 
-```text
-champo/
-├── backend/src/champo/      # Python 3.12 asyncio daemon, providers, voice, tools, SQLite memory, RAG, MCP
-├── frontend/ChampoCore/     # Reusable Quickshell/QML module (chat view, mascot, usage strip, enrollment card)
-├── rust/                    # Cargo workspace: champo-ctl & champo-ear native sidecars
-├── systemd/                 # systemd --user service units (champo.service, champo-wake.service)
-├── docs/                    # ARCHITECTURE.md & SOCKET_CONTRACT.md (NDJSON v1 spec)
-└── tests/                   # Offline pytest unit & IPC integration suite (233+ tests)
-```
-
-- **Strict separation:** QML never stores API keys or calls LLM APIs directly — all secrets stay in the system keyring or `~/.config/champo/secrets.env` (`chmod 600`), and the UI only receives `has_key: bool`.
+| Trigger | Action |
+|---|---|
+| `Super+Shift+C` | Toggle Champo side-drawer |
+| `Super+Space` | Start / stop push-to-talk voice dictation |
+| `Super+Shift+Space` | Immediately stop TTS speech playback |
+| Say **"Hey Champo"** | Hands-free wake (plays wake beep + shows right-edge avatar tab) |
+| End with **"please"** / **"thanks"** | Submit voice prompt immediately without waiting for silence |
+| Speak within **2.5s** after reply | Follow-up conversation without repeating *"Hey Champo"* |
+| Click Champo avatar **3× / 5×** | Synthesized **Meow~** / **Purr** easter egg |
 
 ---
 
-## Quick Start (Arch Linux + Hyprland + Quickshell)
+## Getting Started
 
-### 1. Install Dependencies & Python Environment
+### 1. System Prerequisites (Arch Linux)
 
 ```bash
-# System tools (Arch Linux)
-sudo pacman -S uv pipewire wireplumber fd ripgrep ffmpeg gtk3
-
-# Optional local offline LLM fallback
-sudo pacman -S ollama
-ollama serve &
-ollama pull qwen3:4b
-
-# Clone & set up Python 3.12 environment
-git clone https://github.com/vtajaros/champo.git
-cd champo
-uv sync --extra dev --extra voice
+sudo pacman -S uv pipewire wireplumber fd ripgrep ffmpeg gtk3 rust
 ```
 
-### 2. Configure API Keys
+<details>
+<summary><b>🦙 Optional: Local Offline LLM Fallback (Ollama)</b></summary>
+
+```bash
+sudo pacman -S ollama
+sudo systemctl enable --now ollama
+ollama pull qwen3:4b
+```
+
+Ollama keeps `qwen3:4b` unloaded when idle and automatically steps in whenever both Groq and Gemini are rate-limited or offline.
+
+</details>
+
+### 2. Install Python Daemon & Build Rust Sidecars
+
+```bash
+git clone https://github.com/vtajaros/champo.git
+cd champo
+
+# Python 3.12 daemon + voice dependencies
+uv sync --extra dev --extra voice
+
+# Native Rust wake listener (champo-ear) & sub-5ms CLI (champo-ctl)
+cd rust && cargo build --release && cd ..
+```
+
+### 3. Configure API Keys
 
 Store keys in your system keyring or create `~/.config/champo/secrets.env` (`chmod 600`):
 
@@ -85,45 +138,92 @@ CHAMPO_GROQ_API_KEY=gsk_...
 CHAMPO_GEMINI_API_KEY=AIza...
 ```
 
-### 3. Run the Daemon & Test Headless
+### 4. Enable `systemd --user` Services & Quickshell
 
 ```bash
-# Start daemon manually (or install systemd/*.service into ~/.config/systemd/user/)
-uv run champo-daemon
+# Install and start user services
+cp systemd/champo.service systemd/champo-wake.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now champo.service champo-wake.service
 
-# Headless CLI client
-uv run champo-cli
+# Symlink the reusable QML module into Quickshell
+ln -s "$(pwd)/frontend/ChampoCore" ~/.config/quickshell/ChampoCore
 ```
 
-### 4. Quickshell Integration
+Open the Champo drawer (`Super+Shift+C`), click **`󰒓` Settings**, and record 3–5 samples of your voice saying **"Hey Champo"**.
 
-Symlink `frontend/ChampoCore` into your Quickshell config directory (e.g. `~/.config/quickshell/ChampoCore`), wire `ChampoClient` to `$XDG_RUNTIME_DIR/champo.sock`, and bind Hyprland hotkeys:
+### Developer Commands
 
-- `Super+Shift+C` — Toggle Champo drawer
-- `Super+Space` — Push-to-talk
-- `Super+Shift+Space` — Stop TTS immediately
+| Command | Directory | Purpose |
+|---|---|---|
+| `uv run champo-daemon` | repo root | Run backend daemon in foreground |
+| `uv run champo-cli` | repo root | Headless interactive IPC CLI client |
+| `uv run pytest -q` | repo root | Run offline Python unit & IPC test suite (236 tests) |
+| `uv run ruff check .` | repo root | Lint Python codebase |
+| `uv run mypy backend/src` | repo root | Strict static type checking across 56 modules |
+| `cargo test` | `rust/` | Run Rust `champo-ctl` & `champo-ear` tests (16 tests) |
+| `cargo build --release` | `rust/` | Build optimized native Rust binaries |
 
-### 5. Personal *"Hey Champo"* Voice Enrollment
+---
 
-Open the Champo drawer and click **Enroll** (record 3–5 samples of your voice saying *"Hey Champo"*), or run:
+## Architecture
 
-```bash
-uv run champo-wake --enroll
+CHAMPO enforces strict frontend/backend separation over a local Unix Domain Socket (`$XDG_RUNTIME_DIR/champo.sock`) using NDJSON v1 framing (documented in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/SOCKET_CONTRACT.md](docs/SOCKET_CONTRACT.md)).
+
+```mermaid
+flowchart LR
+    subgraph UI [Quickshell / QML Overlay]
+        Drawer[ChampoDrawer &amp; ChampoWakePill]
+    end
+    subgraph Rust [Native Rust Sidecars]
+        Ear[champo-ear · 3.5 MB<br/>MFCC+DTW &amp; FFT VAD]
+        Ctl[champo-ctl · sub-5ms CLI]
+    end
+    subgraph Daemon [Python asyncio — champo-daemon]
+        IPC[NDJSON Unix Socket] --> Orch[Orchestrator &amp; FSM]
+        Orch --> PM[ProviderManager<br/>Groq ↔ Gemini → Ollama]
+        Orch --> Tools[3-Tier ToolRegistry<br/>Hyprland / Weather / Tether / MCP]
+        Orch --> Mem[SQLite WAL + FTS5<br/>Memory &amp; Vault RAG]
+        Orch --> TTS[Kokoro-82M Neural TTS<br/>Lazy-Load / 5m Idle Unload]
+    end
+    Drawer <-->|champo.sock| IPC
+    Ear <-->|champo.sock| IPC
+    Ctl <-->|champo.sock| IPC
+```
+
+### Project Structure
+
+```text
+champo/
+├── backend/src/champo/
+│   ├── core/            # FSM, Orchestrator, Pydantic models, typed errors
+│   ├── ipc/             # Unix socket NDJSON v1 server & protocol schemas
+│   ├── providers/       # Groq, Gemini, Ollama adapters, Auto router & 3-tier fallback
+│   ├── security/        # Keyring + 0600 secrets.env loader (never exposed to QML)
+│   ├── storage/         # SQLite WAL + FTS5 sessions, preferences, reminders & Vault RAG
+│   ├── tools/           # 3-tier ToolRegistry, Hyprland, Weather, Tether, search, ffmpeg, MCP
+│   └── voice/           # Kokoro-82M / Piper TTS, Groq / whisper.cpp STT, ducking, SFX
+├── frontend/ChampoCore/ # Reusable QML components (ChampoClient, ChatView, Mascot, Bento grid)
+├── rust/
+│   ├── champo-ear/      # Pure-Rust always-on voiceprint wake + FFT VAD + follow-up daemon
+│   └── champo-ctl/      # Sub-5ms native CLI client for Hyprland scripts/hotkeys
+├── systemd/             # systemd --user service units (champo.service, champo-wake.service)
+├── docs/                # ARCHITECTURE.md & SOCKET_CONTRACT.md
+└── tests/               # 236 offline pytest unit & IPC integration tests
 ```
 
 ---
 
-## Development & Testing
+## Footprint & Performance
 
-```bash
-# Python tests, linting, and strict type checking
-uv run pytest -q
-uv run ruff check .
-uv run mypy backend/src
+Measured live on Arch Linux (Intel i7-1355U, 15.3 GB RAM, PipeWire):
 
-# Rust sidecars
-cd rust && cargo test && cargo build --release
-```
+| Component | Idle RAM | Idle CPU | Notes |
+|---|---|---|---|
+| **`champo-daemon`** | **~133 MB** | **~0.5%** | Kokoro-82M lazy-loads on first spoken turn and auto-unloads after 5m idle (`malloc_trim`) |
+| **`champo-ear` (Rust)** | **~3.5 MB** | **~1.1%** | Pure-Rust FFT VAD + 5-sample MFCC/DTW voiceprint + follow-up + live partials |
+| **Total Idle** | **~136.6 MB** | **~1.6%** | Well below the 200–300 MB design target |
+| **Local Assets (`~/.local/share/champo/`)** | **197 MB** | — | Kokoro int8 model, voices, Piper fallback, Silero VAD, SQLite DBs |
 
 ---
 
