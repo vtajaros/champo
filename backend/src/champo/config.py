@@ -81,6 +81,7 @@ class ChampoConfig(BaseSettings):
     audio_input_target: str = "auto_internal"
     stt_mode: STTMode = STTMode.AUTO
     ducking_enabled: bool = True
+    duck_factor: float = 0.45
     piper_model_path: Path | None = None
     kokoro_voice: str = "am_puck"
     kokoro_speed: float = 1.05
