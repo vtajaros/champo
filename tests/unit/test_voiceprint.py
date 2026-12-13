@@ -186,3 +186,44 @@ def test_wake_listener_schedules_followup_after_speaking_ends(tmp_path: Path) ->
 
     listener._on_remote_state("IDLE")
     assert listener._followup_ready_at is not None
+
+
+async def test_get_weather_tool_reads_quickshell_cache(tmp_path: Path) -> None:
+    import json
+
+    from champo.tools.desktop.weather_tools import GetWeatherTool
+
+    cache = tmp_path / "current.json"
+    cache.write_text(
+        json.dumps(
+            {
+                "location": "Imus, Cavite, Philippines",
+                "stale": False,
+                "current": {
+                    "temperature": 32.3,
+                    "apparentTemperature": 34.1,
+                    "humidity": 53,
+                    "condition": "Clear",
+                },
+                "hourly": [
+                    {"time": "15:00", "temperature": 32.0, "condition": "Clear", "precipProb": 4}
+                ],
+                "daily": [
+                    {
+                        "dayLabel": "Today",
+                        "tempMin": 26.1,
+                        "tempMax": 32.4,
+                        "condition": "Light Drizzle",
+                        "precipProbMax": 4,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    tool = GetWeatherTool(cache_path=cache)
+    res = await tool.execute(tool.args_model.model_validate({}))
+    assert res.ok is True
+    assert "Imus, Cavite, Philippines" in res.content
+    assert "32.3°C" in res.content
+    assert "Today: 26.1–32.4°C" in res.content

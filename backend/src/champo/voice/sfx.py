@@ -6,9 +6,12 @@ import asyncio
 import contextlib
 import logging
 import math
+import os
 import shutil
 import struct
+import wave
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -44,10 +47,26 @@ def synthesize_tone_pcm(
     return bytes(frames)
 
 
-# Pre-synthesized tiny PCM chimes (generated once, <15 KB total in RAM)
-CHIME_LISTEN_PCM: bytes = synthesize_tone_pcm([(659.25, 0.065), (880.0, 0.095)], volume=0.32)
-CHIME_CONFIRM_PCM: bytes = synthesize_tone_pcm([(880.0, 0.09), (1174.66, 0.13)], volume=0.15)
-CHIME_ERROR_PCM: bytes = synthesize_tone_pcm([(329.63, 0.08), (261.63, 0.11)], volume=0.12)
+def _silence_pcm(duration_sec: float, *, sample_rate: int = _SAMPLE_RATE) -> bytes:
+    return b"\x00\x00" * max(0, int(sample_rate * duration_sec))
+
+
+# Pre-synthesized chimes with leading/trailing silence so PipeWire sinks wake & drain cleanly
+CHIME_LISTEN_PCM: bytes = (
+    _silence_pcm(0.08)
+    + synthesize_tone_pcm([(659.25, 0.085), (880.0, 0.13)], volume=0.52)
+    + _silence_pcm(0.14)
+)
+CHIME_CONFIRM_PCM: bytes = (
+    _silence_pcm(0.06)
+    + synthesize_tone_pcm([(880.0, 0.09), (1174.66, 0.14)], volume=0.45)
+    + _silence_pcm(0.12)
+)
+CHIME_ERROR_PCM: bytes = (
+    _silence_pcm(0.06)
+    + synthesize_tone_pcm([(329.63, 0.09), (261.63, 0.13)], volume=0.40)
+    + _silence_pcm(0.12)
+)
 
 _CHIMES: dict[str, bytes] = {
     "listen": CHIME_LISTEN_PCM,
@@ -87,6 +106,17 @@ class SoundEffectsPlayer:
         with contextlib.suppress(RuntimeError):
             asyncio.create_task(self.play(name))
 
+    def _ensure_wav_file(self, name: str, pcm: bytes) -> Path:
+        runtime_dir = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp")
+        wav_path = runtime_dir / f"champo_sfx_{name}.wav"
+        if not wav_path.is_file() or wav_path.stat().st_size != len(pcm) + 44:
+            with wave.open(str(wav_path), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(_SAMPLE_RATE)
+                wf.writeframes(pcm)
+        return wav_path
+
     async def play(self, name: str) -> None:
         """Play a named chime via ``pw-play``."""
         if not self.enabled:
@@ -95,13 +125,20 @@ class SoundEffectsPlayer:
         player_bin = self._resolve_player()
         if pcm is None or player_bin is None:
             return
-        factory: ProcessFactory = (
-            self._process_factory
-            if self._process_factory is not None
-            else asyncio.create_subprocess_exec
-        )
         try:
-            proc = await factory(
+            if self._process_factory is None:
+                wav_path = self._ensure_wav_file(name, pcm)
+                proc = await asyncio.create_subprocess_exec(
+                    player_bin,
+                    str(wav_path),
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                await asyncio.wait_for(proc.wait(), timeout=2.5)
+                return
+
+            proc = await self._process_factory(
                 player_bin,
                 "--raw",
                 "--rate",

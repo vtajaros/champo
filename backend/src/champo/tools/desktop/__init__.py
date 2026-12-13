@@ -52,6 +52,7 @@ from champo.tools.desktop.tether_tools import (
     TetherPomodoroTool,
     TetherStatusTool,
 )
+from champo.tools.desktop.weather_tools import GetWeatherArgs, GetWeatherTool
 from champo.tools.registry import ToolRegistry
 
 
@@ -76,6 +77,7 @@ def register_desktop_tools(registry: ToolRegistry) -> None:
     registry.register(TetherAddTaskTool())
     registry.register(TetherStatusTool())
     registry.register(TetherPomodoroTool())
+    registry.register(GetWeatherTool())
 
 
 __all__ = [
@@ -98,6 +100,8 @@ __all__ = [
     "FindFilesArgs",
     "FindFilesTool",
     "FocusWindowArgs",
+    "GetWeatherArgs",
+    "GetWeatherTool",
     "FocusWindowTool",
     "LaunchAppArgs",
     "LaunchAppTool",
