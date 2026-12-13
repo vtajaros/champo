@@ -1,0 +1,256 @@
+"""Application launching (.desktop-only) and web search desktop tools."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Literal
+from urllib.parse import quote_plus, urlparse
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from champo.core.models import PermissionTier, ToolResult
+from champo.tools.base import BaseTool
+from champo.tools.desktop.runner import DEFAULT_TIMEOUT_SEC, CommandRunner, run_exec
+
+SearchEngine = Literal["google", "duckduckgo", "youtube", "archwiki", "github"]
+
+_SEARCH_URLS: dict[SearchEngine, str] = {
+    "google": "https://www.google.com/search?q={query}",
+    "duckduckgo": "https://duckduckgo.com/?q={query}",
+    "youtube": "https://www.youtube.com/results?search_query={query}",
+    "archwiki": "https://wiki.archlinux.org/index.php?search={query}",
+    "github": "https://github.com/search?q={query}",
+}
+
+
+def _default_desktop_dirs() -> tuple[Path, ...]:
+    return (
+        Path("/usr/share/applications"),
+        Path.home() / ".local/share/applications",
+    )
+
+
+def _parse_desktop_entry(path: Path) -> tuple[str | None, bool]:
+    """Read the [Desktop Entry] Name= value and Hidden flag from a .desktop file."""
+    in_desktop_entry = False
+    name: str | None = None
+    hidden = False
+    try:
+        content = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None, True
+
+    for raw_line in content.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            in_desktop_entry = line == "[Desktop Entry]"
+            continue
+        if not in_desktop_entry or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip()
+        if key == "Name" and name is None:
+            name = value
+        elif key == "Hidden" and value.lower() == "true":
+            hidden = True
+    return name, hidden
+
+
+class LaunchAppArgs(BaseModel):
+    """Arguments for launch_app."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    app_name: str = Field(
+        min_length=1,
+        max_length=128,
+        description="Application display name or .desktop ID stem (e.g. 'Firefox', 'kitty').",
+    )
+
+
+class LaunchAppTool(BaseTool):
+    """Launch an installed desktop application strictly via resolved .desktop IDs."""
+
+    name = "launch_app"
+    description = (
+        "Launch an installed Linux desktop application by matching its .desktop entry "
+        "name or ID via gtk-launch."
+    )
+    tier = PermissionTier.REVERSIBLE
+    args_model = LaunchAppArgs
+    required_binaries = ("gtk-launch",)
+
+    def __init__(
+        self,
+        *,
+        runner: CommandRunner = run_exec,
+        desktop_dirs: tuple[Path, ...] | None = None,
+    ) -> None:
+        self._runner = runner
+        self._desktop_dirs = desktop_dirs if desktop_dirs is not None else _default_desktop_dirs()
+
+    def _resolve_desktop_id(self, requested: str) -> str | None:
+        query = requested.strip().lower()
+        if not query:
+            return None
+        query_no_ext = query[:-8] if query.endswith(".desktop") else query
+
+        for directory in self._desktop_dirs:
+            if not directory.is_dir():
+                continue
+            try:
+                entries = sorted(directory.glob("*.desktop"))
+            except OSError:
+                continue
+            for entry in entries:
+                if not entry.is_file():
+                    continue
+                desktop_id = entry.name
+                stem = entry.stem.lower()
+                display_name, hidden = _parse_desktop_entry(entry)
+                if hidden:
+                    continue
+                if query_no_ext == stem:
+                    return desktop_id
+                if display_name is not None and display_name.lower() == query:
+                    return desktop_id
+        return None
+
+    async def execute(self, args: BaseModel) -> ToolResult:
+        parsed = args if isinstance(args, LaunchAppArgs) else LaunchAppArgs.model_validate(args)
+        desktop_id = self._resolve_desktop_id(parsed.app_name)
+        if desktop_id is None:
+            return ToolResult(
+                call_id="",
+                name=self.name,
+                ok=False,
+                content=f"Application '{parsed.app_name}' not found in installed .desktop entries.",
+            )
+
+        try:
+            res = await self._runner(("gtk-launch", desktop_id), None, DEFAULT_TIMEOUT_SEC)
+        except TimeoutError:
+            return ToolResult(
+                call_id="",
+                name=self.name,
+                ok=False,
+                content=f"Timed out launching '{desktop_id}'.",
+            )
+
+        if res.returncode != 0:
+            err = res.stderr.strip() or f"exit code {res.returncode}"
+            return ToolResult(
+                call_id="",
+                name=self.name,
+                ok=False,
+                content=f"Failed to launch '{desktop_id}': {err}",
+            )
+        return ToolResult(
+            call_id="",
+            name=self.name,
+            ok=True,
+            content=f"Launched {desktop_id}.",
+            metadata={"desktop_id": desktop_id},
+        )
+
+
+class WebSearchArgs(BaseModel):
+    """Arguments for web_search."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    query: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=500,
+        description="Search query to open in the selected search engine.",
+    )
+    url: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=2048,
+        description="Direct http:// or https:// URL to open in a new Firefox tab.",
+    )
+    engine: SearchEngine = Field(
+        default="google",
+        description="Search engine to use when 'query' is provided.",
+    )
+
+    @field_validator("url")
+    @classmethod
+    def _validate_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        stripped = value.strip()
+        if not (stripped.startswith("https://") or stripped.startswith("http://")):
+            raise ValueError("URL must start with 'http://' or 'https://'.")
+        parsed = urlparse(stripped)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            raise ValueError("URL must be a valid http:// or https:// address.")
+        return stripped
+
+    @model_validator(mode="after")
+    def _require_query_or_url(self) -> WebSearchArgs:
+        if self.query is None and self.url is None:
+            raise ValueError("Provide either 'query' or 'url'.")
+        if self.query is not None and self.url is not None:
+            raise ValueError("Provide only one of 'query' or 'url', not both.")
+        return self
+
+
+class WebSearchTool(BaseTool):
+    """Open a search query or safe HTTP(S) URL in a new Firefox tab."""
+
+    name = "web_search"
+    description = (
+        "Search the web (Google, DuckDuckGo, YouTube, ArchWiki, GitHub) or open an "
+        "http/https URL in a new Firefox tab."
+    )
+    tier = PermissionTier.REVERSIBLE
+    args_model = WebSearchArgs
+    required_binaries = ("firefox",)
+
+    def __init__(self, *, runner: CommandRunner = run_exec) -> None:
+        self._runner = runner
+
+    async def execute(self, args: BaseModel) -> ToolResult:
+        parsed = args if isinstance(args, WebSearchArgs) else WebSearchArgs.model_validate(args)
+        if parsed.url is not None:
+            target_url = parsed.url
+        else:
+            assert parsed.query is not None
+            encoded = quote_plus(parsed.query)
+            target_url = _SEARCH_URLS[parsed.engine].format(query=encoded)
+
+        try:
+            res = await self._runner(
+                ("firefox", "--new-tab", target_url),
+                None,
+                DEFAULT_TIMEOUT_SEC,
+            )
+        except TimeoutError:
+            return ToolResult(
+                call_id="",
+                name=self.name,
+                ok=False,
+                content="Timed out opening Firefox tab.",
+            )
+
+        if res.returncode != 0:
+            err = res.stderr.strip() or f"exit code {res.returncode}"
+            return ToolResult(
+                call_id="",
+                name=self.name,
+                ok=False,
+                content=f"Failed to open browser tab: {err}",
+            )
+        return ToolResult(
+            call_id="",
+            name=self.name,
+            ok=True,
+            content=f"Opened in Firefox: {target_url}",
+            metadata={"url": target_url},
+        )

@@ -20,6 +20,7 @@ from champo.providers.manager import ProviderManager
 from champo.security.secrets import SecretStore
 from champo.storage.session import InMemorySessionStore
 from champo.tools.builtin import register_builtin_tools
+from champo.tools.desktop import register_desktop_tools
 from champo.tools.registry import ConfirmationGate, ToolRegistry
 from champo.voice import (
     GroqWhisperSTTEngine,
@@ -65,6 +66,7 @@ def build_runtime(
 
     tool_registry = ToolRegistry()
     register_builtin_tools(tool_registry)
+    register_desktop_tools(tool_registry)
     confirmation_gate = ConfirmationGate()
     session_store = InMemorySessionStore()
     fsm = AssistantFSM()
