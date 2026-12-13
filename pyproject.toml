@@ -19,11 +19,13 @@ dependencies = [
     "edge-tts>=7.4.2",
     "kokoro-onnx>=0.6.1",
     "aiosqlite>=0.22.1",
+    "sherpa-onnx>=2.0.4",
 ]
 
 [project.scripts]
 champo-daemon = "champo.__main__:main"
 champo-cli = "champo.cli.client:main"
+champo-wake = "champo.voice.wake_listener:main"
 
 [dependency-groups]
 dev = [

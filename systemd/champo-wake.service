@@ -1,0 +1,14 @@
+[Unit]
+Description=CHAMPO Always-On 'Hey Champo' Wake-Word Listener (sherpa-onnx)
+PartOf=graphical-session.target
+After=champo.service pipewire.service
+
+[Service]
+Type=simple
+Environment=PYTHONUNBUFFERED=1
+ExecStart=%h/.local/share/champo/.venv/bin/champo-wake
+Restart=on-failure
+RestartSec=2s
+
+[Install]
+WantedBy=graphical-session.target

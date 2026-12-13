@@ -24,6 +24,13 @@ if [ -f "${REPO_DIR}/systemd/champo-ear.service" ]; then
     echo "Installed ${SYSTEMD_USER_DIR}/champo-ear.service (ExecStart=${REPO_DIR}/rust/target/release/champo-ear)"
 fi
 
+if [ -f "${REPO_DIR}/systemd/champo-wake.service" ]; then
+    rm -f "${SYSTEMD_USER_DIR}/champo-wake.service"
+    sed "s|ExecStart=.*|ExecStart=${REPO_DIR}/.venv/bin/champo-wake|" \
+        "${REPO_DIR}/systemd/champo-wake.service" > "${SYSTEMD_USER_DIR}/champo-wake.service"
+    echo "Installed ${SYSTEMD_USER_DIR}/champo-wake.service (ExecStart=${REPO_DIR}/.venv/bin/champo-wake)"
+fi
+
 # 3. Create chmod 600 secrets.env template if absent
 if [ ! -f "${CHAMPO_CFG_DIR}/secrets.env" ]; then
     cat > "${CHAMPO_CFG_DIR}/secrets.env" <<'EOF'
