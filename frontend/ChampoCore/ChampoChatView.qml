@@ -21,8 +21,11 @@ ColumnLayout {
                 promptInput.text = client.liveTranscript;
             }
         }
+        function onTranscriptCommitted() {
+            promptInput.text = "";
+        }
         function onListeningChanged() {
-            if (!client.listening && client.liveTranscript.length === 0 && promptInput.text.length > 0) {
+            if (!client.listening) {
                 promptInput.text = "";
             }
         }

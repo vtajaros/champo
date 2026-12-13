@@ -409,7 +409,7 @@ async def test_clipboard_write_passes_stdin_bytes() -> None:
 # ---------------------------------------------------------------------------
 
 
-async def test_find_files_uses_double_dash_and_sandboxes_home(tmp_path: Path) -> None:
+async def test_find_files_uses_double_dash_and_allows_system_paths(tmp_path: Path) -> None:
     runner = RecordingRunner(CommandResult(returncode=0, stdout="a.py\nb.py\n", stderr=""))
     tool = FindFilesTool(runner=runner, home=tmp_path)
 
@@ -427,15 +427,22 @@ async def test_find_files_uses_double_dash_and_sandboxes_home(tmp_path: Path) ->
     expected_dir = str(resolve_home_path("~", home=tmp_path))
     assert argv == ("fd", "--max-results", "10", "-e", "py", "--", "--exec", expected_dir)
 
-    # Path traversal rejected
-    res_escape = await tool.execute(
-        tool.args_model.model_validate({"pattern": "passwd", "directory": "/etc"})
+    # Mounted/system paths allowed for read-only search
+    res_sys = await tool.execute(
+        tool.args_model.model_validate({"pattern": "koryan", "directory": "/mnt"})
     )
-    assert res_escape.ok is False
-    assert len(runner.calls) == 1
+    assert res_sys.ok is True
+    assert runner.calls[1][0] == ("fd", "--max-results", "25", "--", "koryan", "/mnt")
+
+    # Virtual kernel filesystems blocked
+    res_proc = await tool.execute(
+        tool.args_model.model_validate({"pattern": "cpuinfo", "directory": "/proc"})
+    )
+    assert res_proc.ok is False
+    assert len(runner.calls) == 2
 
 
-async def test_search_text_uses_double_dash_and_sandboxes_home(tmp_path: Path) -> None:
+async def test_search_text_uses_double_dash_and_allows_system_paths(tmp_path: Path) -> None:
     runner = RecordingRunner(CommandResult(returncode=0, stdout="a.py:1:match\n", stderr=""))
     tool = SearchTextTool(runner=runner, home=tmp_path)
 
@@ -462,11 +469,11 @@ async def test_search_text_uses_double_dash_and_sandboxes_home(tmp_path: Path) -
         expected_dir,
     )
 
-    # Path traversal rejected
-    res_escape = await tool.execute(
-        tool.args_model.model_validate({"pattern": "root", "directory": "../../etc"})
+    # Virtual kernel filesystems blocked
+    res_sysfs = await tool.execute(
+        tool.args_model.model_validate({"pattern": "root", "directory": "/sys"})
     )
-    assert res_escape.ok is False
+    assert res_sysfs.ok is False
     assert len(runner.calls) == 1
 
 

@@ -81,6 +81,7 @@ Item {
     signal toolToast(var status)
     signal turnCompleted(var payload)
     signal wakeDetected(var payload)
+    signal transcriptCommitted()
     signal errorReceived(var err)
 
     Timer {
@@ -359,6 +360,7 @@ Item {
 
         if (msg.type === "voice.transcript") {
             root.liveTranscript = "";
+            root.transcriptCommitted();
             var txt = String(msg.text || "").trim();
             if (txt.length > 0) {
                 var nextM = root.messages.slice(0);

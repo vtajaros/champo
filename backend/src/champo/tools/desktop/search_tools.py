@@ -1,4 +1,4 @@
-"""Home-sandboxed file and text search desktop tools (fd and ripgrep)."""
+"""System-wide read-only file and text search desktop tools (fd and ripgrep)."""
 
 from __future__ import annotations
 
@@ -11,10 +11,31 @@ from champo.tools.base import BaseTool
 from champo.tools.desktop.runner import (
     DEFAULT_TIMEOUT_SEC,
     CommandRunner,
-    resolve_home_path,
     run_exec,
     truncate_output,
 )
+
+_VIRTUAL_FS_ROOTS: tuple[Path, ...] = (Path("/proc"), Path("/sys"), Path("/dev"))
+
+
+def resolve_search_path(raw_path: str, *, home: Path | None = None) -> Path:
+    """Resolve any readable directory on the system, blocking virtual kernel filesystems."""
+    stripped = raw_path.strip()
+    if not stripped:
+        raise ValueError("Search directory must not be empty.")
+    base_home = (home if home is not None else Path.home()).resolve()
+    if stripped == "~":
+        candidate = base_home
+    elif stripped.startswith("~/"):
+        candidate = base_home / stripped[2:]
+    else:
+        p = Path(stripped)
+        candidate = p if p.is_absolute() else (base_home / p)
+    resolved = candidate.resolve()
+    for vroot in _VIRTUAL_FS_ROOTS:
+        if resolved == vroot or resolved.is_relative_to(vroot):
+            raise ValueError(f"Searching virtual kernel filesystem '{vroot}' is disabled.")
+    return resolved
 
 
 class FindFilesArgs(BaseModel):
@@ -31,7 +52,10 @@ class FindFilesArgs(BaseModel):
         default="~",
         min_length=1,
         max_length=512,
-        description="Directory inside $HOME to search (defaults to '~').",
+        description=(
+            "Directory to search (defaults to '~'; supports mounted paths like "
+            "/mnt, /run/media, /etc, or /)."
+        ),
     )
     extension: str | None = Field(
         default=None,
@@ -47,11 +71,12 @@ class FindFilesArgs(BaseModel):
 
 
 class FindFilesTool(BaseTool):
-    """Find files inside $HOME using fd with strict flag-injection protection."""
+    """Find files anywhere on the system using fd with flag-injection & virtual-FS protection."""
 
     name = "find_files"
     description = (
-        "Search for files by name pattern inside the user's home directory using fd."
+        "Search for files and folders by name pattern anywhere on the PC (home, mounted drives, "
+        "/mnt, /run/media, or /) using fd. Read-only; never modifies or deletes files."
     )
     tier = PermissionTier.READ_ONLY
     args_model = FindFilesArgs
@@ -69,11 +94,13 @@ class FindFilesTool(BaseTool):
     async def execute(self, args: BaseModel) -> ToolResult:
         parsed = args if isinstance(args, FindFilesArgs) else FindFilesArgs.model_validate(args)
         try:
-            resolved_dir = resolve_home_path(parsed.directory, home=self._home)
+            resolved_dir = resolve_search_path(parsed.directory, home=self._home)
         except ValueError as exc:
             return ToolResult(call_id="", name=self.name, ok=False, content=str(exc))
 
         argv: list[str] = ["fd", "--max-results", str(parsed.max_results)]
+        if resolved_dir == Path("/"):
+            argv.extend(["--exclude", "/proc", "--exclude", "/sys", "--exclude", "/dev"])
         if parsed.extension is not None:
             argv.extend(["-e", parsed.extension])
         argv.extend(["--", parsed.pattern, str(resolved_dir)])
@@ -117,7 +144,10 @@ class SearchTextArgs(BaseModel):
         default="~",
         min_length=1,
         max_length=512,
-        description="Directory inside $HOME to search (defaults to '~').",
+        description=(
+            "Directory to search (defaults to '~'; supports mounted paths like "
+            "/mnt, /run/media, /etc, or /)."
+        ),
     )
     glob: str | None = Field(
         default=None,
@@ -134,11 +164,12 @@ class SearchTextArgs(BaseModel):
 
 
 class SearchTextTool(BaseTool):
-    """Search text inside $HOME using ripgrep (rg) with flag-injection protection."""
+    """Search text anywhere on the system using ripgrep (rg) with flag-injection protection."""
 
     name = "search_text"
     description = (
-        "Search file contents inside the user's home directory using ripgrep (rg)."
+        "Search file contents anywhere on the PC (home, mounted drives, /etc, /mnt, etc.) "
+        "using ripgrep (rg). Read-only; never modifies or deletes files."
     )
     tier = PermissionTier.READ_ONLY
     args_model = SearchTextArgs
@@ -156,7 +187,7 @@ class SearchTextTool(BaseTool):
     async def execute(self, args: BaseModel) -> ToolResult:
         parsed = args if isinstance(args, SearchTextArgs) else SearchTextArgs.model_validate(args)
         try:
-            resolved_dir = resolve_home_path(parsed.directory, home=self._home)
+            resolved_dir = resolve_search_path(parsed.directory, home=self._home)
         except ValueError as exc:
             return ToolResult(call_id="", name=self.name, ok=False, content=str(exc))
 
@@ -167,6 +198,8 @@ class SearchTextTool(BaseTool):
             "--max-count",
             "5",
         ]
+        if resolved_dir == Path("/"):
+            argv.extend(["--glob=!/proc/**", "--glob=!/sys/**", "--glob=!/dev/**"])
         if parsed.glob is not None:
             argv.append(f"--glob={parsed.glob}")
         argv.extend(["--", parsed.pattern, str(resolved_dir)])

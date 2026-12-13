@@ -1,6 +1,6 @@
 import QtQuick
 
-// Animated vector Siamese cat butler mascot reacting live to CHAMPO's backend FSM state.
+// Pixel-art Siamese cat butler mascot reacting live to CHAMPO's backend FSM state.
 Item {
     id: root
 
@@ -13,9 +13,8 @@ Item {
     implicitWidth: 36
     implicitHeight: 36
 
-    property real breathPhase: 0.0
-    property real speakPhase: 0.0
-    property bool blinking: false
+    property real pulsePhase: 0.0
+    property real speakScale: 1.0
 
     readonly property string effectiveMood: {
         if (!connected) return "OFFLINE";
@@ -33,176 +32,53 @@ Item {
         if (effectiveMood === "SPEAKING") return theme.accent;
         if (effectiveMood === "PROCESSING" || effectiveMood === "EXECUTING") return theme.warning;
         if (effectiveMood === "ERROR") return theme.critical;
-        return theme.alpha(theme.accent, 0.55);
+        return theme.alpha(theme.accent, 0.65);
     }
 
-    // Gentle breathing / listening pulse
-    SequentialAnimation on breathPhase {
+    SequentialAnimation on pulsePhase {
         loops: Animation.Infinite
-        running: root.visible && root.connected
-        NumberAnimation { to: 1.0; duration: root.effectiveMood === "LISTENING" ? 550 : 1800; easing.type: Easing.InOutSine }
-        NumberAnimation { to: 0.0; duration: root.effectiveMood === "LISTENING" ? 550 : 1800; easing.type: Easing.InOutSine }
+        running: root.visible && (root.effectiveMood === "LISTENING" || root.effectiveMood === "PROCESSING" || root.effectiveMood === "EXECUTING")
+        NumberAnimation { to: 1.0; duration: 600; easing.type: Easing.InOutSine }
+        NumberAnimation { to: 0.0; duration: 600; easing.type: Easing.InOutSine }
     }
 
-    // Mouth / bowtie cadence while speaking
-    SequentialAnimation on speakPhase {
+    SequentialAnimation on speakScale {
         loops: Animation.Infinite
         running: root.visible && root.effectiveMood === "SPEAKING"
-        NumberAnimation { to: 1.0; duration: 150; easing.type: Easing.InOutQuad }
-        NumberAnimation { to: 0.0; duration: 150; easing.type: Easing.InOutQuad }
+        NumberAnimation { to: 1.05; duration: 180; easing.type: Easing.InOutQuad }
+        NumberAnimation { to: 1.00; duration: 180; easing.type: Easing.InOutQuad }
     }
 
-    // Occasional natural blink in IDLE
-    Timer {
-        interval: 3800
-        repeat: true
-        running: root.visible && root.effectiveMood === "IDLE"
-        onTriggered: {
-            root.blinking = true;
-            blinkEnd.restart();
-        }
-    }
-    Timer {
-        id: blinkEnd
-        interval: 140
-        repeat: false
-        onTriggered: root.blinking = false
+    // Subtle outer acoustic/status halo when active
+    Rectangle {
+        anchors.centerIn: parent
+        width: parent.width + 6 * root.pulsePhase
+        height: parent.height + 6 * root.pulsePhase
+        radius: width / 2
+        color: "transparent"
+        border.width: 1.5
+        border.color: theme.alpha(root.ringColor, 0.45 * (1.0 - root.pulsePhase * 0.5))
+        visible: root.effectiveMood === "LISTENING" || root.effectiveMood === "PROCESSING" || root.effectiveMood === "EXECUTING"
     }
 
-    onEffectiveMoodChanged: canvas.requestPaint()
-    onBreathPhaseChanged: canvas.requestPaint()
-    onSpeakPhaseChanged: canvas.requestPaint()
-    onBlinkingChanged: canvas.requestPaint()
-
-    // Outer subtle reactive ring
+    // Circular mascot badge
     Rectangle {
         anchors.fill: parent
         radius: width / 2
-        color: theme.alpha(theme.surface, 0.95)
-        border.width: (root.effectiveMood === "LISTENING" || root.effectiveMood === "SPEAKING") ? 2 : 1
+        color: theme.alpha(theme.surface, 0.96)
+        border.width: (root.effectiveMood === "LISTENING" || root.effectiveMood === "SPEAKING") ? 2 : 1.2
         border.color: root.ringColor
-    }
 
-    Canvas {
-        id: canvas
-        anchors.fill: parent
-        anchors.margins: 2
-        antialiasing: true
-
-        onPaint: {
-            var ctx = getContext("2d");
-            var w = width;
-            var h = height;
-            ctx.reset();
-            ctx.clearRect(0, 0, w, h);
-
-            var bobY = (root.breathPhase - 0.5) * (h * 0.03);
-            var cx = w * 0.5;
-            var cy = h * 0.54 + bobY;
-            var r = Math.min(w, h) * 0.34;
-
-            var sealDark = "#3b2c25";
-            var cream = "#efe6d5";
-            var eyeBlue = root.effectiveMood === "OFFLINE" ? "#77828a" : "#5fb3f6";
-            var earLift = root.effectiveMood === "LISTENING" ? (r * 0.14) : 0;
-
-            // Left & right Siamese pointed ears (seal chocolate)
-            ctx.fillStyle = sealDark;
-            ctx.beginPath();
-            ctx.moveTo(cx - r * 0.85, cy - r * 0.25);
-            ctx.lineTo(cx - r * 0.72, cy - r * 1.18 - earLift);
-            ctx.lineTo(cx - r * 0.18, cy - r * 0.72);
-            ctx.closePath();
-            ctx.fill();
-
-            ctx.beginPath();
-            ctx.moveTo(cx + r * 0.85, cy - r * 0.25);
-            ctx.lineTo(cx + r * 0.72, cy - r * 1.18 - earLift);
-            ctx.lineTo(cx + r * 0.18, cy - r * 0.72);
-            ctx.closePath();
-            ctx.fill();
-
-            // Cream head oval
-            ctx.fillStyle = cream;
-            ctx.beginPath();
-            ctx.ellipse(cx - r * 0.88, cy - r * 0.78, r * 1.76, r * 1.52);
-            ctx.fill();
-
-            // Siamese seal-point facial mask
-            ctx.fillStyle = sealDark;
-            ctx.beginPath();
-            ctx.ellipse(cx - r * 0.56, cy - r * 0.28, r * 1.12, r * 0.78);
-            ctx.fill();
-
-            // Eyes
-            var eyeY = cy - r * 0.04;
-            var eyeOffX = r * 0.30;
-            var eyeR = r * 0.16;
-            if (root.blinking || root.effectiveMood === "OFFLINE") {
-                ctx.strokeStyle = cream;
-                ctx.lineWidth = Math.max(1.2, r * 0.09);
-                ctx.beginPath();
-                ctx.moveTo(cx - eyeOffX - eyeR, eyeY);
-                ctx.lineTo(cx - eyeOffX + eyeR, eyeY);
-                ctx.moveTo(cx + eyeOffX - eyeR, eyeY);
-                ctx.lineTo(cx + eyeOffX + eyeR, eyeY);
-                ctx.stroke();
-            } else {
-                var gazeX = root.effectiveMood === "PROCESSING" ? (r * 0.06) : 0;
-                ctx.fillStyle = eyeBlue;
-                ctx.beginPath();
-                ctx.arc(cx - eyeOffX + gazeX, eyeY, eyeR, 0, Math.PI * 2);
-                ctx.arc(cx + eyeOffX + gazeX, eyeY, eyeR, 0, Math.PI * 2);
-                ctx.fill();
-
-                // Pupils
-                ctx.fillStyle = "#16191d";
-                var pupilR = root.effectiveMood === "ERROR" ? eyeR * 0.38 : eyeR * 0.52;
-                ctx.beginPath();
-                ctx.arc(cx - eyeOffX + gazeX, eyeY, pupilR, 0, Math.PI * 2);
-                ctx.arc(cx + eyeOffX + gazeX, eyeY, pupilR, 0, Math.PI * 2);
-                ctx.fill();
-            }
-
-            // Tiny nose + mouth (animated when SPEAKING)
-            ctx.fillStyle = "#d99b9b";
-            ctx.beginPath();
-            ctx.arc(cx, cy + r * 0.16, r * 0.08, 0, Math.PI * 2);
-            ctx.fill();
-
-            if (root.effectiveMood === "SPEAKING" && root.speakPhase > 0.35) {
-                ctx.fillStyle = "#e8c4b8";
-                ctx.beginPath();
-                ctx.ellipse(cx - r * 0.12, cy + r * 0.25, r * 0.24, r * 0.16 * root.speakPhase);
-                ctx.fill();
-            }
-
-            // Crisp butler tuxedo collar + bowtie
-            var bowY = cy + r * 0.72;
-            var bowScale = root.effectiveMood === "SPEAKING" ? (1.0 + 0.08 * root.speakPhase) : 1.0;
-            ctx.fillStyle = "#f5f2eb";
-            ctx.beginPath();
-            ctx.moveTo(cx - r * 0.44, bowY - r * 0.12);
-            ctx.lineTo(cx, bowY + r * 0.14);
-            ctx.lineTo(cx + r * 0.44, bowY - r * 0.12);
-            ctx.closePath();
-            ctx.fill();
-
-            // Bowtie (accent color)
-            ctx.fillStyle = String(root.ringColor);
-            ctx.beginPath();
-            ctx.moveTo(cx, bowY);
-            ctx.lineTo(cx - r * 0.30 * bowScale, bowY - r * 0.15 * bowScale);
-            ctx.lineTo(cx - r * 0.30 * bowScale, bowY + r * 0.15 * bowScale);
-            ctx.closePath();
-            ctx.fill();
-
-            ctx.beginPath();
-            ctx.moveTo(cx, bowY);
-            ctx.lineTo(cx + r * 0.30 * bowScale, bowY - r * 0.15 * bowScale);
-            ctx.lineTo(cx + r * 0.30 * bowScale, bowY + r * 0.15 * bowScale);
-            ctx.closePath();
-            ctx.fill();
+        Image {
+            anchors.fill: parent
+            anchors.margins: 2
+            source: Qt.resolvedUrl("assets/champo-mascot.png")
+            fillMode: Image.PreserveAspectFit
+            smooth: true
+            mipmap: true
+            opacity: root.effectiveMood === "OFFLINE" ? 0.5 : 1.0
+            scale: root.effectiveMood === "SPEAKING" ? root.speakScale : 1.0
+            transformOrigin: Item.Center
         }
     }
 }
