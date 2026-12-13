@@ -371,6 +371,7 @@ class ChampoIPCServer(OrchestratorEventSink):
                     session_id=request.session_id,
                     provider=request.provider,
                     model=request.model,
+                    speak_reply=request.speak_reply,
                 )
                 self._send_to_client(
                     conn,

@@ -14,18 +14,23 @@ ColumnLayout {
 
     spacing: 10
 
+    property bool dictatedInput: false
+
     Connections {
         target: client
         function onLiveTranscriptChanged() {
             if (client.listening && client.liveTranscript.length > 0) {
+                root.dictatedInput = true;
                 promptInput.text = client.liveTranscript;
             }
         }
         function onTranscriptCommitted() {
+            root.dictatedInput = false;
             promptInput.text = "";
         }
         function onListeningChanged() {
             if (!client.listening) {
+                root.dictatedInput = false;
                 promptInput.text = "";
             }
         }
@@ -38,9 +43,11 @@ ColumnLayout {
     function submitPrompt() {
         var txt = promptInput.text.trim();
         if (!txt || !client.connected || client.busy) return;
+        var wasVoice = root.dictatedInput || client.listening;
+        root.dictatedInput = false;
         promptInput.text = "";
         client.liveTranscript = "";
-        client.sendChat(txt);
+        client.sendChat(txt, wasVoice);
     }
 
     // Header: animated Siamese cat butler + title + Voice/History/New Chat actions
@@ -313,6 +320,8 @@ ColumnLayout {
                         } else if (event.key === Qt.Key_Escape) {
                             event.accepted = true;
                             root.closeRequested();
+                        } else if (!client.listening && event.text && event.text.length > 0) {
+                            root.dictatedInput = false;
                         }
                     }
                 }

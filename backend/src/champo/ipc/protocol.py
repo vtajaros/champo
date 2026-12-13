@@ -74,6 +74,7 @@ class ChatSendRequest(_BaseClientRequest):
     session_id: str | None = None
     provider: str | None = None
     model: str | None = None
+    speak_reply: bool = False
 
 
 class ChatCancelRequest(_BaseClientRequest):

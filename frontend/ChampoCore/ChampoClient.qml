@@ -432,7 +432,15 @@ Item {
         return send("snapshot.get", {}, callback);
     }
 
-    function sendChat(text, callback) {
+    function sendChat(text, speakReplyOrCb, maybeCb) {
+        var speakReply = false;
+        var callback = null;
+        if (typeof speakReplyOrCb === "function") {
+            callback = speakReplyOrCb;
+        } else {
+            speakReply = Boolean(speakReplyOrCb);
+            callback = maybeCb || null;
+        }
         var trimmed = String(text || "").trim();
         if (!trimmed) return "";
         root.lastError = "";
@@ -448,7 +456,7 @@ Item {
             created_at_ms: Date.now()
         });
         root.messages = next;
-        return send("chat.send", { text: trimmed }, function(ok, data, err, errCode) {
+        return send("chat.send", { text: trimmed, speak_reply: speakReply }, function(ok, data, err, errCode) {
             if (!ok) {
                 // Resync from daemon on rejection (e.g. BUSY)
                 requestSnapshot();
