@@ -1,0 +1,346 @@
+"""ProviderManager orchestrating selection, context isolation, fallback, and usage."""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+from dataclasses import dataclass
+from typing import Any, Literal
+
+from champo.core.errors import ChampoError, ErrorCode, ProviderError
+from champo.core.models import (
+    ContextTransferPolicy,
+    GenerationOptions,
+    Message,
+    RoutingMode,
+    StreamEvent,
+    TextDeltaEvent,
+    ThinkingLevel,
+    ToolCallEvent,
+    ToolDefinition,
+    TurnCompleteEvent,
+    Usage,
+)
+from champo.providers.base import BaseAIProvider
+from champo.providers.router import ProviderRouter, RouteDecision
+from champo.security.secrets import SecretStore
+
+ContextTransferAction = Literal["proceed_carry", "proceed_isolated", "ask_user"]
+TransferDecision = Literal["carry_over", "isolated"]
+
+
+@dataclass(frozen=True)
+class StreamChunkEnvelope:
+    """Provider-annotated stream event yielded by ProviderManager.stream_with_fallback."""
+
+    event: StreamEvent
+    provider_id: str
+    model: str
+    fallback_used: bool = False
+    context_isolated: bool = False
+    fallback_error: ProviderError | None = None
+
+
+class ProviderManager:
+    """Manages registered AI providers, active state, routing, fallback, and usage."""
+
+    def __init__(
+        self,
+        providers: dict[str, BaseAIProvider],
+        secret_store: SecretStore,
+        *,
+        active_provider: str = "groq",
+        active_model: str | None = None,
+        routing_mode: RoutingMode = RoutingMode.MANUAL,
+        fallback_enabled: bool = True,
+        context_transfer_policy: ContextTransferPolicy = ContextTransferPolicy.ASK,
+        thinking_level: ThinkingLevel | None = None,
+        router: ProviderRouter | None = None,
+    ) -> None:
+        self.providers: dict[str, BaseAIProvider] = dict(providers)
+        self.secret_store = secret_store
+        self.router = router if router is not None else ProviderRouter()
+
+        self.active_provider = active_provider
+        if active_model is not None:
+            self.active_model = active_model
+        elif active_provider in self.providers:
+            self.active_model = self.providers[active_provider].default_model
+        else:
+            self.active_model = ""
+
+        self.routing_mode = routing_mode
+        self.fallback_enabled = fallback_enabled
+        self.context_transfer_policy = context_transfer_policy
+        self.thinking_level = thinking_level
+
+        self.usage_requests: int = 0
+        self.usage_prompt_tokens: int = 0
+        self.usage_completion_tokens: int = 0
+        self.usage_by_provider: dict[str, dict[str, int]] = {
+            pid: {"requests": 0, "prompt_tokens": 0, "completion_tokens": 0}
+            for pid in self.providers
+        }
+
+    def get_provider(self, provider_id: str) -> BaseAIProvider:
+        """Return a registered provider adapter or raise INVALID_REQUEST."""
+        provider = self.providers.get(provider_id)
+        if provider is None:
+            raise ChampoError(
+                code=ErrorCode.INVALID_REQUEST,
+                message=f"Unknown provider: '{provider_id}'.",
+                recoverable=True,
+            )
+        return provider
+
+    def validate_selection(
+        self,
+        provider_id: str,
+        model: str | None = None,
+        thinking_level: ThinkingLevel | None = None,
+    ) -> tuple[str, str, ThinkingLevel | None]:
+        """Validate provider, model catalog membership, and thinking_level compatibility."""
+        provider = self.get_provider(provider_id)
+        resolved_model = model if model is not None else provider.default_model
+        spec = provider.get_model_spec(resolved_model)
+        if spec is None:
+            raise ChampoError(
+                code=ErrorCode.INVALID_REQUEST,
+                message=(
+                    f"Model '{resolved_model}' is not available on provider '{provider_id}'."
+                ),
+                recoverable=True,
+            )
+        if thinking_level is not None and thinking_level not in spec.supported_thinking_levels:
+            supported = (
+                ", ".join(lvl.value for lvl in spec.supported_thinking_levels) or "none"
+            )
+            raise ChampoError(
+                code=ErrorCode.INVALID_REQUEST,
+                message=(
+                    f"Thinking level '{thinking_level.value}' is not supported by "
+                    f"model '{resolved_model}' (supported: {supported})."
+                ),
+                recoverable=True,
+            )
+        return (provider_id, resolved_model, thinking_level)
+
+    def check_context_transfer(
+        self,
+        current_provider: str | None,
+        target_provider: str,
+        session_has_messages: bool,
+        transfer_decision: TransferDecision | None = None,
+    ) -> ContextTransferAction:
+        """Determine whether a provider switch should carry over, isolate, or ask the user."""
+        if not session_has_messages or current_provider is None:
+            return "proceed_carry"
+        if current_provider == target_provider:
+            return "proceed_carry"
+
+        if transfer_decision == "carry_over":
+            return "proceed_carry"
+        if transfer_decision == "isolated":
+            return "proceed_isolated"
+
+        if self.context_transfer_policy is ContextTransferPolicy.CARRY_OVER:
+            return "proceed_carry"
+        if self.context_transfer_policy is ContextTransferPolicy.ISOLATED:
+            return "proceed_isolated"
+        return "ask_user"
+
+    async def provider_catalog_snapshot(self) -> list[dict[str, Any]]:
+        """Return SOCKET_CONTRACT.md §3.1 providers payload exposing has_key: bool ONLY."""
+        key_status = await self.secret_store.status_map(self.providers.keys())
+        snapshot: list[dict[str, Any]] = []
+        for provider in self.providers.values():
+            snapshot.append(
+                {
+                    "id": provider.provider_id,
+                    "label": provider.label,
+                    "has_key": bool(key_status.get(provider.provider_id, False)),
+                    "default_model": provider.default_model,
+                    "models": [
+                        {
+                            "id": spec.id,
+                            "supported_thinking_levels": [
+                                lvl.value for lvl in spec.supported_thinking_levels
+                            ],
+                        }
+                        for spec in provider.model_specs()
+                    ],
+                }
+            )
+        return snapshot
+
+    async def decide_route(
+        self,
+        user_text: str,
+        *,
+        has_attachments: bool = False,
+        provider_override: str | None = None,
+        model_override: str | None = None,
+    ) -> RouteDecision:
+        """Resolve a RouteDecision using current manager state and live key availability."""
+        available_keys = await self.secret_store.status_map(self.providers.keys())
+        groq_provider = self.providers.get("groq")
+        gemini_provider = self.providers.get("gemini")
+        default_groq = (
+            groq_provider.default_model if groq_provider is not None else "openai/gpt-oss-20b"
+        )
+        default_gemini = (
+            gemini_provider.default_model
+            if gemini_provider is not None
+            else "gemini-3.5-flash-lite"
+        )
+
+        if provider_override is not None:
+            resolved_provider, resolved_model, _ = self.validate_selection(
+                provider_override, model_override, None
+            )
+            return self.router.decide(
+                user_text,
+                active_provider=resolved_provider,
+                active_model=resolved_model,
+                routing_mode=RoutingMode.MANUAL,
+                fallback_enabled=self.fallback_enabled,
+                default_groq_model=default_groq,
+                default_gemini_model=default_gemini,
+                has_attachments=has_attachments,
+                available_keys=available_keys,
+            )
+
+        return self.router.decide(
+            user_text,
+            active_provider=self.active_provider,
+            active_model=self.active_model,
+            routing_mode=self.routing_mode,
+            fallback_enabled=self.fallback_enabled,
+            default_groq_model=default_groq,
+            default_gemini_model=default_gemini,
+            has_attachments=has_attachments,
+            available_keys=available_keys,
+        )
+
+    def record_usage(self, usage: Usage, *, provider_id: str | None = None) -> None:
+        """Accumulate session and per-provider request/token usage counters."""
+        self.usage_requests += 1
+        self.usage_prompt_tokens += usage.prompt_tokens
+        self.usage_completion_tokens += usage.completion_tokens
+        if provider_id is not None:
+            bucket = self.usage_by_provider.setdefault(
+                provider_id,
+                {"requests": 0, "prompt_tokens": 0, "completion_tokens": 0},
+            )
+            bucket["requests"] += 1
+            bucket["prompt_tokens"] += usage.prompt_tokens
+            bucket["completion_tokens"] += usage.completion_tokens
+
+    def usage_snapshot(self) -> dict[str, Any]:
+        """Return SOCKET_CONTRACT.md §3.1 usage_session shape with per-provider breakdown."""
+        return {
+            "requests": self.usage_requests,
+            "prompt_tokens": self.usage_prompt_tokens,
+            "completion_tokens": self.usage_completion_tokens,
+            "by_provider": {
+                pid: dict(stats) for pid, stats in self.usage_by_provider.items()
+            },
+        }
+
+    def _sanitize_options_for_target(
+        self,
+        provider: BaseAIProvider,
+        model: str,
+        options: GenerationOptions | None,
+    ) -> GenerationOptions | None:
+        if options is None or options.thinking_level is None:
+            return options
+        spec = provider.get_model_spec(model)
+        if spec is None or options.thinking_level not in spec.supported_thinking_levels:
+            return options.model_copy(update={"thinking_level": None})
+        return options
+
+    async def stream_with_fallback(
+        self,
+        *,
+        messages: list[Message],
+        current_turn_message: Message,
+        system_prompt: str,
+        tools: list[ToolDefinition],
+        route: RouteDecision,
+        allow_history_on_fallback: bool,
+        options: GenerationOptions | None = None,
+    ) -> AsyncIterator[StreamChunkEnvelope]:
+        """Stream from primary provider with pre-token retryable fallback and metadata isolation."""
+        primary = self.get_provider(route.provider_id)
+        projected_primary = [m.without_foreign_metadata(route.provider_id) for m in messages]
+        emitted_content_or_tool = False
+
+        try:
+            async for event in primary.stream_turn(
+                messages=projected_primary,
+                system_prompt=system_prompt,
+                model=route.model,
+                tools=tools,
+                options=options,
+            ):
+                if isinstance(event, (TextDeltaEvent, ToolCallEvent)):
+                    emitted_content_or_tool = True
+                if isinstance(event, TurnCompleteEvent):
+                    self.record_usage(event.usage, provider_id=route.provider_id)
+                yield StreamChunkEnvelope(
+                    event=event,
+                    provider_id=route.provider_id,
+                    model=route.model,
+                    fallback_used=False,
+                    context_isolated=False,
+                )
+            return
+        except ProviderError as primary_err:
+            can_fallback = (
+                not emitted_content_or_tool
+                and primary_err.retryable
+                and route.fallback_provider_id is not None
+                and route.fallback_model is not None
+                and route.fallback_provider_id in self.providers
+            )
+            if not can_fallback:
+                raise
+
+            fallback_id = route.fallback_provider_id
+            fallback_model = route.fallback_model
+            assert fallback_id is not None and fallback_model is not None
+
+            fallback_provider = self.get_provider(fallback_id)
+            if allow_history_on_fallback:
+                fb_messages = [m.without_foreign_metadata(fallback_id) for m in messages]
+                context_isolated = False
+            else:
+                fb_messages = [current_turn_message.without_foreign_metadata(fallback_id)]
+                context_isolated = True
+
+            fb_options = self._sanitize_options_for_target(
+                fallback_provider, fallback_model, options
+            )
+
+            async for fb_event in fallback_provider.stream_turn(
+                messages=fb_messages,
+                system_prompt=system_prompt,
+                model=fallback_model,
+                tools=tools,
+                options=fb_options,
+            ):
+                if isinstance(fb_event, TurnCompleteEvent):
+                    self.record_usage(fb_event.usage, provider_id=fallback_id)
+                yield StreamChunkEnvelope(
+                    event=fb_event,
+                    provider_id=fallback_id,
+                    model=fallback_model,
+                    fallback_used=True,
+                    context_isolated=context_isolated,
+                    fallback_error=primary_err,
+                )
+
+    async def close(self) -> None:
+        """Close all registered provider adapters."""
+        for provider in self.providers.values():
+            await provider.close()

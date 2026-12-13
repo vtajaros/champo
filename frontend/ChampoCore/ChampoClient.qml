@@ -1,0 +1,455 @@
+import QtQuick
+import Quickshell
+import Quickshell.Io
+
+// Pure NDJSON v1 Unix Domain Socket client for champo-daemon ($XDG_RUNTIME_DIR/champo.sock).
+// Zero dependency on personal shell singletons so it works standalone and inside ~/.config/quickshell.
+Item {
+    id: root
+    visible: false
+    width: 0
+    height: 0
+
+    property string socketPath: {
+        var dir = Quickshell.env("XDG_RUNTIME_DIR");
+        if (dir && dir.length > 0) return dir + "/champo.sock";
+        return "/run/user/1000/champo.sock";
+    }
+
+    property bool connected: false
+    property string state: "IDLE"
+    property string stateReason: ""
+    property string sessionId: ""
+    property string activeTurnId: ""
+
+    property string activeProvider: "groq"
+    property string activeModel: "openai/gpt-oss-20b"
+    property string routingMode: "manual"
+    property bool fallbackEnabled: true
+    property string contextTransferPolicy: "ask"
+    property var thinkingLevel: null
+
+    property var providers: []
+    property var messages: []
+    property bool hasMoreMessages: false
+    property var oldestSeq: null
+    property var pendingConfirmations: []
+    property var usageSession: ({ requests: 0, prompt_tokens: 0, completion_tokens: 0 })
+
+    // Live streaming state (bound separately from messages to avoid ListView thrash)
+    property string streamingText: ""
+    property string streamingProvider: ""
+    property string streamingModel: ""
+    property int lastStreamSeq: 0
+
+    // Transient UI state
+    property var pendingTransfer: null
+    property var activeTools: []
+    property string lastError: ""
+    property string lastToast: ""
+    property real serverClockOffsetMs: 0
+
+    property int _reconnectDelayMs: 1000
+    property int _reqSeq: 0
+    property var _callbacks: ({})
+
+    readonly property bool busy: activeTurnId.length > 0 || state === "PROCESSING" || state === "EXECUTING"
+    readonly property bool hasPendingConfirm: pendingConfirmations.length > 0
+
+    readonly property bool activeProviderHasKey: {
+        for (var i = 0; i < providers.length; i++) {
+            if (providers[i] && providers[i].id === activeProvider) {
+                return Boolean(providers[i].has_key);
+            }
+        }
+        return false;
+    }
+
+    signal confirmRequested(var request)
+    signal toolToast(var status)
+    signal turnCompleted(var payload)
+    signal errorReceived(var err)
+
+    Timer {
+        id: reconnectTimer
+        interval: root._reconnectDelayMs
+        repeat: false
+        onTriggered: {
+            if (!champoSocket.connected) {
+                champoSocket.connected = false;
+                champoSocket.connected = true;
+            }
+        }
+    }
+
+    Timer {
+        id: toastClearTimer
+        interval: 4500
+        repeat: false
+        onTriggered: root.lastToast = ""
+    }
+
+    function _scheduleReconnect() {
+        if (reconnectTimer.running) return;
+        reconnectTimer.interval = root._reconnectDelayMs;
+        reconnectTimer.start();
+        root._reconnectDelayMs = Math.min(10000, root._reconnectDelayMs * 2);
+    }
+
+    function _failPendingCallbacks(reason) {
+        var cbs = root._callbacks;
+        root._callbacks = ({});
+        for (var k in cbs) {
+            if (typeof cbs[k] === "function") {
+                try { cbs[k](false, null, reason, "NETWORK"); } catch (e) {}
+            }
+        }
+    }
+
+    Socket {
+        id: champoSocket
+        path: root.socketPath
+        connected: true
+
+        onConnectionStateChanged: {
+            root.connected = champoSocket.connected;
+            if (champoSocket.connected) {
+                reconnectTimer.stop();
+                root._reconnectDelayMs = 1000;
+                root.lastError = "";
+                root.send("client.hello", { role: "ui", subscribe: null });
+            } else {
+                root._failPendingCallbacks("Disconnected from champo-daemon");
+                root._scheduleReconnect();
+            }
+        }
+
+        onError: function(err) {
+            root.connected = false;
+            root._failPendingCallbacks("Socket error");
+            root._scheduleReconnect();
+        }
+
+        parser: SplitParser {
+            splitMarker: "\n"
+            onRead: function(line) {
+                if (!line || !line.trim()) return;
+                try {
+                    var msg = JSON.parse(line);
+                    root._handleMessage(msg);
+                } catch (e) {
+                    console.warn("[ChampoClient] Failed to parse NDJSON:", e);
+                }
+            }
+        }
+    }
+
+    function _handleMessage(msg) {
+        if (!msg || !msg.type) return;
+
+        if (msg.type === "snapshot") {
+            var now = Date.now();
+            if (msg.server_time_ms) {
+                root.serverClockOffsetMs = Number(msg.server_time_ms) - now;
+            }
+            root.state = String(msg.state || "IDLE");
+            root.sessionId = String(msg.session_id || "");
+            root.activeTurnId = msg.active_turn_id ? String(msg.active_turn_id) : "";
+            root.activeProvider = String(msg.active_provider || "groq");
+            root.activeModel = String(msg.active_model || "");
+            root.routingMode = String(msg.routing_mode || "manual");
+            root.fallbackEnabled = Boolean(msg.fallback_enabled);
+            root.contextTransferPolicy = String(msg.context_transfer_policy || "ask");
+            root.thinkingLevel = (msg.thinking_level !== undefined) ? msg.thinking_level : null;
+            root.providers = Array.isArray(msg.providers) ? msg.providers : [];
+            root.messages = Array.isArray(msg.messages) ? msg.messages : [];
+            root.hasMoreMessages = Boolean(msg.has_more_messages);
+            root.oldestSeq = (msg.oldest_seq !== undefined) ? msg.oldest_seq : null;
+            root.pendingConfirmations = Array.isArray(msg.pending_confirmations) ? msg.pending_confirmations : [];
+            root.usageSession = (msg.usage_session && typeof msg.usage_session === "object")
+                ? msg.usage_session
+                : ({ requests: 0, prompt_tokens: 0, completion_tokens: 0 });
+
+            if (msg.active_turn && typeof msg.active_turn === "object") {
+                root.streamingText = String(msg.active_turn.partial_text || "");
+                root.streamingProvider = String(msg.active_turn.provider || root.activeProvider);
+                root.streamingModel = String(msg.active_turn.model || root.activeModel);
+                root.lastStreamSeq = Number(msg.active_turn.last_seq || 0);
+            } else if (!root.activeTurnId) {
+                root.streamingText = "";
+                root.streamingProvider = "";
+                root.streamingModel = "";
+                root.lastStreamSeq = 0;
+                root.activeTools = [];
+            }
+            return;
+        }
+
+        if (msg.type === "provider.updated") {
+            var prevProvider = root.activeProvider;
+            root.activeProvider = String(msg.active_provider || root.activeProvider);
+            root.activeModel = String(msg.active_model || root.activeModel);
+            root.routingMode = String(msg.routing_mode || root.routingMode);
+            root.fallbackEnabled = Boolean(msg.fallback_enabled);
+            root.contextTransferPolicy = String(msg.context_transfer_policy || root.contextTransferPolicy);
+            root.thinkingLevel = (msg.thinking_level !== undefined) ? msg.thinking_level : null;
+            if (Array.isArray(msg.providers) && msg.providers.length > 0) {
+                root.providers = msg.providers;
+            }
+            if (prevProvider !== root.activeProvider && root.messages.length > 0) {
+                root.lastToast = "Switched to " + root.activeProvider + " (conversation context carried over)";
+                toastClearTimer.restart();
+            }
+            root.pendingTransfer = null;
+            return;
+        }
+
+        if (msg.type === "state.changed") {
+            root.state = String(msg.state || "IDLE");
+            root.stateReason = String(msg.reason || "");
+            if (root.state === "IDLE") {
+                root.activeTurnId = "";
+            } else if (msg.turn_id) {
+                root.activeTurnId = String(msg.turn_id);
+            }
+            return;
+        }
+
+        if (msg.type === "chat.chunk") {
+            var seq = Number(msg.seq || 0);
+            if (seq > 0 && seq <= root.lastStreamSeq && String(msg.turn_id || "") === root.activeTurnId) {
+                return; // Dedup replay overlap
+            }
+            root.activeTurnId = String(msg.turn_id || root.activeTurnId);
+            root.streamingProvider = String(msg.provider || root.activeProvider);
+            root.streamingModel = String(msg.model || root.activeModel);
+            root.streamingText += String(msg.delta || "");
+            root.lastStreamSeq = seq;
+            return;
+        }
+
+        if (msg.type === "chat.done") {
+            if (msg.message && typeof msg.message === "object") {
+                var next = root.messages.slice(0);
+                next.push(msg.message);
+                root.messages = next;
+            }
+            root.activeTurnId = "";
+            root.streamingText = "";
+            root.streamingProvider = "";
+            root.streamingModel = "";
+            root.lastStreamSeq = 0;
+            root.activeTools = [];
+            root.pendingConfirmations = [];
+            if (msg.usage && typeof msg.usage === "object") {
+                var prevByProv = (root.usageSession && root.usageSession.by_provider && typeof root.usageSession.by_provider === "object")
+                    ? Object.assign({}, root.usageSession.by_provider)
+                    : ({});
+                var pid = String(msg.provider || root.activeProvider || "");
+                if (pid.length > 0) {
+                    var prevP = prevByProv[pid] || ({ requests: 0, prompt_tokens: 0, completion_tokens: 0 });
+                    prevByProv[pid] = {
+                        requests: Number(prevP.requests || 0) + 1,
+                        prompt_tokens: Number(prevP.prompt_tokens || 0) + Number(msg.usage.prompt_tokens || 0),
+                        completion_tokens: Number(prevP.completion_tokens || 0) + Number(msg.usage.completion_tokens || 0)
+                    };
+                }
+                root.usageSession = {
+                    requests: Number(root.usageSession.requests || 0) + 1,
+                    prompt_tokens: Number(root.usageSession.prompt_tokens || 0) + Number(msg.usage.prompt_tokens || 0),
+                    completion_tokens: Number(root.usageSession.completion_tokens || 0) + Number(msg.usage.completion_tokens || 0),
+                    by_provider: prevByProv
+                };
+            }
+            if (msg.fallback_used) {
+                root.lastToast = "Fallback used: " + String(msg.provider || "")
+                    + (msg.context_isolated ? " (turn isolated)" : "");
+                toastClearTimer.restart();
+            }
+            root.turnCompleted(msg);
+            return;
+        }
+
+        if (msg.type === "context.transfer_required") {
+            root.pendingTransfer = msg;
+            return;
+        }
+
+        if (msg.type === "tool.status") {
+            var tools = root.activeTools.slice(0);
+            var updated = false;
+            for (var i = 0; i < tools.length; i++) {
+                if (tools[i].call_id === msg.call_id) {
+                    tools[i] = msg;
+                    updated = true;
+                    break;
+                }
+            }
+            if (!updated) tools.push(msg);
+            root.activeTools = tools;
+
+            if (msg.status === "succeeded" || msg.status === "denied" || msg.status === "timed_out" || msg.status === "failed") {
+                // Remove resolved pending confirmation for this call_id
+                var rem = [];
+                for (var j = 0; j < root.pendingConfirmations.length; j++) {
+                    if (root.pendingConfirmations[j].call_id !== msg.call_id) {
+                        rem.push(root.pendingConfirmations[j]);
+                    }
+                }
+                root.pendingConfirmations = rem;
+            }
+
+            if (msg.toast) {
+                root.lastToast = String(msg.tool_name || "tool") + ": " + String(msg.summary || msg.status || "");
+                toastClearTimer.restart();
+                root.toolToast(msg);
+            }
+            return;
+        }
+
+        if (msg.type === "tool.confirm_request") {
+            var list = root.pendingConfirmations.slice(0);
+            var exists = false;
+            for (var k = 0; k < list.length; k++) {
+                if (list[k].confirm_id === msg.confirm_id) {
+                    list[k] = msg;
+                    exists = true;
+                    break;
+                }
+            }
+            if (!exists) list.push(msg);
+            root.pendingConfirmations = list;
+            root.confirmRequested(msg);
+            return;
+        }
+
+        if (msg.type === "error") {
+            root.lastError = String(msg.message || msg.code || "Unknown error");
+            root.errorReceived(msg);
+            return;
+        }
+
+        if (msg.type === "response") {
+            var rid = String(msg.req_id || "");
+            var ok = Boolean(msg.ok);
+            var err = msg.error ? String(msg.error) : "";
+            var errCode = msg.error_code ? String(msg.error_code) : "";
+            if (!ok && err.length > 0) {
+                root.lastError = err;
+            } else if (ok) {
+                root.lastError = "";
+            }
+            if (rid && root._callbacks[rid]) {
+                var cb = root._callbacks[rid];
+                delete root._callbacks[rid];
+                try { cb(ok, msg.data || null, err, errCode); } catch (e) {}
+            }
+        }
+    }
+
+    function send(op, fields, callback) {
+        if (!champoSocket.connected) {
+            if (callback) callback(false, null, "champo-daemon is offline", "NETWORK");
+            return "";
+        }
+        root._reqSeq += 1;
+        var reqId = "qs-" + root._reqSeq;
+        if (typeof callback === "function") {
+            root._callbacks[reqId] = callback;
+        }
+        var payload = Object.assign({ op: op, req_id: reqId }, fields || {});
+        champoSocket.write(JSON.stringify(payload) + "\n");
+        champoSocket.flush();
+        return reqId;
+    }
+
+    function requestSnapshot(callback) {
+        return send("snapshot.get", {}, callback);
+    }
+
+    function sendChat(text, callback) {
+        var trimmed = String(text || "").trim();
+        if (!trimmed) return "";
+        root.lastError = "";
+        // Optimistically display user message immediately; authoritative snapshot/turn follows
+        var next = root.messages.slice(0);
+        next.push({
+            id: "local-" + Date.now(),
+            seq: 0,
+            role: "user",
+            content: trimmed,
+            provider: null,
+            model: null,
+            created_at_ms: Date.now()
+        });
+        root.messages = next;
+        return send("chat.send", { text: trimmed }, function(ok, data, err, errCode) {
+            if (!ok) {
+                // Resync from daemon on rejection (e.g. BUSY)
+                requestSnapshot();
+            } else if (data && data.turn_id) {
+                root.activeTurnId = String(data.turn_id);
+            }
+            if (callback) callback(ok, data, err, errCode);
+        });
+    }
+
+    function cancelTurn(callback) {
+        return send("chat.cancel", { turn_id: root.activeTurnId || null }, callback);
+    }
+
+    function resetChat(callback) {
+        root.pendingTransfer = null;
+        root.lastError = "";
+        return send("chat.reset", {}, callback);
+    }
+
+    function setProvider(patch, callback) {
+        root.lastError = "";
+        return send("provider.set", patch || {}, callback);
+    }
+
+    function respondTransfer(decision, callback) {
+        if (!root.pendingTransfer) return "";
+        var pt = root.pendingTransfer;
+        root.pendingTransfer = null;
+        return setProvider({
+            provider: pt.to_provider,
+            model: pt.to_model,
+            transfer_decision: decision
+        }, callback);
+    }
+
+    function dismissTransfer() {
+        root.pendingTransfer = null;
+    }
+
+    function confirmTool(confirmId, approved, callback) {
+        return send("tool.confirm", {
+            confirm_id: String(confirmId || ""),
+            approved: Boolean(approved)
+        }, function(ok, data, err, errCode) {
+            var rem = [];
+            for (var i = 0; i < root.pendingConfirmations.length; i++) {
+                if (root.pendingConfirmations[i].confirm_id !== confirmId) {
+                    rem.push(root.pendingConfirmations[i]);
+                }
+            }
+            root.pendingConfirmations = rem;
+            if (callback) callback(ok, data, err, errCode);
+        });
+    }
+
+    function statusJson() {
+        return JSON.stringify({
+            connected: root.connected,
+            state: root.state,
+            sessionId: root.sessionId,
+            activeProvider: root.activeProvider,
+            activeModel: root.activeModel,
+            routingMode: root.routingMode,
+            busy: root.busy,
+            pendingConfirmations: root.pendingConfirmations.length
+        });
+    }
+}

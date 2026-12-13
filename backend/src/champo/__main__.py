@@ -1,0 +1,148 @@
+"""CHAMPO daemon runtime factory and CLI entrypoint (`python -m champo` / `champo-daemon`)."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import contextlib
+import logging
+import signal
+from pathlib import Path
+from typing import Any
+
+from champo.config import ChampoConfig
+from champo.core.fsm import AssistantFSM
+from champo.core.orchestrator import Orchestrator
+from champo.ipc.server import ChampoIPCServer
+from champo.providers.gemini_provider import GeminiProvider
+from champo.providers.groq_provider import GroqProvider
+from champo.providers.manager import ProviderManager
+from champo.security.secrets import SecretStore
+from champo.storage.session import InMemorySessionStore
+from champo.tools.builtin import register_builtin_tools
+from champo.tools.registry import ConfirmationGate, ToolRegistry
+
+logger = logging.getLogger("champo.daemon")
+
+
+def build_runtime(
+    config: ChampoConfig | None = None,
+) -> tuple[Orchestrator, ChampoIPCServer, ProviderManager]:
+    """Assemble the complete CHAMPO backend runtime and attach the IPC event sink."""
+    cfg = config if config is not None else ChampoConfig.load()
+    secret_store = SecretStore()
+    groq_provider = GroqProvider(secret_store=secret_store)
+    gemini_provider = GeminiProvider(secret_store=secret_store)
+
+    active_model: str | None = None
+    if cfg.default_provider == "groq":
+        active_model = cfg.default_groq_model
+    elif cfg.default_provider == "gemini":
+        active_model = cfg.default_gemini_model
+
+    provider_manager = ProviderManager(
+        providers={
+            "groq": groq_provider,
+            "gemini": gemini_provider,
+        },
+        secret_store=secret_store,
+        active_provider=cfg.default_provider,
+        active_model=active_model,
+        routing_mode=cfg.routing_mode,
+        fallback_enabled=cfg.fallback_enabled,
+        context_transfer_policy=cfg.context_transfer_policy,
+        thinking_level=cfg.thinking_level,
+    )
+
+    tool_registry = ToolRegistry()
+    register_builtin_tools(tool_registry)
+    confirmation_gate = ConfirmationGate()
+    session_store = InMemorySessionStore()
+    fsm = AssistantFSM()
+
+    orchestrator = Orchestrator(
+        config=cfg,
+        fsm=fsm,
+        provider_manager=provider_manager,
+        tool_registry=tool_registry,
+        session_store=session_store,
+        confirmation_gate=confirmation_gate,
+    )
+    server = ChampoIPCServer(
+        orchestrator=orchestrator,
+        socket_path=cfg.socket_path,
+    )
+    orchestrator.set_event_sink(server)
+    return orchestrator, server, provider_manager
+
+
+async def run_daemon(config: ChampoConfig | None = None) -> None:
+    """Start the CHAMPO Unix socket daemon and serve until SIGINT/SIGTERM."""
+    _, server, provider_manager = build_runtime(config)
+    stop_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    def _request_stop() -> None:
+        stop_event.set()
+
+    installed_signals: list[signal.Signals] = []
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, _request_stop)
+            installed_signals.append(sig)
+        except NotImplementedError:
+            pass
+
+    await server.start()
+    logger.info("CHAMPO daemon listening on %s", server.socket_path)
+    try:
+        await stop_event.wait()
+    finally:
+        for sig in installed_signals:
+            loop.remove_signal_handler(sig)
+        logger.info("Shutting down CHAMPO daemon...")
+        await server.stop()
+        await provider_manager.close()
+
+
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="champo-daemon",
+        description="CHAMPO local AI assistant backend daemon.",
+    )
+    parser.add_argument(
+        "--dev-tools",
+        action="store_true",
+        help="Enable dev-only tools (including Tier-2 dry_run_admin_action).",
+    )
+    parser.add_argument(
+        "--socket",
+        type=Path,
+        default=None,
+        help="Override Unix domain socket path (defaults to $XDG_RUNTIME_DIR/champo.sock).",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> None:
+    """CLI entrypoint for `champo-daemon` and `python -m champo`."""
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+    )
+    args = _parse_args(argv)
+    cfg = ChampoConfig.load()
+    updates: dict[str, Any] = {}
+    if args.dev_tools:
+        updates["enable_dev_tools"] = True
+    if args.socket is not None:
+        updates["socket_path"] = args.socket
+    if updates:
+        cfg = cfg.model_copy(update=updates)
+
+    with contextlib.suppress(KeyboardInterrupt):
+        asyncio.run(run_daemon(cfg))
+
+
+if __name__ == "__main__":
+    main()

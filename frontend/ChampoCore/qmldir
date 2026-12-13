@@ -1,0 +1,9 @@
+module ChampoCore
+ChampoClient 1.0 ChampoClient.qml
+ChampoThemeDefaults 1.0 ChampoThemeDefaults.qml
+ChatMessageList 1.0 ChatMessageList.qml
+ProviderBar 1.0 ProviderBar.qml
+Tier2ConfirmCard 1.0 Tier2ConfirmCard.qml
+ContextTransferBanner 1.0 ContextTransferBanner.qml
+UsageStrip 1.0 UsageStrip.qml
+ChampoChatView 1.0 ChampoChatView.qml

@@ -1,0 +1,110 @@
+"""Configuration model and TOML/environment loader for CHAMPO."""
+
+from __future__ import annotations
+
+import os
+import tomllib
+from contextvars import ContextVar
+from pathlib import Path
+from typing import Any
+
+from pydantic import Field
+from pydantic.fields import FieldInfo
+from pydantic_settings import (
+    BaseSettings,
+    PydanticBaseSettingsSource,
+    SettingsConfigDict,
+)
+
+from champo.core.models import ContextTransferPolicy, RoutingMode, ThinkingLevel
+
+_PENDING_TOML_DATA: ContextVar[dict[str, Any] | None] = ContextVar(
+    "_PENDING_TOML_DATA",
+    default=None,
+)
+
+
+def _default_socket_path() -> Path:
+    """Resolve default Unix socket path under XDG_RUNTIME_DIR or /run/user/<uid>."""
+    xdg_runtime_dir = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    if xdg_runtime_dir:
+        return Path(xdg_runtime_dir) / "champo.sock"
+    return Path(f"/run/user/{os.getuid()}/champo.sock")
+
+
+class _TomlDictSettingsSource(PydanticBaseSettingsSource):
+    """Settings source backed by an already-parsed TOML mapping."""
+
+    def __init__(self, settings_cls: type[BaseSettings], data: dict[str, Any]) -> None:
+        super().__init__(settings_cls)
+        self._data = data
+
+    def get_field_value(
+        self,
+        field: FieldInfo,
+        field_name: str,
+    ) -> tuple[Any, str, bool]:
+        return self._data.get(field_name), field_name, False
+
+    def __call__(self) -> dict[str, Any]:
+        return dict(self._data)
+
+
+class ChampoConfig(BaseSettings):
+    """Runtime settings for the CHAMPO daemon."""
+
+    model_config = SettingsConfigDict(
+        env_prefix="CHAMPO_",
+        extra="ignore",
+    )
+
+    default_provider: str = "groq"
+    default_groq_model: str = "openai/gpt-oss-20b"
+    default_gemini_model: str = "gemini-3.5-flash-lite"
+    routing_mode: RoutingMode = RoutingMode.MANUAL
+    fallback_enabled: bool = True
+    context_transfer_policy: ContextTransferPolicy = ContextTransferPolicy.ASK
+    thinking_level: ThinkingLevel | None = None
+    enable_dev_tools: bool = False
+    confirm_timeout_sec: float = 60.0
+    max_tool_rounds: int = 6
+    socket_path: Path = Field(default_factory=_default_socket_path)
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        toml_data = _PENDING_TOML_DATA.get()
+        if toml_data is None:
+            return (init_settings, env_settings, dotenv_settings, file_secret_settings)
+        return (
+            init_settings,
+            env_settings,
+            _TomlDictSettingsSource(settings_cls, toml_data),
+            dotenv_settings,
+            file_secret_settings,
+        )
+
+    @classmethod
+    def load(cls, path: Path | None = None) -> ChampoConfig:
+        """Load config from optional TOML file with CHAMPO_* env var precedence."""
+        config_path = (
+            path if path is not None else Path.home() / ".config" / "champo" / "config.toml"
+        )
+        toml_data: dict[str, Any] = {}
+        if config_path.is_file():
+            with config_path.open("rb") as fh:
+                parsed = tomllib.load(fh)
+            if isinstance(parsed, dict):
+                toml_data = parsed
+
+        token = _PENDING_TOML_DATA.set(toml_data)
+        try:
+            return cls()
+        finally:
+            _PENDING_TOML_DATA.reset(token)

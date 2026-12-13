@@ -1,0 +1,233 @@
+import QtQuick
+import QtQuick.Layouts
+
+// Full Champo assistant view — reusable in both ChampoDrawer.qml and standalone frontend/shell.qml.
+ColumnLayout {
+    id: root
+
+    required property var client
+    property var theme: defaultTheme
+
+    signal closeRequested()
+
+    ChampoThemeDefaults { id: defaultTheme }
+
+    spacing: 10
+
+    function focusInput() {
+        promptInput.forceActiveFocus();
+    }
+
+    function submitPrompt() {
+        var txt = promptInput.text.trim();
+        if (!txt || !client.connected || client.busy) return;
+        promptInput.text = "";
+        client.sendChat(txt);
+    }
+
+    // Header: state indicator + title + New Chat action
+    RowLayout {
+        Layout.fillWidth: true
+        spacing: 8
+
+        Rectangle {
+            width: 9
+            height: 9
+            radius: 5
+            color: !client.connected ? theme.muted
+                : (client.state === "ERROR" ? theme.critical
+                : (client.state === "PROCESSING" || client.state === "EXECUTING" ? theme.warning
+                : "#68b684"))
+        }
+
+        Text {
+            text: "Champo"
+            color: theme.fg
+            font.family: theme.fontFamily
+            font.pixelSize: theme.fontSize + 2
+            font.weight: Font.DemiBold
+        }
+
+        Text {
+            text: !client.connected ? "Offline" : client.state.toLowerCase()
+            color: theme.muted
+            font.family: theme.fontFamily
+            font.pixelSize: Math.max(11, theme.fontSize - 2)
+        }
+
+        Item { Layout.fillWidth: true }
+
+        Rectangle {
+            Layout.preferredHeight: 24
+            implicitWidth: newChatLabel.implicitWidth + 14
+            radius: 6
+            color: theme.alpha(theme.surface, 0.9)
+            border.width: 1
+            border.color: theme.alpha(theme.border, 0.5)
+            opacity: (!client.connected || client.busy) ? 0.5 : 1.0
+
+            Text {
+                id: newChatLabel
+                anchors.centerIn: parent
+                text: "New chat"
+                color: theme.muted
+                font.family: theme.fontFamily
+                font.pixelSize: Math.max(10, theme.fontSize - 2)
+            }
+
+            MouseArea {
+                anchors.fill: parent
+                enabled: client.connected && !client.busy
+                cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                onClicked: client.resetChat()
+            }
+        }
+    }
+
+    ProviderBar {
+        Layout.fillWidth: true
+        client: root.client
+        theme: root.theme
+    }
+
+    UsageStrip {
+        Layout.fillWidth: true
+        client: root.client
+        theme: root.theme
+    }
+
+    ContextTransferBanner {
+        Layout.fillWidth: true
+        client: root.client
+        theme: root.theme
+    }
+
+    Tier2ConfirmCard {
+        Layout.fillWidth: true
+        client: root.client
+        theme: root.theme
+    }
+
+    ChatMessageList {
+        Layout.fillWidth: true
+        Layout.fillHeight: true
+        client: root.client
+        theme: root.theme
+    }
+
+    // Inline error or toast banner
+    Rectangle {
+        readonly property string bannerText: client.lastError.length > 0 ? client.lastError : client.lastToast
+        readonly property bool isError: client.lastError.length > 0
+        visible: bannerText.length > 0
+        Layout.fillWidth: true
+        implicitHeight: bannerLabel.implicitHeight + 12
+        radius: 7
+        color: isError ? theme.alpha(theme.critical, 0.18) : theme.alpha(theme.accent, 0.16)
+        border.width: 1
+        border.color: isError ? theme.alpha(theme.critical, 0.65) : theme.alpha(theme.accent, 0.5)
+
+        Text {
+            id: bannerLabel
+            anchors.fill: parent
+            anchors.margins: 6
+            wrapMode: Text.WordWrap
+            color: theme.fg
+            font.family: theme.fontFamily
+            font.pixelSize: Math.max(11, theme.fontSize - 2)
+            text: parent.bannerText
+        }
+    }
+
+    // Composer input bar
+    Rectangle {
+        Layout.fillWidth: true
+        Layout.preferredHeight: Math.min(96, Math.max(40, promptInput.implicitHeight + 16))
+        radius: 10
+        color: theme.alpha(theme.surface, 0.96)
+        border.width: 1
+        border.color: promptInput.activeFocus ? theme.accent : theme.alpha(theme.border, 0.65)
+
+        RowLayout {
+            anchors.fill: parent
+            anchors.leftMargin: 10
+            anchors.rightMargin: 6
+            anchors.topMargin: 6
+            anchors.bottomMargin: 6
+            spacing: 8
+
+            Item {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                clip: true
+
+                Text {
+                    anchors.left: parent.left
+                    anchors.verticalCenter: parent.verticalCenter
+                    visible: promptInput.text.length === 0
+                    text: client.connected ? "Ask Champo…" : "Waiting for champo-daemon…"
+                    color: theme.muted
+                    font.family: theme.fontFamily
+                    font.pixelSize: theme.fontSize
+                }
+
+                TextEdit {
+                    id: promptInput
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    wrapMode: TextEdit.Wrap
+                    color: theme.fg
+                    selectionColor: theme.accent
+                    selectedTextColor: theme.bg
+                    font.family: theme.fontFamily
+                    font.pixelSize: theme.fontSize
+                    enabled: client.connected
+
+                    Keys.onPressed: function(event) {
+                        if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter)
+                                && !(event.modifiers & Qt.ShiftModifier)) {
+                            event.accepted = true;
+                            root.submitPrompt();
+                        } else if (event.key === Qt.Key_Escape) {
+                            event.accepted = true;
+                            root.closeRequested();
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                Layout.preferredWidth: 56
+                Layout.preferredHeight: 28
+                Layout.alignment: Qt.AlignBottom
+                radius: 7
+                color: client.busy
+                    ? theme.alpha(theme.critical, 0.85)
+                    : (promptInput.text.trim().length > 0 && client.connected
+                        ? theme.accent
+                        : theme.alpha(theme.elevated, 0.8))
+
+                Text {
+                    anchors.centerIn: parent
+                    text: client.busy ? "Stop" : "Send"
+                    color: client.busy
+                        ? "#ffffff"
+                        : (promptInput.text.trim().length > 0 && client.connected ? theme.bg : theme.muted)
+                    font.family: theme.fontFamily
+                    font.pixelSize: Math.max(11, theme.fontSize - 1)
+                    font.weight: Font.DemiBold
+                }
+
+                MouseArea {
+                    anchors.fill: parent
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: {
+                        if (client.busy) client.cancelTurn();
+                        else root.submitPrompt();
+                    }
+                }
+            }
+        }
+    }
+}
