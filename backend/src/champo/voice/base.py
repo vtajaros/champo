@@ -79,6 +79,10 @@ class AudioCaptureBackend(ABC):
     async def abort(self) -> None:
         """Abort capture immediately and discard any buffered audio."""
 
+    def snapshot_wav(self) -> bytes | None:
+        """Optionally return a non-destructive WAV snapshot of audio captured so far."""
+        return None
+
 
 class AudioDucker(ABC):
     """Abstract desktop audio ducker for lowering media volume during speech."""

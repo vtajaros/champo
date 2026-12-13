@@ -93,6 +93,12 @@ class VoiceController:
         """Attach or replace the async callback invoked when TTS starts/stops speaking."""
         self._on_speaking_changed = callback
 
+    def snapshot_wav(self) -> bytes | None:
+        """Return a non-destructive WAV snapshot of audio captured so far."""
+        if not self._listening:
+            return None
+        return self._recorder.snapshot_wav()
+
     async def start_listening(self) -> None:
         """Start push-to-talk capture, stopping any active TTS first (barge-in)."""
         if self._speaking or self._speaker_task is not None:

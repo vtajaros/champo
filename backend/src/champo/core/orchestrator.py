@@ -186,6 +186,7 @@ class Orchestrator:
         self._active_turn: ActiveTurnState | None = None
         self._speaking_turn_id: str | None = None
         self._barge_in_pending: bool = False
+        self._ptt_partial_task: asyncio.Task[None] | None = None
 
         self._fsm.add_listener(self._on_fsm_transition)
         if self._voice_controller is not None:
@@ -526,6 +527,7 @@ class Orchestrator:
                 self._voice_controller.listening
                 or self._fsm.state is AssistantState.LISTENING
             ):
+                await self._stop_ptt_partial_task()
                 await self._voice_controller.abort_listening()
                 if self._fsm.state is AssistantState.LISTENING:
                     await self._fsm.transition(
@@ -635,11 +637,48 @@ class Orchestrator:
             reason="barge_in" if was_speaking else "ptt_started",
         )
         await self._emit_voice_updated(await vc.status_dict())
+        await self._stop_ptt_partial_task()
+        self._ptt_partial_task = asyncio.create_task(self._ptt_partial_loop(vc))
         return {"listening": True}
+
+    async def _stop_ptt_partial_task(self) -> None:
+        task = self._ptt_partial_task
+        self._ptt_partial_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    async def _ptt_partial_loop(self, vc: VoiceController) -> None:
+        """Periodically transcribe a non-destructive WAV snapshot for live dictation preview."""
+        last_wav_len = 0
+        last_text = ""
+        try:
+            while vc.listening:
+                await asyncio.sleep(1.1)
+                if not vc.listening:
+                    break
+                wav = vc.snapshot_wav()
+                if wav is None or len(wav) <= last_wav_len + 12_800:
+                    continue
+                last_wav_len = len(wav)
+                try:
+                    result = await vc.stt_manager.transcribe(wav)
+                except Exception:
+                    continue
+                cleaned = result.text.strip()
+                if cleaned and cleaned != last_text and vc.listening:
+                    last_text = cleaned
+                    cb = getattr(self._event_sink, "on_voice_partial", None)
+                    if cb is not None:
+                        await cb(cleaned, result.engine)
+        except asyncio.CancelledError:
+            raise
 
     async def stop_ptt(self) -> dict[str, Any]:
         """Stop push-to-talk capture, transcribe, and launch a spoken turn if non-empty."""
         vc = self._require_voice_controller()
+        await self._stop_ptt_partial_task()
         try:
             result = await vc.stop_listening()
         finally:

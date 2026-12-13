@@ -47,6 +47,7 @@ from champo.ipc.protocol import (
     make_tool_confirm_request,
     make_tool_status,
     make_tts_speaking,
+    make_voice_partial,
     make_voice_transcript,
     make_voice_updated,
     make_voice_wake,
@@ -653,6 +654,9 @@ class ChampoIPCServer(OrchestratorEventSink):
 
     async def on_voice_transcript(self, result: TranscriptResult) -> None:
         self._broadcast(make_voice_transcript(result))
+
+    async def on_voice_partial(self, text: str, engine: str) -> None:
+        self._broadcast(make_voice_partial(text, engine))
 
     async def on_voice_wake(self, wake_word: str, confidence: float) -> None:
         self._broadcast(make_voice_wake(wake_word, confidence))

@@ -45,6 +45,7 @@ Item {
     property bool ttsAvailable: false
     property var sttEngines: ({ local: false, groq: false })
     property string speakingSentence: ""
+    property string liveTranscript: ""
 
     // Live streaming state (bound separately from messages to avoid ListView thrash)
     property string streamingText: ""
@@ -350,7 +351,13 @@ Item {
             return;
         }
 
+        if (msg.type === "voice.partial") {
+            root.liveTranscript = String(msg.text || "").trim();
+            return;
+        }
+
         if (msg.type === "voice.transcript") {
+            root.liveTranscript = "";
             var txt = String(msg.text || "").trim();
             if (txt.length > 0) {
                 var nextM = root.messages.slice(0);
@@ -506,6 +513,7 @@ Item {
 
     function startPtt(callback) {
         root.lastError = "";
+        root.liveTranscript = "";
         return send("voice.ptt_start", {}, callback);
     }
 

@@ -235,8 +235,9 @@ async def test_pipewire_recorder_start_stop_returns_wav() -> None:
     wav_bytes = await recorder.stop()
 
     assert proc.terminated is True
-    assert spawned_cmds[0][:7] == (
+    assert spawned_cmds[0][:8] == (
         "pw-record",
+        "--raw",
         "--format",
         "s16",
         "--rate",

@@ -405,6 +405,15 @@ def make_voice_wake(wake_word: str, confidence: float) -> dict[str, Any]:
     }
 
 
+def make_voice_partial(text: str, engine: str) -> dict[str, Any]:
+    """Build a 'voice.partial' live dictation preview frame."""
+    return {
+        "type": "voice.partial",
+        "text": text,
+        "engine": engine,
+    }
+
+
 def make_voice_transcript(result: TranscriptResult) -> dict[str, Any]:
     """Build a SOCKET_CONTRACT.md §4.2 'voice.transcript' frame."""
     return {

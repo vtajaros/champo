@@ -173,6 +173,7 @@ impl Drop for ChildGuard {
 fn spawn_pw_record() -> Result<ChildGuard, String> {
     let child = Command::new("pw-record")
         .args([
+            "--raw",
             "--format",
             "s16",
             "--rate",

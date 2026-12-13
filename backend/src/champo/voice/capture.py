@@ -84,6 +84,7 @@ class PipeWireRecorder(AudioCaptureBackend):
         )
         cmd = (
             self._binary,
+            "--raw",
             "--format",
             "s16",
             "--rate",
@@ -137,6 +138,16 @@ class PipeWireRecorder(AudioCaptureBackend):
             with contextlib.suppress(asyncio.CancelledError):
                 await reader_task
         self._buffer = bytearray()
+
+    def snapshot_wav(self) -> bytes | None:
+        """Return a non-destructive WAV snapshot of PCM recorded so far."""
+        if self._proc is None or not self._buffer:
+            return None
+        return pcm16_to_wav(
+            bytes(self._buffer),
+            sample_rate=self._sample_rate,
+            channels=self._channels,
+        )
 
     async def _read_loop(self) -> None:
         proc = self._proc
