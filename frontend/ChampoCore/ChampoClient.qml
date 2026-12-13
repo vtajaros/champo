@@ -539,6 +539,14 @@ Item {
         return send("voice.set", patch || {}, callback);
     }
 
+    function enrollWakeSample(sampleIndex, callback) {
+        return send("voice.enroll_sample", { sample_index: Number(sampleIndex) }, callback);
+    }
+
+    function clearWakeEnrollment(callback) {
+        return send("voice.enroll_clear", {}, callback);
+    }
+
     function fetchSessions(limit, callback) {
         return send("session.list", { limit: Number(limit || 20) }, function(ok, data, err, errCode) {
             if (ok && data && Array.isArray(data.sessions)) {

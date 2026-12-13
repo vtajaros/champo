@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import re
 import shutil
 import tempfile
 import time
@@ -24,6 +25,34 @@ logger = logging.getLogger(__name__)
 CommandRunner = Callable[[Sequence[str]], Awaitable[tuple[int, str, str]]]
 
 GROQ_STT_MODEL = "whisper-large-v3-turbo"
+_GROQ_TAGLISH_PROMPT = "English and Tagalog/Taglish desktop commands for Champo."
+_NON_LATIN_SCRIPT_RE = re.compile(
+    r"[\u0400-\u052F\u0600-\u06FF\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF]"
+)
+_WHISPER_BOILERPLATE: frozenset[str] = frozenset(
+    {
+        "",
+        "thank you",
+        "thank you for watching",
+        "thanks for watching",
+        "subtitles by amara.org",
+        "subtitles by the amara.org community",
+        "you",
+    }
+)
+
+
+def sanitize_transcript(text: str) -> str:
+    """Reject non-Latin Whisper hallucinations (Cyrillic/CJK/Arabic) and silence boilerplate."""
+    cleaned = text.strip()
+    if not cleaned:
+        return ""
+    if _NON_LATIN_SCRIPT_RE.search(cleaned):
+        logger.info("Filtered non-Latin Whisper hallucination: %r", cleaned[:40])
+        return ""
+    if cleaned.lower().rstrip(".!? ") in _WHISPER_BOILERPLATE:
+        return ""
+    return cleaned
 
 
 async def _run_command(
@@ -201,9 +230,9 @@ class GroqWhisperSTTEngine(BaseSTTEngine):
         kwargs: dict[str, Any] = {
             "model": self._model,
             "file": ("speech.wav", wav_bytes, "audio/wav"),
+            "language": language if language else "en",
+            "prompt": _GROQ_TAGLISH_PROMPT,
         }
-        if language:
-            kwargs["language"] = language
 
         try:
             response = await client.audio.transcriptions.create(**kwargs)
@@ -215,10 +244,11 @@ class GroqWhisperSTTEngine(BaseSTTEngine):
                 f"Groq transcription failed: {exc}",
             ) from exc
 
-        text = str(getattr(response, "text", "") or "").strip()
+        raw_text = str(getattr(response, "text", "") or "").strip()
+        text = sanitize_transcript(raw_text)
         detected_lang = getattr(response, "language", None)
         if not isinstance(detected_lang, str):
-            detected_lang = language
+            detected_lang = language or "en"
 
         duration_ms = int((time.monotonic() - started) * 1000)
         return TranscriptResult(

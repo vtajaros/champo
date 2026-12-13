@@ -17,6 +17,7 @@ from typing import Any
 from champo.config import ChampoConfig
 from champo.voice.capture import pcm16_to_wav, resolve_internal_mic_source
 from champo.voice.vad import SileroVAD
+from champo.voice.voiceprint import VoiceprintMatcher
 
 logger = logging.getLogger("champo.wake")
 
@@ -272,6 +273,9 @@ class WakeDaemon:
 
         spotter = await asyncio.to_thread(self._build_spotter)
         stream = spotter.create_stream()
+        voiceprint = VoiceprintMatcher()
+        if voiceprint.is_ready():
+            logger.info("Wake listener using enrolled 3-sample personal voiceprint matcher.")
         silero = SileroVAD(threshold=0.5, min_silence_sec=0.25)
         use_silero = silero.is_available()
         if use_silero:
@@ -281,6 +285,9 @@ class WakeDaemon:
             silence_end_ms=1000,
         )
         capturing = False
+        vp_speech_buf = bytearray()
+        vp_in_speech = False
+        vp_quiet_frames = 0
 
         target: str | None = None
         if self._audio_target == "auto_internal":
@@ -336,6 +343,37 @@ class WakeDaemon:
                             )
                         else:
                             await self._send_op("chat.cancel", {})
+                    continue
+
+                # Personal 3-sample voiceprint mode (preferred when enrolled!)
+                if voiceprint.is_ready():
+                    is_sp = bool(speech_now) if speech_now is not None else (frame_rms(raw) >= 0.02)
+                    if is_sp:
+                        vp_in_speech = True
+                        vp_quiet_frames = 0
+                        if len(vp_speech_buf) < SAMPLE_RATE * 2 * 2:  # cap at 2.0s
+                            vp_speech_buf.extend(raw)
+                    elif vp_in_speech:
+                        vp_quiet_frames += 1
+                        vp_speech_buf.extend(raw)
+                        if vp_quiet_frames >= 8:  # ~256ms pause ends wake candidate
+                            candidate_pcm = bytes(vp_speech_buf)
+                            vp_speech_buf.clear()
+                            vp_in_speech = False
+                            vp_quiet_frames = 0
+                            if len(candidate_pcm) >= SAMPLE_RATE * 2 * 0.35:
+                                matched, conf = voiceprint.match(candidate_pcm)
+                                if matched:
+                                    logger.info(
+                                        "Personal voiceprint wake matched (conf=%.2f)",
+                                        conf,
+                                    )
+                                    if await self._send_op(
+                                        "voice.wake",
+                                        {"wake_word": "hey_champo", "confidence": round(conf, 3)},
+                                    ):
+                                        capture.reset()
+                                        capturing = True
                     continue
 
                 # Neural Silero VAD gate (or RMS fallback): skip ONNX KWS during room/fan noise
@@ -398,6 +436,57 @@ class WakeDaemon:
             await asyncio.gather(audio_task, ipc_task, return_exceptions=True)
 
 
+async def run_enrollment_wizard(audio_target: str = "auto_internal") -> None:
+    """Interactive 3-sample 'Hey Google'-style CLI enrollment for 'Hey Champo'."""
+    matcher = VoiceprintMatcher()
+    target: str | None = None
+    if audio_target == "auto_internal":
+        target = await resolve_internal_mic_source()
+    elif audio_target != "default":
+        target = audio_target
+
+    print("\nCHAMPO Voice Enrollment (3 samples of 'Hey Champo')")
+    print(f"Microphone: {target or 'system default'}\n")
+    for idx in range(1, 4):
+        await asyncio.to_thread(
+            input,
+            f"Press Enter, then say 'Hey Champo' ({idx}/3)... ",
+        )
+        cmd = ["pw-record"]
+        if target:
+            cmd.extend(["--target", target])
+        cmd.extend(["--raw", "--format", "s16", "--rate", str(SAMPLE_RATE), "--channels", "1", "-"])
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        buf = bytearray()
+        try:
+            assert proc.stdout is not None
+            # Record ~2.2 seconds
+            for _ in range(70):
+                try:
+                    chunk = await asyncio.wait_for(
+                        proc.stdout.readexactly(FRAME_BYTES),
+                        timeout=1.0,
+                    )
+                    buf.extend(chunk)
+                except Exception:
+                    break
+        finally:
+            if proc.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.terminate()
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(proc.wait(), timeout=1.0)
+        wav = pcm16_to_wav(bytes(buf), sample_rate=SAMPLE_RATE, channels=1)
+        st = matcher.save_sample(idx, wav)
+        print(f"  Saved sample {idx}/3 (enrolled={st['enrolled_count']}/3)")
+
+    print("\nEnrollment complete! Personal 'Hey Champo' voiceprint is now active.")
+
+
 def main(argv: list[str] | None = None) -> None:
     logging.basicConfig(
         level=logging.INFO,
@@ -407,9 +496,14 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--socket", type=Path, default=None)
     parser.add_argument("--phrase", action="append", default=None)
     parser.add_argument("--vad-threshold", type=float, default=0.015)
+    parser.add_argument("--enroll", action="store_true", help="Record 3 samples of 'Hey Champo'")
     args = parser.parse_args(argv)
 
     cfg = ChampoConfig.load()
+    if args.enroll:
+        asyncio.run(run_enrollment_wizard(audio_target=cfg.audio_input_target))
+        return
+
     daemon = WakeDaemon(
         socket_path=args.socket if args.socket is not None else cfg.socket_path,
         phrases=args.phrase,

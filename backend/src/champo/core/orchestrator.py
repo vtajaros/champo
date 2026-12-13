@@ -867,6 +867,34 @@ class Orchestrator:
             "session_id": None,
         }
 
+    async def enroll_wake_sample(self, sample_index: int) -> dict[str, Any]:
+        """Record a 2.2s 'Hey Champo' sample (1..3) for personal voiceprint matching."""
+        from champo.voice.voiceprint import VoiceprintMatcher
+
+        vc = self._require_voice_controller()
+        if self.is_busy or vc.listening:
+            raise ChampoError(ErrorCode.BUSY, "Cannot enroll voice while active.")
+        await vc._recorder.start()
+        try:
+            await asyncio.sleep(2.2)
+            wav_bytes = await vc._recorder.stop()
+        except Exception:
+            await vc._recorder.abort()
+            raise
+        matcher = VoiceprintMatcher()
+        res = matcher.save_sample(sample_index, wav_bytes)
+        await self._emit_voice_updated(await vc.status_dict())
+        return res
+
+    async def clear_wake_enrollment(self) -> dict[str, Any]:
+        """Clear saved personal wake-word enrollment samples."""
+        from champo.voice.voiceprint import VoiceprintMatcher
+
+        vc = self._require_voice_controller()
+        res = VoiceprintMatcher().clear_samples()
+        await self._emit_voice_updated(await vc.status_dict())
+        return res
+
     async def stop_tts(self) -> dict[str, Any]:
         """Immediately stop active TTS playback and restore IDLE state."""
         vc = self._require_voice_controller()

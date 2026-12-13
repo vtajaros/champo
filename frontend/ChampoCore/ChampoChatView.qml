@@ -75,6 +75,33 @@ ColumnLayout {
 
         Item { Layout.fillWidth: true }
 
+        // Enroll 'Hey Champo' 3x voice button
+        Rectangle {
+            Layout.preferredHeight: 24
+            implicitWidth: enrollLbl.implicitWidth + 12
+            radius: 6
+            color: voiceEnrollCard.open ? theme.alpha(theme.accent, 0.18) : theme.alpha(theme.surface, 0.9)
+            border.width: 1
+            border.color: voiceEnrollCard.open ? theme.accent : theme.alpha(theme.border, 0.5)
+            opacity: !client.connected ? 0.5 : 1.0
+
+            Text {
+                id: enrollLbl
+                anchors.centerIn: parent
+                text: "Enroll"
+                color: voiceEnrollCard.open ? theme.fg : theme.muted
+                font.family: theme.fontFamily
+                font.pixelSize: Math.max(10, theme.fontSize - 2)
+            }
+
+            MouseArea {
+                anchors.fill: parent
+                enabled: client.connected
+                cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                onClicked: voiceEnrollCard.open = !voiceEnrollCard.open
+            }
+        }
+
         // Session history toggle pill
         Rectangle {
             Layout.preferredHeight: 24
@@ -160,6 +187,13 @@ ColumnLayout {
                 onClicked: client.resetChat()
             }
         }
+    }
+
+    VoiceEnrollCard {
+        id: voiceEnrollCard
+        Layout.fillWidth: true
+        client: root.client
+        theme: root.theme
     }
 
     SessionHistoryPanel {

@@ -179,6 +179,19 @@ class SessionDeleteRequest(_BaseClientRequest):
     session_id: str
 
 
+class VoiceEnrollSampleRequest(_BaseClientRequest):
+    """Record 1 of 3 personal 'Hey Champo' wake-word voiceprint samples."""
+
+    op: Literal["voice.enroll_sample"]
+    sample_index: int = Field(ge=1, le=3)
+
+
+class VoiceEnrollClearRequest(_BaseClientRequest):
+    """Clear saved personal wake-word enrollment samples."""
+
+    op: Literal["voice.enroll_clear"]
+
+
 ClientRequest = Annotated[
     ClientHelloRequest
     | PingRequest
@@ -194,6 +207,8 @@ ClientRequest = Annotated[
     | VoiceSpeechEndRequest
     | VoiceSetRequest
     | TtsStopRequest
+    | VoiceEnrollSampleRequest
+    | VoiceEnrollClearRequest
     | SessionListRequest
     | SessionLoadRequest
     | SessionDeleteRequest,

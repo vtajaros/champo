@@ -34,6 +34,8 @@ from champo.ipc.protocol import (
     SnapshotGetRequest,
     ToolConfirmRequest,
     TtsStopRequest,
+    VoiceEnrollClearRequest,
+    VoiceEnrollSampleRequest,
     VoicePttStartRequest,
     VoicePttStopRequest,
     VoiceSetRequest,
@@ -534,6 +536,22 @@ class ChampoIPCServer(OrchestratorEventSink):
 
             if isinstance(request, TtsStopRequest):
                 data = await self._orchestrator.stop_tts()
+                self._send_to_client(
+                    conn,
+                    make_response(request.req_id, ok=True, data=data),
+                )
+                return
+
+            if isinstance(request, VoiceEnrollSampleRequest):
+                data = await self._orchestrator.enroll_wake_sample(request.sample_index)
+                self._send_to_client(
+                    conn,
+                    make_response(request.req_id, ok=True, data=data),
+                )
+                return
+
+            if isinstance(request, VoiceEnrollClearRequest):
+                data = await self._orchestrator.clear_wake_enrollment()
                 self._send_to_client(
                     conn,
                     make_response(request.req_id, ok=True, data=data),
