@@ -103,6 +103,12 @@ class VoiceController:
             return None
         return self._recorder.snapshot_wav()
 
+    def recent_rms(self, window_ms: int = 200) -> float | None:
+        """Return normalized RMS of the most recent audio captured while listening."""
+        if not self._listening:
+            return None
+        return self._recorder.recent_rms(window_ms=window_ms)
+
     async def start_listening(self) -> None:
         """Start push-to-talk capture, stopping any active TTS first (barge-in)."""
         if self._speaking or self._speaker_task is not None:

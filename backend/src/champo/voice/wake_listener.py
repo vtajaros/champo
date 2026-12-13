@@ -51,8 +51,8 @@ def ensure_keywords_file(
     phrases: list[str],
     output_path: Path,
     *,
-    boosting_score: float = 1.5,
-    trigger_threshold: float = 0.25,
+    boosting_score: float = 2.5,
+    trigger_threshold: float = 0.12,
 ) -> Path:
     """Generate a sherpa-onnx keywords file from plain English phrases."""
     tokens_path = model_dir / "tokens.txt"
@@ -171,7 +171,9 @@ class WakeDaemon:
     ) -> None:
         self._socket_path = socket_path
         self._model_dir = model_dir
-        self._phrases = phrases if phrases else ["HEY CHAMPO"]
+        self._phrases = (
+            phrases if phrases else ["HEY CHAMPO", "HEY SHAMPO", "HEY CHAMP", "OKAY CHAMPO"]
+        )
         self._audio_target = audio_target
         self._vad_threshold = vad_threshold
 
@@ -193,7 +195,7 @@ class WakeDaemon:
             encoder=str(self._model_dir / "encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx"),
             decoder=str(self._model_dir / "decoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx"),
             joiner=str(self._model_dir / "joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx"),
-            num_threads=2,
+            num_threads=1,
             keywords_file=str(kw_file),
         )
 
@@ -280,6 +282,8 @@ class WakeDaemon:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
         )
+        kws_buf = bytearray()
+        kws_active_frames = 0
         try:
             assert proc.stdout is not None
             while not self._stop_event.is_set():
@@ -290,6 +294,8 @@ class WakeDaemon:
 
                 # Echo guard: do not self-trigger on CHAMPO's own voice or while busy
                 if not capturing and self._remote_state in ("SPEAKING", "PROCESSING", "EXECUTING"):
+                    kws_buf.clear()
+                    kws_active_frames = 0
                     continue
 
                 if capturing:
@@ -297,6 +303,8 @@ class WakeDaemon:
                     if done:
                         capturing = False
                         spotter.reset_stream(stream)
+                        kws_buf.clear()
+                        kws_active_frames = 0
                         if wav_bytes is not None:
                             b64 = base64.b64encode(wav_bytes).decode("ascii")
                             await self._send_op(
@@ -307,8 +315,23 @@ class WakeDaemon:
                             await self._send_op("chat.cancel", {})
                     continue
 
-                # Feed 32ms float32 frame into sherpa-onnx KeywordSpotter
-                samples = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+                # Energy gate: only run ONNX KWS when sound is present (+ ~1.2s hangover)
+                if frame_rms(raw) >= max(0.008, self._vad_threshold * 0.6):
+                    kws_active_frames = 40
+                elif kws_active_frames > 0:
+                    kws_active_frames -= 1
+                else:
+                    kws_buf.clear()
+                    continue
+
+                # Batch into 160ms (5 frames) chunks to keep CPU ultra-low
+                kws_buf.extend(raw)
+                if len(kws_buf) < FRAME_BYTES * 5:
+                    continue
+                chunk_bytes = bytes(kws_buf)
+                kws_buf.clear()
+
+                samples = np.frombuffer(chunk_bytes, dtype="<i2").astype(np.float32) / 32768.0
                 stream.accept_waveform(SAMPLE_RATE, samples)
                 while spotter.is_ready(stream):
                     spotter.decode_stream(stream)
@@ -316,9 +339,11 @@ class WakeDaemon:
                 if hit:
                     logger.info("Wake word detected: %s", hit)
                     spotter.reset_stream(stream)
+                    kws_buf.clear()
+                    kws_active_frames = 0
                     if await self._send_op(
                         "voice.wake",
-                        {"wake_word": hit.lower(), "confidence": 1.0},
+                        {"wake_word": "hey_champo", "confidence": 1.0},
                     ):
                         capture.reset()
                         capturing = True
@@ -359,7 +384,7 @@ def main(argv: list[str] | None = None) -> None:
     cfg = ChampoConfig.load()
     daemon = WakeDaemon(
         socket_path=args.socket if args.socket is not None else cfg.socket_path,
-        phrases=args.phrase if args.phrase else ["HEY CHAMPO"],
+        phrases=args.phrase,
         audio_target=cfg.audio_input_target,
         vad_threshold=args.vad_threshold,
     )

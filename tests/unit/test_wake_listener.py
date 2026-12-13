@@ -28,7 +28,7 @@ def test_tokenize_keyword_phrase_and_keywords_file(tmp_path: Path) -> None:
     tokens_txt.write_text("\n".join(f"{tok} {i}" for i, tok in enumerate(sorted(vocab))) + "\n")
     out = ensure_keywords_file(tmp_path, ["Hey Champo"], tmp_path / "kw.txt")
     content = out.read_text(encoding="utf-8").strip()
-    assert content == "\u2581HE Y \u2581CHA M PO :1.5 #0.25 @HEY_CHAMPO"
+    assert content == "\u2581HE Y \u2581CHA M PO :2.5 #0.12 @HEY_CHAMPO"
 
     with pytest.raises(ValueError, match="Cannot tokenize"):
         tokenize_keyword_phrase("ZEBRA", vocab)

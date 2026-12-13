@@ -675,14 +675,37 @@ class Orchestrator:
                 await task
 
     async def _ptt_partial_loop(self, vc: VoiceController) -> None:
-        """Periodically transcribe a non-destructive WAV snapshot for live dictation preview."""
+        """Stream live dictation previews and auto-send after ~1.3s of trailing silence."""
         last_wav_len = 0
         last_text = ""
+        saw_speech = False
+        quiet_sec = 0.0
+        elapsed_since_stt = 0.0
+        tick_sec = 0.2
         try:
             while vc.listening:
-                await asyncio.sleep(1.1)
+                await asyncio.sleep(tick_sec)
                 if not vc.listening:
                     break
+                elapsed_since_stt += tick_sec
+
+                rms = vc.recent_rms(window_ms=200)
+                if rms is not None:
+                    if rms >= 0.015:
+                        saw_speech = True
+                        quiet_sec = 0.0
+                    elif saw_speech:
+                        quiet_sec += tick_sec
+                        if quiet_sec >= 1.3:
+                            # Auto-stop & submit once the user finishes speaking
+                            self._ptt_partial_task = None
+                            await self.stop_ptt()
+                            return
+
+                if elapsed_since_stt < 1.0:
+                    continue
+                elapsed_since_stt = 0.0
+
                 wav = vc.snapshot_wav()
                 if wav is None or len(wav) <= last_wav_len + 12_800:
                     continue
@@ -694,6 +717,7 @@ class Orchestrator:
                 cleaned = result.text.strip()
                 if cleaned and cleaned != last_text and vc.listening:
                     last_text = cleaned
+                    saw_speech = True
                     cb = getattr(self._event_sink, "on_voice_partial", None)
                     if cb is not None:
                         await cb(cleaned, result.engine)

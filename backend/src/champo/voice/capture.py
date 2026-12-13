@@ -6,7 +6,9 @@ import asyncio
 import contextlib
 import io
 import logging
+import math
 import shutil
+import struct
 import wave
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -216,6 +218,19 @@ class PipeWireRecorder(AudioCaptureBackend):
             sample_rate=self._sample_rate,
             channels=self._channels,
         )
+
+    def recent_rms(self, window_ms: int = 200) -> float | None:
+        """Return normalized RMS [0.0..1.0] of the most recent ``window_ms`` of PCM."""
+        if self._proc is None or not self._buffer:
+            return None
+        n_bytes = int(self._sample_rate * self._channels * _SAMPLE_WIDTH_BYTES * (window_ms / 1000))
+        n_bytes = max(2, n_bytes - (n_bytes % 2))
+        tail = bytes(self._buffer[-n_bytes:])
+        count = len(tail) // 2
+        if count <= 0:
+            return 0.0
+        samples = struct.unpack(f"<{count}h", tail)
+        return math.sqrt(sum(s * s for s in samples) / count) / 32768.0
 
     async def _read_loop(self) -> None:
         proc = self._proc

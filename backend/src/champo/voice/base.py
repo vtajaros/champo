@@ -83,6 +83,10 @@ class AudioCaptureBackend(ABC):
         """Optionally return a non-destructive WAV snapshot of audio captured so far."""
         return None
 
+    def recent_rms(self, window_ms: int = 200) -> float | None:
+        """Optionally return normalized RMS [0.0..1.0] of the most recent captured audio."""
+        return None
+
 
 class AudioDucker(ABC):
     """Abstract desktop audio ducker for lowering media volume during speech."""
