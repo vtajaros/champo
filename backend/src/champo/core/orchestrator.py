@@ -212,6 +212,7 @@ class Orchestrator:
         self._fsm.add_listener(self._on_fsm_transition)
         if self._voice_controller is not None:
             self._voice_controller.set_on_speaking_changed(self._on_voice_speaking_changed)
+            self._voice_controller.set_on_tts_level(self._on_voice_tts_level)
 
     @property
     def config(self) -> ChampoConfig:
@@ -447,6 +448,11 @@ class Orchestrator:
         if self._event_sink is not None:
             await self._event_sink.on_voice_updated(voice_status)
 
+    async def _on_voice_tts_level(self, level: float) -> None:
+        handler = getattr(self._event_sink, "on_tts_level", None)
+        if handler is not None:
+            await handler(level)
+
     async def _on_voice_speaking_changed(self, speaking: bool, sentence: str) -> None:
         turn_id = self._speaking_turn_id
         await self._emit_tts_speaking(
@@ -594,11 +600,16 @@ class Orchestrator:
                 )
             self._speaking_turn_id = None
 
+        recent_msgs, _ = await self._session_store.list_messages(session.id, limit=4)
+        recent_chat = [m for m in recent_msgs if m.role in (Role.USER, Role.ASSISTANT)][-2:]
+        previous_turn_had_code = any("```" in m.content for m in recent_chat)
+
         route = await self._provider_manager.decide_route(
             cleaned_text,
             provider_override=effective_provider_override,
             model_override=model,
             force_auto=force_auto,
+            previous_turn_had_code=previous_turn_had_code,
         )
 
         turn_id = f"turn_{uuid.uuid4().hex[:12]}"
@@ -1410,6 +1421,7 @@ class Orchestrator:
         active_provider = route.provider_id
         active_model = route.model
         current_route = route
+        failed_providers: set[str] = set()
         fallback_used = False
         context_isolated = False
         total_prompt_tokens = 0
@@ -1496,6 +1508,7 @@ class Orchestrator:
                 async for envelope in self._provider_manager.stream_with_fallback(
                     messages=request_messages,
                     current_turn_message=user_msg,
+                    current_turn_messages=list(turn_messages),
                     system_prompt=effective_system_prompt,
                     tools=tools,
                     route=current_route,
@@ -1511,17 +1524,34 @@ class Orchestrator:
                         self._active_turn.provider = active_provider
                         self._active_turn.model = active_model
 
+                    if envelope.stream_reset:
+                        round_text_parts.clear()
+                        if self._active_turn is not None:
+                            self._active_turn.partial_text = ""
+                        if should_speak and self._voice_controller is not None:
+                            await self._voice_controller.stop_speaking()
+
                     if envelope.fallback_used:
                         fallback_used = True
                         if envelope.context_isolated:
                             context_isolated = True
-                        current_route = RouteDecision(
-                            provider_id=active_provider,
-                            model=active_model,
-                            fallback_provider_id=None,
-                            fallback_model=None,
-                            reason="fallback_pinned",
-                        )
+                        if active_provider != current_route.provider_id:
+                            failed_providers.add(current_route.provider_id)
+                            remaining_chain = tuple(
+                                (pid, mdl)
+                                for pid, mdl in current_route.fallback_chain
+                                if pid != active_provider and pid not in failed_providers
+                            )
+                            next_fb_id = remaining_chain[0][0] if remaining_chain else None
+                            next_fb_model = remaining_chain[0][1] if remaining_chain else None
+                            current_route = RouteDecision(
+                                provider_id=active_provider,
+                                model=active_model,
+                                fallback_provider_id=next_fb_id,
+                                fallback_model=next_fb_model,
+                                reason="fallback_pinned",
+                                fallback_chain=remaining_chain,
+                            )
                         if envelope.fallback_error is not None and not fallback_error_emitted:
                             fallback_error_emitted = True
                             fb_err = envelope.fallback_error

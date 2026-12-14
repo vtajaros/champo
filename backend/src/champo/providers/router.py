@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -9,6 +10,69 @@ from champo.core.models import RoutingMode
 
 _GEMINI_DEEP_REASONING_MODEL = "gemini-4-hydrogen"
 _LONG_PROMPT_THRESHOLD_CHARS = 600
+_FAST_PRIMARY_PROVIDERS: frozenset[str] = frozenset({"groq", "gemini"})
+
+# Fast-first coding capability ranking: tries strong fast coding models first,
+# then cascades down through available providers (Ollama is appended as offline fallback).
+_CODING_MODEL_RANKING: tuple[tuple[str, str], ...] = (
+    ("groq", "openai/gpt-oss-120b"),
+    ("gemini", "gemini-4-hydrogen"),
+    ("gemini", "gemini-3.8-flash"),
+    ("cloudflare", "@cf/qwen/qwen2.5-coder-32b-instruct"),
+    ("openrouter", "deepseek/deepseek-r1-0528:free"),
+    ("nvidia", "nvidia/nemotron-3.5-super-vl-120b-a12b"),
+)
+
+_CODING_WORD_RE = re.compile(
+    r"(?i)\b("
+    r"python|py|javascript|typescript|tsx|jsx|rust|golang|java|kotlin|swift|"
+    r"ruby|php|perl|lua|zig|elixir|haskell|scala|dart|bash|zsh|powershell|"
+    r"qml|qtquick|sql|sqlite|postgres|postgresql|mysql|mongodb|graphql|"
+    r"html|css|scss|tailwind|react|vue|svelte|nextjs|django|fastapi|flask|"
+    r"regex|regexp|dockerfile|docker|kubernetes|terraform|cmake|makefile|"
+    r"pytest|unittest|mypy|ruff|eslint|cargo|npm|pnpm|pip|uv|git|"
+    r"code|coding|program|programming|script|scripting|function|method|"
+    r"class|struct|enum|interface|algorithm|leetcode|snippet|boilerplate|"
+    r"debug|debugging|traceback|stacktrace|exception|segfault|syntax\s+error|"
+    r"compile|compiler|linker|refactor|refactoring|unit\s+test|api\s+endpoint|"
+    r"json|yaml|toml|xml|csv|cli|cron|systemd|hyprland"
+    r")\b"
+)
+
+_CODING_SYMBOL_CUES: tuple[str, ...] = (
+    "```",
+    "c++",
+    "c#",
+    ".py",
+    ".js",
+    ".ts",
+    ".rs",
+    ".go",
+    ".qml",
+    ".sh",
+    ".sql",
+    "def ",
+    "async def ",
+    "import ",
+    "from ",
+    "const ",
+    "let ",
+    "fn ",
+    "#!/",
+    "SELECT ",
+    "select ",
+    "CREATE TABLE",
+    "Traceback (most recent call last)",
+)
+
+
+def is_programming_prompt(text: str) -> bool:
+    """Return True if user_text looks like a programming/coding request."""
+    if not text:
+        return False
+    if any(cue in text for cue in _CODING_SYMBOL_CUES):
+        return True
+    return _CODING_WORD_RE.search(text) is not None
 
 _DEEP_REASONING_CUES: tuple[str, ...] = (
     "deep analysis",
@@ -122,6 +186,7 @@ class ProviderRouter:
         available_keys: dict[str, bool] | None = None,
         balance_turn_index: int | None = None,
         balanced_pool: Sequence[tuple[str, str]] | None = None,
+        previous_turn_had_code: bool = False,
     ) -> RouteDecision:
         """Select primary and fallback (provider_id, model) for a single user turn."""
         ready_pool: list[tuple[str, str]] = (
@@ -133,6 +198,10 @@ class ProviderRouter:
             if balanced_pool
             else []
         )
+        # Prioritize low-latency providers (Groq, Gemini) ahead of slower free-tier fallbacks.
+        ready_pool.sort(key=lambda item: 0 if item[0] in _FAST_PRIMARY_PROVIDERS else 1)
+        fast_pool = [item for item in ready_pool if item[0] in _FAST_PRIMARY_PROVIDERS]
+        primary_pool = fast_pool if fast_pool else ready_pool
 
         if routing_mode is RoutingMode.MANUAL:
             sec_id, sec_model = _secondary_target(
@@ -160,6 +229,7 @@ class ProviderRouter:
 
         # AUTO mode: deterministic local heuristics.
         lower_text = user_text.lower()
+        is_coding_prompt = is_programming_prompt(user_text)
         if any(cue in lower_text for cue in _DEEP_REASONING_CUES):
             primary_id = "gemini"
             primary_model = _GEMINI_DEEP_REASONING_MODEL
@@ -168,6 +238,42 @@ class ProviderRouter:
             primary_id = "gemini"
             primary_model = default_gemini_model
             reason = "auto_attachments"
+        elif is_coding_prompt or previous_turn_had_code:
+            if available_keys is not None:
+                allowed_providers = {pid for pid, ok in available_keys.items() if ok}
+            elif balanced_pool:
+                allowed_providers = {pid for pid, _ in balanced_pool}
+            else:
+                allowed_providers = {"groq", "gemini"}
+
+            coding_candidates: list[tuple[str, str]] = [
+                (pid, model)
+                for pid, model in _CODING_MODEL_RANKING
+                if pid in allowed_providers
+            ]
+            if coding_candidates:
+                primary_id, primary_model = coding_candidates[0]
+                fb_list: list[tuple[str, str]] = []
+                if fallback_enabled:
+                    fb_list.extend(coding_candidates[1:])
+                    for pid, model in ready_pool:
+                        if (pid, model) != (primary_id, primary_model) and all(
+                            existing != (pid, model) for existing in fb_list
+                        ):
+                            fb_list.append((pid, model))
+                fb_chain = tuple(fb_list)
+                return RouteDecision(
+                    provider_id=primary_id,
+                    model=primary_model,
+                    fallback_provider_id=fb_chain[0][0] if fb_chain else None,
+                    fallback_model=fb_chain[0][1] if fb_chain else None,
+                    reason="auto_coding" if is_coding_prompt else "auto_coding_sticky",
+                    fallback_chain=fb_chain,
+                )
+            # No cloud coding providers available; fall through to general routing.
+            primary_id = "groq"
+            primary_model = default_groq_model
+            reason = "auto_fast_default"
         elif len(user_text) >= _LONG_PROMPT_THRESHOLD_CHARS:
             primary_id = "gemini"
             primary_model = default_gemini_model
@@ -176,8 +282,11 @@ class ProviderRouter:
             primary_id = "gemini"
             primary_model = default_gemini_model
             reason = "auto_analysis_cue"
-        elif balance_turn_index is not None and len(ready_pool) >= 2:
-            primary_id, primary_model = ready_pool[balance_turn_index % len(ready_pool)]
+        elif balance_turn_index is not None and len(primary_pool) >= 2:
+            primary_id, primary_model = primary_pool[balance_turn_index % len(primary_pool)]
+            reason = f"auto_balanced_{primary_id}"
+        elif balance_turn_index is not None and len(primary_pool) == 1:
+            primary_id, primary_model = primary_pool[0]
             reason = f"auto_balanced_{primary_id}"
         elif (
             balance_turn_index is not None

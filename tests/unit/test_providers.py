@@ -84,7 +84,7 @@ def test_groq_catalog_uses_late_2026_models_only() -> None:
     provider = GroqProvider(secret_store=_make_secret_store({}))
     assert provider.provider_id == "groq"
     assert provider.label == "Groq"
-    assert provider.default_model == "openai/gpt-oss-20b"
+    assert provider.default_model == "openai/gpt-oss-120b"
     assert provider.available_models() == [
         "openai/gpt-oss-20b",
         "openai/gpt-oss-120b",

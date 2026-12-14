@@ -16,6 +16,7 @@ QtObject {
     property color border: "#3a4044"
 
     property string fontFamily: "Sans"
+    property string monoFontFamily: "JetBrains Mono"
     property int fontSize: 13
     property int radius: 12
     property int borderSize: 1

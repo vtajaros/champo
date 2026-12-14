@@ -496,6 +496,15 @@ def make_tts_speaking(
     }
 
 
+def make_tts_level(level: float) -> dict[str, Any]:
+    """Build a lightweight 'tts.level' frame carrying live playback amplitude [0.0..1.0]."""
+    clamped = max(0.0, min(1.0, float(level)))
+    return {
+        "type": "tts.level",
+        "level": round(clamped, 3),
+    }
+
+
 def make_voice_updated(voice_status: dict[str, Any]) -> dict[str, Any]:
     """Build a SOCKET_CONTRACT.md §4.2 'voice.updated' frame."""
     return {

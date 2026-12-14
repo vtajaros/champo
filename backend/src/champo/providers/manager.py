@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol, runtime_checkable
@@ -21,6 +22,7 @@ from champo.core.models import (
     Usage,
 )
 from champo.providers.base import BaseAIProvider
+from champo.providers.quota import get_quota_baseline, next_daily_reset_ms
 from champo.providers.router import ProviderRouter, RouteDecision
 from champo.security.secrets import SecretStore
 
@@ -52,6 +54,7 @@ class StreamChunkEnvelope:
     fallback_used: bool = False
     context_isolated: bool = False
     fallback_error: ProviderError | None = None
+    stream_reset: bool = False
 
 
 class ProviderManager:
@@ -94,6 +97,8 @@ class ProviderManager:
             pid: {"requests": 0, "prompt_tokens": 0, "completion_tokens": 0}
             for pid in self.providers
         }
+        self._rate_limit_info: dict[str, dict[str, Any]] = {}
+        self._rate_limited_until_ms: dict[str, int] = {}
         self._auto_turn_counter: int = 0
 
     def get_provider(self, provider_id: str) -> BaseAIProvider:
@@ -209,13 +214,31 @@ class ProviderManager:
         provider_override: str | None = None,
         model_override: str | None = None,
         force_auto: bool = False,
+        previous_turn_had_code: bool = False,
     ) -> RouteDecision:
         """Resolve a RouteDecision using current manager state and live key availability."""
         available_keys = await self._provider_availability()
+        # Temporarily avoid providers in active 429/503 cooldown if another provider is ready.
+        now_ms = int(time.time() * 1000)
+        active_cooldowns = {
+            pid
+            for pid, until in list(self._rate_limited_until_ms.items())
+            if isinstance(until, int) and until > now_ms
+        }
+        if active_cooldowns:
+            non_cooled_ready = [
+                pid
+                for pid, ok in available_keys.items()
+                if ok and pid != "ollama" and pid not in active_cooldowns
+            ]
+            if non_cooled_ready:
+                for pid in active_cooldowns:
+                    if pid in available_keys:
+                        available_keys[pid] = False
         groq_provider = self.providers.get("groq")
         gemini_provider = self.providers.get("gemini")
         default_groq = (
-            groq_provider.default_model if groq_provider is not None else "openai/gpt-oss-20b"
+            groq_provider.default_model if groq_provider is not None else "openai/gpt-oss-120b"
         )
         default_gemini = (
             gemini_provider.default_model
@@ -263,6 +286,7 @@ class ProviderManager:
             available_keys=available_keys,
             balance_turn_index=balance_idx,
             balanced_pool=balanced_pool,
+            previous_turn_had_code=previous_turn_had_code,
         )
 
     def record_usage(self, usage: Usage, *, provider_id: str | None = None) -> None:
@@ -279,6 +303,135 @@ class ProviderManager:
             bucket["prompt_tokens"] += usage.prompt_tokens
             bucket["completion_tokens"] += usage.completion_tokens
 
+    def _capture_provider_rate_limit(self, provider_id: str, provider: BaseAIProvider) -> None:
+        """Pull latest parsed HTTP rate-limit headers from a provider instance if present."""
+        rl = getattr(provider, "last_rate_limit", None)
+        if isinstance(rl, dict) and rl:
+            self._rate_limit_info[provider_id] = dict(rl)
+
+    def _record_rate_limit_error(
+        self,
+        provider_id: str,
+        provider: BaseAIProvider,
+        *,
+        default_cooldown_ms: int = 60_000,
+    ) -> None:
+        """Mark provider as temporarily rate-limited/overloaded with cooldown."""
+        self._capture_provider_rate_limit(provider_id, provider)
+        now_ms = int(time.time() * 1000)
+        rl = self._rate_limit_info.get(provider_id) or {}
+        retry_sec = rl.get("retry_after_sec")
+        reset_ms = rl.get("reset_at_ms")
+        if isinstance(retry_sec, (int, float)) and retry_sec > 0:
+            until_ms = now_ms + int(retry_sec * 1000)
+        elif isinstance(reset_ms, int) and reset_ms > now_ms:
+            until_ms = reset_ms
+        else:
+            until_ms = now_ms + default_cooldown_ms
+        self._rate_limited_until_ms[provider_id] = until_ms
+
+    def _quota_snapshot(self) -> dict[str, dict[str, Any]]:
+        """Build per-provider quota headroom and reset timestamps for UI consumption."""
+        now_ms = int(time.time() * 1000)
+        quotas: dict[str, dict[str, Any]] = {}
+        for pid, prov in self.providers.items():
+            baseline = get_quota_baseline(pid)
+            stats = self.usage_by_provider.get(pid, {})
+            req_used = int(stats.get("requests", 0))
+            tok_used = int(stats.get("prompt_tokens", 0)) + int(stats.get("completion_tokens", 0))
+
+            if baseline.unlimited:
+                quotas[pid] = {
+                    "label": getattr(prov, "label", baseline.label),
+                    "source": "unlimited",
+                    "unlimited": True,
+                    "requests_used": req_used,
+                    "requests_limit": None,
+                    "requests_remaining": None,
+                    "tokens_used": tok_used,
+                    "tokens_limit": None,
+                    "tokens_remaining": None,
+                    "remaining_pct": 100.0,
+                    "reset_at_ms": None,
+                    "rate_limited_until_ms": None,
+                    "status": "unlimited",
+                }
+                continue
+
+            rl = self._rate_limit_info.get(pid)
+            has_live = rl is not None and (
+                rl.get("requests_remaining") is not None
+                or rl.get("tokens_remaining") is not None
+            )
+
+            req_limit = (
+                rl.get("requests_limit")
+                if has_live and rl is not None and rl.get("requests_limit") is not None
+                else baseline.requests_limit
+            )
+            tok_limit = (
+                rl.get("tokens_limit")
+                if has_live and rl is not None and rl.get("tokens_limit") is not None
+                else baseline.tokens_limit
+            )
+
+            if has_live and rl is not None and rl.get("requests_remaining") is not None:
+                req_rem: int | None = max(0, int(rl["requests_remaining"]))
+            elif req_limit is not None:
+                req_rem = max(0, req_limit - req_used)
+            else:
+                req_rem = None
+
+            if has_live and rl is not None and rl.get("tokens_remaining") is not None:
+                tok_rem: int | None = max(0, int(rl["tokens_remaining"]))
+            elif tok_limit is not None:
+                tok_rem = max(0, tok_limit - tok_used)
+            else:
+                tok_rem = None
+
+            pcts: list[float] = []
+            if req_limit and req_rem is not None:
+                pcts.append(max(0.0, min(100.0, (req_rem / req_limit) * 100.0)))
+            if tok_limit and tok_rem is not None:
+                pcts.append(max(0.0, min(100.0, (tok_rem / tok_limit) * 100.0)))
+            remaining_pct = round(min(pcts), 1) if pcts else 100.0
+
+            live_reset = rl.get("reset_at_ms") if rl is not None else None
+            if isinstance(live_reset, int) and live_reset > now_ms:
+                reset_at_ms = live_reset
+            else:
+                reset_at_ms = next_daily_reset_ms(baseline.reset_utc_hour, now_ms=now_ms)
+
+            limited_until = self._rate_limited_until_ms.get(pid)
+            is_limited = isinstance(limited_until, int) and limited_until > now_ms
+            if not is_limited and pid in self._rate_limited_until_ms:
+                self._rate_limited_until_ms.pop(pid, None)
+                limited_until = None
+
+            if is_limited or remaining_pct <= 0.0:
+                status = "limited"
+            elif remaining_pct <= 20.0:
+                status = "low"
+            else:
+                status = "ready"
+
+            quotas[pid] = {
+                "label": getattr(prov, "label", baseline.label),
+                "source": "live" if has_live else "estimated",
+                "unlimited": False,
+                "requests_used": req_used,
+                "requests_limit": req_limit,
+                "requests_remaining": req_rem,
+                "tokens_used": tok_used,
+                "tokens_limit": tok_limit,
+                "tokens_remaining": tok_rem,
+                "remaining_pct": 0.0 if is_limited else remaining_pct,
+                "reset_at_ms": limited_until if is_limited else reset_at_ms,
+                "rate_limited_until_ms": limited_until if is_limited else None,
+                "status": status,
+            }
+        return quotas
+
     def usage_snapshot(self) -> dict[str, Any]:
         """Return SOCKET_CONTRACT.md §3.1 usage_session shape with per-provider breakdown."""
         return {
@@ -288,6 +441,7 @@ class ProviderManager:
             "by_provider": {
                 pid: dict(stats) for pid, stats in self.usage_by_provider.items()
             },
+            "quotas": self._quota_snapshot(),
         }
 
     def _sanitize_options_for_target(
@@ -308,6 +462,7 @@ class ProviderManager:
         *,
         messages: list[Message],
         current_turn_message: Message,
+        current_turn_messages: list[Message] | None = None,
         system_prompt: str,
         tools: list[ToolDefinition],
         route: RouteDecision,
@@ -317,7 +472,8 @@ class ProviderManager:
         """Stream from primary provider with pre-token retryable fallback and metadata isolation."""
         primary = self.get_provider(route.provider_id)
         projected_primary = [m.without_foreign_metadata(route.provider_id) for m in messages]
-        emitted_content_or_tool = False
+        emitted_text = False
+        emitted_tool = False
 
         try:
             async for event in primary.stream_turn(
@@ -327,9 +483,12 @@ class ProviderManager:
                 tools=tools,
                 options=options,
             ):
-                if isinstance(event, (TextDeltaEvent, ToolCallEvent)):
-                    emitted_content_or_tool = True
+                if isinstance(event, TextDeltaEvent):
+                    emitted_text = True
+                elif isinstance(event, ToolCallEvent):
+                    emitted_tool = True
                 if isinstance(event, TurnCompleteEvent):
+                    self._capture_provider_rate_limit(route.provider_id, primary)
                     self.record_usage(event.usage, provider_id=route.provider_id)
                 yield StreamChunkEnvelope(
                     event=event,
@@ -340,13 +499,23 @@ class ProviderManager:
                 )
             return
         except ProviderError as primary_err:
-            if emitted_content_or_tool or not primary_err.retryable:
+            if primary_err.code is ErrorCode.RATE_LIMIT or primary_err.status_code == 503:
+                self._record_rate_limit_error(
+                    route.provider_id,
+                    primary,
+                    default_cooldown_ms=30_000 if primary_err.status_code == 503 else 60_000,
+                )
+            if emitted_tool or not primary_err.retryable:
                 raise
 
             candidates: list[tuple[str, str]] = []
             if route.fallback_chain:
                 for fb_id, fb_model in route.fallback_chain:
-                    if fb_id in self.providers and all(cid != fb_id for cid, _ in candidates):
+                    if (
+                        fb_id in self.providers
+                        and (fb_id, fb_model) != (route.provider_id, route.model)
+                        and all((cid, cm) != (fb_id, fb_model) for cid, cm in candidates)
+                    ):
                         candidates.append((fb_id, fb_model))
             elif (
                 route.fallback_provider_id is not None
@@ -374,19 +543,26 @@ class ProviderManager:
                 raise
 
             last_err: ProviderError = primary_err
+            needs_reset = emitted_text
             for fallback_id, fallback_model in candidates:
                 fallback_provider = self.get_provider(fallback_id)
-                if allow_history_on_fallback:
+                if allow_history_on_fallback or fallback_id == route.provider_id:
                     fb_messages = [m.without_foreign_metadata(fallback_id) for m in messages]
                     context_isolated = False
                 else:
-                    fb_messages = [current_turn_message.without_foreign_metadata(fallback_id)]
+                    turn_slice = (
+                        current_turn_messages
+                        if current_turn_messages
+                        else [current_turn_message]
+                    )
+                    fb_messages = [m.without_foreign_metadata(fallback_id) for m in turn_slice]
                     context_isolated = True
 
                 fb_options = self._sanitize_options_for_target(
                     fallback_provider, fallback_model, options
                 )
-                fb_emitted = False
+                fb_emitted_text = False
+                fb_emitted_tool = False
                 try:
                     async for fb_event in fallback_provider.stream_turn(
                         messages=fb_messages,
@@ -395,10 +571,16 @@ class ProviderManager:
                         tools=tools,
                         options=fb_options,
                     ):
-                        if isinstance(fb_event, (TextDeltaEvent, ToolCallEvent)):
-                            fb_emitted = True
+                        if isinstance(fb_event, TextDeltaEvent):
+                            fb_emitted_text = True
+                        elif isinstance(fb_event, ToolCallEvent):
+                            fb_emitted_tool = True
                         if isinstance(fb_event, TurnCompleteEvent):
+                            self._capture_provider_rate_limit(fallback_id, fallback_provider)
                             self.record_usage(fb_event.usage, provider_id=fallback_id)
+                        reset_now = needs_reset
+                        if reset_now:
+                            needs_reset = False
                         yield StreamChunkEnvelope(
                             event=fb_event,
                             provider_id=fallback_id,
@@ -406,10 +588,19 @@ class ProviderManager:
                             fallback_used=True,
                             context_isolated=context_isolated,
                             fallback_error=last_err,
+                            stream_reset=reset_now,
                         )
                     return
                 except ProviderError as fb_err:
-                    if fb_emitted or not fb_err.retryable:
+                    if fb_err.code is ErrorCode.RATE_LIMIT or fb_err.status_code == 503:
+                        self._record_rate_limit_error(
+                            fallback_id,
+                            fallback_provider,
+                            default_cooldown_ms=30_000 if fb_err.status_code == 503 else 60_000,
+                        )
+                    if fb_emitted_text:
+                        needs_reset = True
+                    if fb_emitted_tool or not fb_err.retryable:
                         raise
                     last_err = fb_err
             raise last_err from primary_err

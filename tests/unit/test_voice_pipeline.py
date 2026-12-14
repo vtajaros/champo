@@ -662,3 +662,17 @@ async def test_voice_controller_barge_in_restores_ducking_and_stops_tts() -> Non
     transcript = await ctrl.stop_listening()
     assert ctrl.listening is False
     assert transcript.text == "Interrupt"
+
+
+def test_compute_pcm_envelope_silence_and_speech() -> None:
+    import struct
+    from champo.voice.manager import compute_pcm_envelope
+
+    # 1 frame (40ms @ 24kHz = 960 samples) of silence, then 1 frame of audible tone
+    silent_frame = b"\x00\x00" * 960
+    loud_frame = struct.pack("<960h", *([8000] * 960))
+    levels = compute_pcm_envelope(silent_frame + loud_frame, sample_rate=24000, frame_ms=40)
+
+    assert len(levels) == 2
+    assert levels[0] == 0.0
+    assert 0.5 < levels[1] <= 1.0

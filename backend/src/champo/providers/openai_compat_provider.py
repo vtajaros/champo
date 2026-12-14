@@ -28,6 +28,7 @@ from champo.core.models import (
     Usage,
 )
 from champo.providers.base import BaseAIProvider, ProviderCapabilities
+from champo.providers.quota import parse_rate_limit_headers
 from champo.security.secrets import SecretStore
 
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
@@ -131,6 +132,7 @@ class OpenAICompatibleProvider(BaseAIProvider):
         self._extra_headers = dict(extra_headers or {})
         self._client: httpx.AsyncClient | None = http_client
         self._owns_client: bool = http_client is None
+        self.last_rate_limit: dict[str, Any] | None = None
 
     def model_specs(self) -> list[ModelSpec]:
         return list(self._specs)
@@ -366,6 +368,9 @@ class OpenAICompatibleProvider(BaseAIProvider):
 
         try:
             async with client.stream("POST", url, headers=headers, json=body) as resp:
+                parsed_rl = parse_rate_limit_headers(resp.headers)
+                if parsed_rl is not None:
+                    self.last_rate_limit = parsed_rl
                 if resp.status_code >= 400:
                     raw_body = (await resp.aread()).decode("utf-8", errors="replace")
                     raise self._normalize_http_error(resp.status_code, raw_body)

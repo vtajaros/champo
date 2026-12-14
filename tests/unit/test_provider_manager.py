@@ -29,7 +29,8 @@ from champo.providers.base import BaseAIProvider, ProviderCapabilities
 from champo.providers.gemini_provider import GeminiProvider
 from champo.providers.groq_provider import GroqProvider
 from champo.providers.manager import ProviderManager
-from champo.providers.router import ProviderRouter, RouteDecision
+from champo.providers.quota import parse_rate_limit_headers, parse_reset_duration_sec
+from champo.providers.router import ProviderRouter, RouteDecision, is_programming_prompt
 from champo.security.secrets import SecretStore
 
 
@@ -320,7 +321,7 @@ async def test_manager_provider_catalog_snapshot_exposes_has_key_only() -> None:
             "id": "groq",
             "label": "Groq",
             "has_key": True,
-            "default_model": "openai/gpt-oss-20b",
+            "default_model": "openai/gpt-oss-120b",
             "models": [
                 {"id": "openai/gpt-oss-20b", "supported_thinking_levels": []},
                 {"id": "openai/gpt-oss-120b", "supported_thinking_levels": []},
@@ -445,7 +446,8 @@ async def test_manager_pre_token_429_fallback_with_single_turn_isolation_and_usa
         "gemini": {"thought_signature": "def"},
     }
 
-    assert manager.usage_snapshot() == {
+    usage_snap = manager.usage_snapshot()
+    assert {k: v for k, v in usage_snap.items() if k != "quotas"} == {
         "requests": 1,
         "prompt_tokens": 15,
         "completion_tokens": 5,
@@ -454,6 +456,8 @@ async def test_manager_pre_token_429_fallback_with_single_turn_isolation_and_usa
             "gemini": {"requests": 1, "prompt_tokens": 15, "completion_tokens": 5},
         },
     }
+    assert usage_snap["quotas"]["groq"]["status"] == "limited"
+    assert usage_snap["quotas"]["gemini"]["status"] == "ready"
 
 
 async def test_manager_pre_token_429_fallback_with_carry_over_passes_stripped_history() -> None:
@@ -518,59 +522,100 @@ async def test_manager_pre_token_429_fallback_with_carry_over_passes_stripped_hi
     assert all(m.provider_metadata == {} for m in fb_msgs)
 
 
-async def test_manager_does_not_fallback_after_first_token_or_tool_call() -> None:
-    for first_event in (
-        TextDeltaEvent(delta="Partial "),
-        ToolCallEvent(tool_call=ToolCall(id="c1", name="get_time", arguments={})),
-    ):
-        groq_stub = _StubProvider(
-            "groq",
-            "Groq",
-            [ModelSpec(id="openai/gpt-oss-20b")],
-            scripted_events=[
-                first_event,
-                ProviderError(
-                    code=ErrorCode.NETWORK,
-                    message="Stream interrupted mid-turn",
-                    provider="groq",
-                    retryable=True,
-                ),
-            ],
+async def test_manager_mid_stream_text_falls_back_with_reset_but_tool_call_does_not() -> None:
+    # 1) Mid-stream text interruption -> cleanly retries fallback with stream_reset=True
+    groq_text = _StubProvider(
+        "groq",
+        "Groq",
+        [ModelSpec(id="openai/gpt-oss-20b")],
+        scripted_events=[
+            TextDeltaEvent(delta="Partial "),
+            ProviderError(
+                code=ErrorCode.NETWORK,
+                message="Stream interrupted mid-turn",
+                provider="groq",
+                retryable=True,
+                status_code=503,
+            ),
+        ],
+    )
+    gemini_text = _StubProvider(
+        "gemini",
+        "Google Gemini",
+        [ModelSpec(id="gemini-3.5-flash-lite", omit_sampling_params=True)],
+        scripted_events=[TextDeltaEvent(delta="Fresh fallback answer")],
+    )
+    manager_text = ProviderManager(
+        providers={"groq": groq_text, "gemini": gemini_text},
+        secret_store=_make_secret_store({}),
+    )
+    msg = _make_message(Role.USER, "Hello", seq=1)
+    route = RouteDecision(
+        provider_id="groq",
+        model="openai/gpt-oss-20b",
+        fallback_provider_id="gemini",
+        fallback_model="gemini-3.5-flash-lite",
+        reason="manual_selection",
+    )
+    envelopes = [
+        env
+        async for env in manager_text.stream_with_fallback(
+            messages=[msg],
+            current_turn_message=msg,
+            system_prompt="Sys",
+            tools=[],
+            route=route,
+            allow_history_on_fallback=False,
         )
-        gemini_stub = _StubProvider(
-            "gemini",
-            "Google Gemini",
-            [ModelSpec(id="gemini-3.5-flash-lite", omit_sampling_params=True)],
-            scripted_events=[TextDeltaEvent(delta="Should never run")],
-        )
-        manager = ProviderManager(
-            providers={"groq": groq_stub, "gemini": gemini_stub},
-            secret_store=_make_secret_store({}),
-        )
-        msg = _make_message(Role.USER, "Hello", seq=1)
-        route = RouteDecision(
-            provider_id="groq",
-            model="openai/gpt-oss-20b",
-            fallback_provider_id="gemini",
-            fallback_model="gemini-3.5-flash-lite",
-            reason="manual_selection",
-        )
+    ]
+    assert len(envelopes) == 2
+    assert envelopes[0].provider_id == "groq"
+    assert envelopes[0].stream_reset is False
+    assert envelopes[1].provider_id == "gemini"
+    assert envelopes[1].fallback_used is True
+    assert envelopes[1].stream_reset is True
+    assert len(gemini_text.calls) == 1
 
-        emitted: list[StreamEvent] = []
-        with pytest.raises(ProviderError) as exc_info:
-            async for env in manager.stream_with_fallback(
-                messages=[msg],
-                current_turn_message=msg,
-                system_prompt="Sys",
-                tools=[],
-                route=route,
-                allow_history_on_fallback=False,
-            ):
-                emitted.append(env.event)
+    # 2) ToolCallEvent already emitted -> never falls back
+    groq_tool = _StubProvider(
+        "groq",
+        "Groq",
+        [ModelSpec(id="openai/gpt-oss-20b")],
+        scripted_events=[
+            ToolCallEvent(tool_call=ToolCall(id="c1", name="get_time", arguments={})),
+            ProviderError(
+                code=ErrorCode.NETWORK,
+                message="Stream interrupted mid-turn",
+                provider="groq",
+                retryable=True,
+            ),
+        ],
+    )
+    gemini_tool = _StubProvider(
+        "gemini",
+        "Google Gemini",
+        [ModelSpec(id="gemini-3.5-flash-lite", omit_sampling_params=True)],
+        scripted_events=[TextDeltaEvent(delta="Should never run")],
+    )
+    manager_tool = ProviderManager(
+        providers={"groq": groq_tool, "gemini": gemini_tool},
+        secret_store=_make_secret_store({}),
+    )
+    emitted: list[StreamEvent] = []
+    with pytest.raises(ProviderError) as exc_info:
+        async for env in manager_tool.stream_with_fallback(
+            messages=[msg],
+            current_turn_message=msg,
+            system_prompt="Sys",
+            tools=[],
+            route=route,
+            allow_history_on_fallback=False,
+        ):
+            emitted.append(env.event)
 
-        assert exc_info.value.code is ErrorCode.NETWORK
-        assert len(emitted) == 1
-        assert len(gemini_stub.calls) == 0
+    assert exc_info.value.code is ErrorCode.NETWORK
+    assert len(emitted) == 1
+    assert len(gemini_tool.calls) == 0
 
 
 async def test_manager_does_not_fallback_on_non_retryable_error_and_closes_providers() -> None:
@@ -650,3 +695,223 @@ def test_manager_usage_snapshot_tracks_per_provider_breakdown() -> None:
         "prompt_tokens": 300,
         "completion_tokens": 80,
     }
+
+
+def test_is_programming_prompt_detects_coding_without_false_positives() -> None:
+    assert is_programming_prompt("Write a Python script to check leap years")
+    assert is_programming_prompt("Fix this Traceback (most recent call last): KeyError")
+    assert is_programming_prompt("Here is my snippet:\n```js\nconst x = 1;\n```")
+    assert is_programming_prompt("How do I write a regex for emails?")
+    assert is_programming_prompt("simple input output script that asks year")
+    assert not is_programming_prompt("What time is it?")
+    assert not is_programming_prompt("Go to sleep, Champo")
+    assert not is_programming_prompt("Tell me a joke about cats")
+
+
+def test_router_auto_coding_fast_first_chain_and_sticky_followup() -> None:
+    router = ProviderRouter()
+    keys = {
+        "groq": True,
+        "gemini": True,
+        "cloudflare": True,
+        "openrouter": True,
+        "nvidia": True,
+    }
+
+    coding = router.decide(
+        "Write a Python leap year checker script",
+        active_provider="gemini",
+        active_model="gemini-3.5-flash-lite",
+        routing_mode=RoutingMode.AUTO,
+        fallback_enabled=True,
+        default_groq_model="openai/gpt-oss-120b",
+        default_gemini_model="gemini-3.5-flash-lite",
+        available_keys=keys,
+    )
+    assert coding.reason == "auto_coding"
+    assert coding.provider_id == "groq"
+    assert coding.model == "openai/gpt-oss-120b"
+    assert coding.fallback_chain[:5] == (
+        ("gemini", "gemini-4-hydrogen"),
+        ("gemini", "gemini-3.8-flash"),
+        ("cloudflare", "@cf/qwen/qwen2.5-coder-32b-instruct"),
+        ("openrouter", "deepseek/deepseek-r1-0528:free"),
+        ("nvidia", "nvidia/nemotron-3.5-super-vl-120b-a12b"),
+    )
+
+    # Without Groq key, starts at Gemini's strongest coding model and cascades to 3.8-flash
+    no_groq = router.decide(
+        "Debug this Rust borrow checker error",
+        active_provider="gemini",
+        active_model="gemini-3.5-flash-lite",
+        routing_mode=RoutingMode.AUTO,
+        fallback_enabled=True,
+        default_groq_model="openai/gpt-oss-120b",
+        default_gemini_model="gemini-3.5-flash-lite",
+        available_keys={"groq": False, "gemini": True, "cloudflare": True},
+    )
+    assert no_groq.reason == "auto_coding"
+    assert no_groq.provider_id == "gemini"
+    assert no_groq.model == "gemini-4-hydrogen"
+    assert no_groq.fallback_chain == (
+        ("gemini", "gemini-3.8-flash"),
+        ("cloudflare", "@cf/qwen/qwen2.5-coder-32b-instruct"),
+    )
+
+    # Short non-keyword follow-up stays on coding chain when previous turn had code
+    sticky = router.decide(
+        "Now add input validation for negative numbers",
+        active_provider="gemini",
+        active_model="gemini-3.5-flash-lite",
+        routing_mode=RoutingMode.AUTO,
+        fallback_enabled=True,
+        default_groq_model="openai/gpt-oss-120b",
+        default_gemini_model="gemini-3.5-flash-lite",
+        available_keys={"groq": True, "gemini": True},
+        previous_turn_had_code=True,
+    )
+    assert sticky.reason == "auto_coding_sticky"
+    assert sticky.provider_id == "groq"
+    assert sticky.model == "openai/gpt-oss-120b"
+    assert sticky.fallback_chain == (
+        ("gemini", "gemini-4-hydrogen"),
+        ("gemini", "gemini-3.8-flash"),
+    )
+
+
+@pytest.mark.asyncio
+async def test_manager_stream_with_fallback_supports_intra_provider_model_cascade() -> None:
+    class _ModelAwareGeminiStub(_StubProvider):
+        async def stream_turn(
+            self,
+            *,
+            messages: list[Message],
+            system_prompt: str,
+            model: str,
+            tools: list[ToolDefinition],
+            options: GenerationOptions | None = None,
+        ) -> AsyncIterator[StreamEvent]:
+            self.calls.append({"model": model, "messages": messages})
+            if model == "gemini-4-hydrogen":
+                raise ProviderError(
+                    code=ErrorCode.RATE_LIMIT,
+                    message="429 on hydrogen",
+                    provider="gemini",
+                    retryable=True,
+                )
+            yield TextDeltaEvent(delta="print('ok')")
+            yield TurnCompleteEvent(usage=Usage(prompt_tokens=10, completion_tokens=5))
+
+    gemini_stub = _ModelAwareGeminiStub(
+        "gemini",
+        "Google Gemini",
+        [
+            ModelSpec(id="gemini-4-hydrogen", omit_sampling_params=True),
+            ModelSpec(id="gemini-3.8-flash", omit_sampling_params=True),
+        ],
+    )
+    manager = ProviderManager(
+        providers={"gemini": gemini_stub},
+        secret_store=_make_secret_store({"gemini_api_key": "AIza_x"}),
+        active_provider="gemini",
+        routing_mode=RoutingMode.AUTO,
+    )
+
+    decision = await manager.decide_route("Write a Python function")
+    assert decision.provider_id == "gemini"
+    assert decision.model == "gemini-4-hydrogen"
+    assert decision.fallback_chain == (("gemini", "gemini-3.8-flash"),)
+
+    history = [
+        _make_message(Role.USER, "Earlier question", seq=1),
+        _make_message(Role.ASSISTANT, "Earlier answer", seq=2),
+        _make_message(Role.USER, "Write a Python function", seq=3),
+    ]
+    chunks = [
+        env
+        async for env in manager.stream_with_fallback(
+            messages=history,
+            current_turn_message=history[-1],
+            system_prompt="Sys",
+            tools=[],
+            route=decision,
+            allow_history_on_fallback=False,
+        )
+    ]
+    assert [c["model"] for c in gemini_stub.calls] == ["gemini-4-hydrogen", "gemini-3.8-flash"]
+    # Same-provider fallback keeps full history instead of isolating context
+    assert len(gemini_stub.calls[1]["messages"]) == 3
+    assert chunks[0].model == "gemini-3.8-flash"
+    assert chunks[0].fallback_used is True
+    assert chunks[0].context_isolated is False
+
+
+def test_parse_rate_limit_headers_and_duration() -> None:
+    assert parse_reset_duration_sec("2m30s") == pytest.approx(150.0)
+    assert parse_reset_duration_sec("1h5m10s") == pytest.approx(3910.0)
+    assert parse_reset_duration_sec("500ms") == pytest.approx(0.5)
+    assert parse_reset_duration_sec("45") == pytest.approx(45.0)
+
+    now = 1_797_245_000_000
+    parsed = parse_rate_limit_headers(
+        {
+            "x-ratelimit-limit-requests": "1000",
+            "x-ratelimit-remaining-requests": "980",
+            "x-ratelimit-reset-requests": "10m",
+            "x-ratelimit-limit-tokens": "200000",
+            "x-ratelimit-remaining-tokens": "150000",
+            "x-ratelimit-reset-tokens": "45s",
+        },
+        now_ms=now,
+    )
+    assert parsed is not None
+    assert parsed["requests_limit"] == 1000
+    assert parsed["requests_remaining"] == 980
+    assert parsed["tokens_limit"] == 200000
+    assert parsed["tokens_remaining"] == 150000
+    assert parsed["reset_at_ms"] == now + 600_000
+
+
+def test_manager_usage_snapshot_exposes_live_and_estimated_quotas() -> None:
+    store = _make_secret_store({})
+    groq_stub = _StubProvider(
+        "groq",
+        "Groq",
+        [ModelSpec(id="openai/gpt-oss-120b")],
+    )
+    groq_stub.last_rate_limit = {
+        "requests_limit": 1000,
+        "requests_remaining": 150,
+        "tokens_limit": 100000,
+        "tokens_remaining": 80000,
+        "reset_at_ms": 9_999_999_999_000,
+        "retry_after_sec": None,
+        "observed_at_ms": 1_797_245_000_000,
+    }
+    gemini_stub = _StubProvider(
+        "gemini",
+        "Google Gemini",
+        [ModelSpec(id="gemini-3.5-flash-lite", omit_sampling_params=True)],
+    )
+    manager = ProviderManager(
+        providers={"groq": groq_stub, "gemini": gemini_stub},
+        secret_store=store,
+    )
+    manager._capture_provider_rate_limit("groq", groq_stub)
+    manager.record_usage(Usage(prompt_tokens=1000, completion_tokens=500), provider_id="gemini")
+
+    snap = manager.usage_snapshot()
+    assert "quotas" in snap
+    groq_q = snap["quotas"]["groq"]
+    assert groq_q["source"] == "live"
+    assert groq_q["requests_remaining"] == 150
+    assert groq_q["remaining_pct"] == 15.0
+    assert groq_q["status"] == "low"
+    assert groq_q["reset_at_ms"] == 9_999_999_999_000
+
+    gem_q = snap["quotas"]["gemini"]
+    assert gem_q["source"] == "estimated"
+    assert gem_q["requests_used"] == 1
+    assert gem_q["requests_remaining"] == 999
+    assert gem_q["status"] == "ready"
+    assert isinstance(gem_q["reset_at_ms"], int)

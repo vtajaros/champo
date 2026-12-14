@@ -189,6 +189,9 @@ def sanitize_schema_for_gemini(schema: dict[str, Any]) -> dict[str, Any]:
     return _sanitize_node(schema, defs, frozenset())
 
 
+_SKIP_THOUGHT_SIGNATURE = b"skip_thought_signature_validator"
+
+
 def _decode_signature(value: Any) -> bytes | None:
     if isinstance(value, str) and value:
         return base64.b64decode(value)
@@ -320,10 +323,16 @@ class GeminiProvider(BaseAIProvider):
                     if isinstance(tc_meta, Mapping):
                         tc_sig_bytes = _decode_signature(tc_meta.get("thought_signature"))
                     fc = types.FunctionCall(id=tc.id, name=tc.name, args=dict(tc.arguments))
-                    if tc_sig_bytes is not None:
-                        parts.append(types.Part(function_call=fc, thought_signature=tc_sig_bytes))
-                    else:
-                        parts.append(types.Part(function_call=fc))
+                    parts.append(
+                        types.Part(
+                            function_call=fc,
+                            thought_signature=(
+                                tc_sig_bytes
+                                if tc_sig_bytes is not None
+                                else _SKIP_THOUGHT_SIGNATURE
+                            ),
+                        )
+                    )
 
                 if parts:
                     contents.append(types.Content(role="model", parts=parts))

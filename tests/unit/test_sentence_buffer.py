@@ -90,3 +90,16 @@ def test_sentence_buffer_reset_clears_buffered_text() -> None:
     assert buf.push("Unfinished thought") == []
     buf.reset()
     assert buf.flush() == []
+
+
+def test_strip_markdown_expands_temperatures_units_and_math_symbols() -> None:
+    assert strip_markdown_for_speech("Now: 29.5 °C (Clear)") == "Now: 29.5 degrees Celsius (Clear)"
+    assert strip_markdown_for_speech("High of 85°F") == "High of 85 degrees Fahrenheit"
+    assert (
+        strip_markdown_for_speech("26.3—32.4 °C, 15 km/h")
+        == "26.3 to 32.4 degrees Celsius, 15 kilometers per hour"
+    )
+    assert (
+        strip_markdown_for_speech("58 ÷ (55 × √34) ≈ 0.181")
+        == "58 divided by (55 times square root of 34) approximately 0.181"
+    )

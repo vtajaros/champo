@@ -106,11 +106,71 @@ def _normalize_times_for_speech(text: str) -> str:
     return _TIME_RE.sub(_replace, text)
 
 
+_TEMP_RANGE_RE = re.compile(
+    r"(-?\d+(?:\.\d+)?)\s*[–—-]\s*(-?\d+(?:\.\d+)?)\s*°\s*([CFK])?\b",
+    re.IGNORECASE,
+)
+_TEMP_SINGLE_RE = re.compile(
+    r"(-?\d+(?:\.\d+)?)\s*°\s*([CFK])\b",
+    re.IGNORECASE,
+)
+_DEGREE_ONLY_RE = re.compile(r"(-?\d+(?:\.\d+)?)\s*°(?!\s*[A-Za-z])")
+_NUM_DASH_RANGE_RE = re.compile(r"(\d+(?:\.\d+)?)\s*[–—]\s*(\d+(?:\.\d+)?)")
+_SQRT_UNICODE_RE = re.compile(r"√\s*\(([^()]+)\)|√\s*(\d+(?:\.\d+)?)")
+
+
+def _unit_word(unit: str | None) -> str:
+    if not unit:
+        return "degrees"
+    u = unit.upper()
+    if u == "C":
+        return "degrees Celsius"
+    if u == "F":
+        return "degrees Fahrenheit"
+    if u == "K":
+        return "Kelvin"
+    return "degrees"
+
+
+def _normalize_units_and_symbols_for_speech(text: str) -> str:
+    """Expand temperatures, units, ranges, and math symbols into natural spoken English."""
+    s = _TEMP_RANGE_RE.sub(
+        lambda m: f"{m.group(1)} to {m.group(2)} {_unit_word(m.group(3))}",
+        text,
+    )
+    s = _TEMP_SINGLE_RE.sub(
+        lambda m: f"{m.group(1)} {_unit_word(m.group(2))}",
+        s,
+    )
+    s = _DEGREE_ONLY_RE.sub(r"\1 degrees", s)
+    s = _NUM_DASH_RANGE_RE.sub(r"\1 to \2", s)
+    s = _SQRT_UNICODE_RE.sub(
+        lambda m: f" square root of {m.group(1) or m.group(2)}",
+        s,
+    )
+    s = re.sub(r"\bkm/h\b", "kilometers per hour", s, flags=re.IGNORECASE)
+    s = re.sub(r"\bmph\b", "miles per hour", s, flags=re.IGNORECASE)
+    s = re.sub(r"\bm/s\b", "meters per second", s, flags=re.IGNORECASE)
+    for sym, spoken in (
+        ("×", " times "),
+        ("÷", " divided by "),
+        ("≈", " approximately "),
+        ("±", " plus or minus "),
+        ("≤", " less than or equal to "),
+        ("≥", " greater than or equal to "),
+        ("≠", " not equal to "),
+    ):
+        if sym in s:
+            s = s.replace(sym, spoken)
+    return s
+
+
 def strip_markdown_for_speech(text: str) -> str:
     """Strip markdown syntax so TTS reads natural prose."""
     cleaned = _FENCED_CODE_RE.sub(" code snippet ", text)
     cleaned = _normalize_latex_for_speech(cleaned)
     cleaned = _normalize_times_for_speech(cleaned)
+    cleaned = _normalize_units_and_symbols_for_speech(cleaned)
     cleaned = _IMAGE_RE.sub(r"\1", cleaned)
     cleaned = _LINK_RE.sub(r"\1", cleaned)
     cleaned = re.sub(r"(?m)^\s*\|?(?:\s*:?-+:?\s*\|)+\s*$", " ", cleaned)

@@ -53,6 +53,7 @@ from champo.ipc.protocol import (
     make_state_changed,
     make_tool_confirm_request,
     make_tool_status,
+    make_tts_level,
     make_tts_speaking,
     make_voice_partial,
     make_voice_transcript,
@@ -757,6 +758,9 @@ class ChampoIPCServer(OrchestratorEventSink):
                 sentence=sentence,
             )
         )
+
+    async def on_tts_level(self, level: float) -> None:
+        self._broadcast(make_tts_level(level))
 
     async def on_voice_updated(self, voice_status: dict[str, Any]) -> None:
         self._broadcast(make_voice_updated(voice_status))

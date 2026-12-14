@@ -5,6 +5,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import math
+import struct
+import time
+from collections import deque
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -21,6 +25,38 @@ from champo.voice.stt import STTManager
 logger = logging.getLogger(__name__)
 
 SpeakingCallback = Callable[[bool, str], Awaitable[None]]
+LevelCallback = Callable[[float], Awaitable[None]]
+
+_TTS_LEVEL_FRAME_MS = 40
+_KOKORO_SAMPLE_RATE = 24000
+
+
+def compute_pcm_envelope(
+    pcm: bytes,
+    *,
+    sample_rate: int = _KOKORO_SAMPLE_RATE,
+    frame_ms: int = _TTS_LEVEL_FRAME_MS,
+) -> list[float]:
+    """Compute normalized perceptual speech levels [0.0..1.0] per ``frame_ms`` slice."""
+    frame_samples = max(1, int(sample_rate * frame_ms / 1000))
+    frame_bytes = frame_samples * 2
+    if len(pcm) < 2:
+        return []
+    levels: list[float] = []
+    for offset in range(0, len(pcm), frame_bytes):
+        chunk = pcm[offset : offset + frame_bytes]
+        count = len(chunk) // 2
+        if count <= 0:
+            continue
+        samples = struct.unpack(f"<{count}h", chunk[: count * 2])
+        mean_sq = sum(s * s for s in samples) / count
+        rms = math.sqrt(mean_sq) / 32768.0
+        if rms < 0.012:
+            levels.append(0.0)
+        else:
+            norm = min(1.0, ((rms - 0.012) / 0.16) ** 0.7)
+            levels.append(round(norm, 3))
+    return levels
 
 
 class VoiceController:
@@ -37,6 +73,7 @@ class VoiceController:
         ducking_enabled: bool = True,
         duck_factor: float = 0.25,
         on_speaking_changed: SpeakingCallback | None = None,
+        on_tts_level: LevelCallback | None = None,
         coalesce_max_chars: int = 0,
         coalesce_window_sec: float = 0.15,
     ) -> None:
@@ -48,6 +85,7 @@ class VoiceController:
         self.ducking_enabled = ducking_enabled
         self._duck_factor = duck_factor
         self._on_speaking_changed = on_speaking_changed
+        self._on_tts_level = on_tts_level
         self._coalesce_max_chars = max(0, coalesce_max_chars)
         self._coalesce_window_sec = max(0.0, coalesce_window_sec)
 
@@ -101,6 +139,10 @@ class VoiceController:
     def set_on_speaking_changed(self, callback: SpeakingCallback | None) -> None:
         """Attach or replace the async callback invoked when TTS starts/stops speaking."""
         self._on_speaking_changed = callback
+
+    def set_on_tts_level(self, callback: LevelCallback | None) -> None:
+        """Attach or replace the async callback invoked with live TTS audio level [0..1]."""
+        self._on_tts_level = callback
 
     def snapshot_wav(self) -> bytes | None:
         """Return a non-destructive WAV snapshot of audio captured so far."""
@@ -188,6 +230,7 @@ class VoiceController:
 
         # Ensure ducking is restored even if the speaker task had not yet entered finally.
         await self._ducker.restore()
+        await self._emit_tts_level(0.0)
         if self._speaking:
             self._speaking = False
             await self._emit_speaking_changed(False, "")
@@ -223,6 +266,14 @@ class VoiceController:
         except Exception as exc:
             logger.warning("on_speaking_changed callback raised: %s", exc)
 
+    async def _emit_tts_level(self, level: float) -> None:
+        if self._on_tts_level is None:
+            return
+        try:
+            await self._on_tts_level(max(0.0, min(1.0, float(level))))
+        except Exception as exc:
+            logger.debug("on_tts_level callback raised: %s", exc)
+
     async def _coalesce_queued(self, first: str, *, wait_window: bool = True) -> tuple[str, bool]:
         """Coalesce queued sentences into one smooth chunk to avoid TTS gaps across periods."""
         if self._coalesce_max_chars <= 0:
@@ -232,13 +283,13 @@ class VoiceController:
         total = len(first)
         saw_sentinel = False
 
-        # Only wait on follow-up chunks, never delay the very first sentence of a reply.
-        if (
-            wait_window
-            and total < 140
-            and self._coalesce_window_sec > 0
-            and self._speech_queue.empty()
-        ):
+        # Wait briefly on follow-up chunks, or on ultra-short first fragments (e.g. "Answer"
+        # or "Best song?") so Kokoro doesn't clip 1-2 word headings and stall on chunk 2.
+        should_wait = (
+            (wait_window and total < 140)
+            or (not wait_window and total < 35)
+        )
+        if should_wait and self._coalesce_window_sec > 0 and self._speech_queue.empty():
             await asyncio.sleep(self._coalesce_window_sec)
 
         while total < self._coalesce_max_chars:
@@ -252,7 +303,15 @@ class VoiceController:
             parts.append(nxt)
             total += len(nxt) + 1
 
-        return " ".join(parts), saw_sentinel
+        joined: list[str] = []
+        for idx, part in enumerate(parts):
+            p = part.strip()
+            if not p:
+                continue
+            if idx < len(parts) - 1 and p[-1] not in ".!?,:;":
+                p = f"{p}."
+            joined.append(p)
+        return " ".join(joined), saw_sentinel
 
     def _resolve_pipelined_kokoro(self) -> Any | None:
         """Return KokoroTTSEngine if active primary supports pipelined PCM streaming."""
@@ -321,6 +380,40 @@ class VoiceController:
         duck_task: asyncio.Task[None] | None = None
         pcm_queue: asyncio.Queue[tuple[str, bytes] | None] = asyncio.Queue(maxsize=4)
         player_proc: Any | None = None
+        level_frames: deque[float] = deque()
+        level_event = asyncio.Event()
+        level_done = False
+
+        async def _level_emitter() -> None:
+            if self._on_tts_level is None:
+                return
+            frame_sec = _TTS_LEVEL_FRAME_MS / 1000.0
+            last_emitted = -1.0
+            playback_start: float | None = None
+            frame_idx = 0
+            while True:
+                if not level_frames:
+                    if last_emitted != 0.0:
+                        await self._emit_tts_level(0.0)
+                        last_emitted = 0.0
+                    if level_done:
+                        return
+                    playback_start = None
+                    frame_idx = 0
+                    level_event.clear()
+                    await level_event.wait()
+                    continue
+                if playback_start is None:
+                    playback_start = time.monotonic()
+                    frame_idx = 0
+                lvl = level_frames.popleft()
+                if lvl != last_emitted:
+                    await self._emit_tts_level(lvl)
+                    last_emitted = lvl
+                frame_idx += 1
+                delay = (playback_start + frame_idx * frame_sec) - time.monotonic()
+                if delay > 0.002:
+                    await asyncio.sleep(delay)
 
         async def _producer() -> None:
             try:
@@ -343,6 +436,9 @@ class VoiceController:
                 await pcm_queue.put(None)
 
         producer_task = asyncio.create_task(_producer())
+        level_task = (
+            asyncio.create_task(_level_emitter()) if self._on_tts_level is not None else None
+        )
         try:
             while True:
                 entry = await pcm_queue.get()
@@ -358,12 +454,19 @@ class VoiceController:
                 if player_proc is None:
                     player_proc = await kokoro.open_stream_player()
                 await self._emit_speaking_changed(True, sentence)
+                if self._on_tts_level is not None and pcm:
+                    env = compute_pcm_envelope(pcm)
+                    if env:
+                        level_frames.extend(env)
+                        level_event.set()
                 if player_proc.stdin is not None:
                     player_proc.stdin.write(pcm)
                     await player_proc.stdin.drain()
         except (BrokenPipeError, ConnectionResetError):
             pass
         finally:
+            level_done = True
+            level_event.set()
             if not producer_task.done():
                 producer_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -371,6 +474,11 @@ class VoiceController:
             if player_proc is not None:
                 with contextlib.suppress(Exception):
                     await kokoro.close_stream_player(player_proc)
+            if level_task is not None and not level_task.done():
+                level_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await level_task
+            await self._emit_tts_level(0.0)
             if duck_task is not None and not duck_task.done():
                 with contextlib.suppress(Exception):
                     await duck_task

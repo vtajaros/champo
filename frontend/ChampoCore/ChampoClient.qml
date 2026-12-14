@@ -43,6 +43,7 @@ Item {
     property bool duckingEnabled: true
     property bool listening: false
     property bool speaking: false
+    property real ttsLevel: 0.0
     property bool ttsAvailable: false
     property var sttEngines: ({ local: false, groq: false })
     property string speakingSentence: ""
@@ -50,14 +51,53 @@ Item {
 
     // Live streaming state (bound separately from messages to avoid ListView thrash)
     property string streamingText: ""
+    property string _pendingStreamDelta: ""
     property string streamingProvider: ""
     property string streamingModel: ""
     property int lastStreamSeq: 0
+
+    // Live per-turn timing (TTFT + total elapsed ms)
+    property real turnStartedMs: 0
+    property real turnFirstTokenMs: 0
+    property real liveElapsedMs: 0
+
+    Timer {
+        id: turnClockTimer
+        interval: 100
+        repeat: true
+        running: root.turnStartedMs > 0 && (root.busy || root.streamingText.length > 0)
+        onTriggered: root.liveElapsedMs = Math.max(0, Date.now() - root.turnStartedMs)
+    }
+
+    function _startTurnTimer() {
+        root.turnStartedMs = Date.now();
+        root.turnFirstTokenMs = 0;
+        root.liveElapsedMs = 0;
+    }
+
+    function _resetTurnTimer() {
+        root.turnStartedMs = 0;
+        root.turnFirstTokenMs = 0;
+        root.liveElapsedMs = 0;
+    }
+
+    Timer {
+        id: streamFlushTimer
+        interval: 33
+        repeat: false
+        onTriggered: {
+            if (root._pendingStreamDelta.length > 0) {
+                root.streamingText += root._pendingStreamDelta;
+                root._pendingStreamDelta = "";
+            }
+        }
+    }
 
     // Transient UI state
     property var pendingTransfer: null
     property var activeTools: []
     property string lastError: ""
+    property string _pendingTurnError: ""
     property string lastToast: ""
 
     Timer {
@@ -137,8 +177,10 @@ Item {
                 reconnectTimer.stop();
                 root._reconnectDelayMs = 1000;
                 root.lastError = "";
+                root._pendingTurnError = "";
                 root.send("client.hello", { role: "ui", subscribe: null });
             } else {
+                root.ttsLevel = 0.0;
                 root._failPendingCallbacks("Disconnected from champo-daemon");
                 root._scheduleReconnect();
             }
@@ -229,8 +271,16 @@ Item {
             root.listening = (root.state === "LISTENING");
             if (root.state === "IDLE") {
                 root.activeTurnId = "";
-            } else if (msg.turn_id) {
-                root.activeTurnId = String(msg.turn_id);
+                if (root.streamingText.length === 0) {
+                    root._resetTurnTimer();
+                }
+            } else {
+                if (msg.turn_id) {
+                    root.activeTurnId = String(msg.turn_id);
+                }
+                if (root.state === "THINKING" && root.turnStartedMs === 0) {
+                    root._startTurnTimer();
+                }
             }
             return;
         }
@@ -240,20 +290,93 @@ Item {
             if (seq > 0 && seq <= root.lastStreamSeq && String(msg.turn_id || "") === root.activeTurnId) {
                 return; // Dedup replay overlap
             }
+            var nextProv = String(msg.provider || root.activeProvider);
+            var nextModel = String(msg.model || root.activeModel);
+            // Mid-stream fallback switched provider/model: clear aborted partial stream cleanly.
+            if (root.streamingText.length > 0
+                && root.streamingModel.length > 0
+                && (nextProv !== root.streamingProvider || nextModel !== root.streamingModel)) {
+                streamFlushTimer.stop();
+                root._pendingStreamDelta = "";
+                root.streamingText = "";
+            }
             root.activeTurnId = String(msg.turn_id || root.activeTurnId);
-            root.streamingProvider = String(msg.provider || root.activeProvider);
-            root.streamingModel = String(msg.model || root.activeModel);
-            root.streamingText += String(msg.delta || "");
+            root.streamingProvider = nextProv;
+            root.streamingModel = nextModel;
+            var delta = String(msg.delta || "");
+            if (delta.length > 0) {
+                if (root.turnStartedMs === 0) {
+                    root._startTurnTimer();
+                }
+                if (root.turnFirstTokenMs === 0) {
+                    root.turnFirstTokenMs = Date.now();
+                }
+                // Flush the very first chunk immediately for zero-latency TTFT,
+                // then batch subsequent bursts at ~30fps to avoid Markdown/layout stutter.
+                if (root.streamingText.length === 0 && root._pendingStreamDelta.length === 0) {
+                    root.streamingText = delta;
+                } else {
+                    root._pendingStreamDelta += delta;
+                    if (!streamFlushTimer.running) {
+                        streamFlushTimer.start();
+                    }
+                }
+            }
             root.lastStreamSeq = seq;
             return;
         }
 
         if (msg.type === "chat.done") {
+            streamFlushTimer.stop();
+            root._pendingStreamDelta = "";
+            var nowMs = Date.now();
+            var finalElapsedMs = root.turnStartedMs > 0 ? Math.max(0, nowMs - root.turnStartedMs) : 0;
+            var finalTtftMs = (root.turnStartedMs > 0 && root.turnFirstTokenMs >= root.turnStartedMs)
+                ? Math.max(0, root.turnFirstTokenMs - root.turnStartedMs)
+                : 0;
+            root._resetTurnTimer();
+
             if (msg.message && typeof msg.message === "object") {
+                var enriched = Object.assign({}, msg.message);
+                if (finalElapsedMs > 0) {
+                    enriched.elapsed_ms = finalElapsedMs;
+                }
+                if (finalTtftMs > 0) {
+                    enriched.ttft_ms = finalTtftMs;
+                }
                 var next = root.messages.slice(0);
-                next.push(msg.message);
+                next.push(enriched);
                 root.messages = next;
+            } else if (!Boolean(msg.cancelled) && (root.streamingText.length > 0 || root._pendingStreamDelta.length > 0)) {
+                // Preserve whatever partial text was already streamed instead of wiping it with an error card.
+                var preserved = root.streamingText + root._pendingStreamDelta;
+                var partialList = root.messages.slice(0);
+                partialList.push({
+                    id: "partial-" + Date.now(),
+                    seq: 0,
+                    role: "assistant",
+                    content: preserved,
+                    provider: msg.provider || root.streamingProvider || null,
+                    model: msg.model || root.streamingModel || null,
+                    elapsed_ms: finalElapsedMs > 0 ? finalElapsedMs : undefined,
+                    created_at_ms: Date.now()
+                });
+                root.messages = partialList;
+            } else if (!Boolean(msg.cancelled) && root._pendingTurnError.length > 0) {
+                var errList = root.messages.slice(0);
+                errList.push({
+                    id: "err-" + Date.now(),
+                    seq: 0,
+                    role: "assistant",
+                    content: "⚠ " + root._pendingTurnError,
+                    isError: true,
+                    provider: msg.provider || null,
+                    model: msg.model || null,
+                    created_at_ms: Date.now()
+                });
+                root.messages = errList;
             }
+            root._pendingTurnError = "";
             root.activeTurnId = "";
             root.streamingText = "";
             root.streamingProvider = "";
@@ -265,20 +388,38 @@ Item {
                 var prevByProv = (root.usageSession && root.usageSession.by_provider && typeof root.usageSession.by_provider === "object")
                     ? Object.assign({}, root.usageSession.by_provider)
                     : ({});
+                var prevQuotas = (root.usageSession && root.usageSession.quotas && typeof root.usageSession.quotas === "object")
+                    ? Object.assign({}, root.usageSession.quotas)
+                    : ({});
                 var pid = String(msg.provider || root.activeProvider || "");
+                var addPt = Number(msg.usage.prompt_tokens || 0);
+                var addCt = Number(msg.usage.completion_tokens || 0);
                 if (pid.length > 0) {
                     var prevP = prevByProv[pid] || ({ requests: 0, prompt_tokens: 0, completion_tokens: 0 });
                     prevByProv[pid] = {
                         requests: Number(prevP.requests || 0) + 1,
-                        prompt_tokens: Number(prevP.prompt_tokens || 0) + Number(msg.usage.prompt_tokens || 0),
-                        completion_tokens: Number(prevP.completion_tokens || 0) + Number(msg.usage.completion_tokens || 0)
+                        prompt_tokens: Number(prevP.prompt_tokens || 0) + addPt,
+                        completion_tokens: Number(prevP.completion_tokens || 0) + addCt
                     };
+                    if (prevQuotas[pid] && !prevQuotas[pid].unlimited) {
+                        var q = Object.assign({}, prevQuotas[pid]);
+                        q.requests_used = Number(q.requests_used || 0) + 1;
+                        q.tokens_used = Number(q.tokens_used || 0) + addPt + addCt;
+                        if (q.requests_remaining !== null && q.requests_remaining !== undefined) {
+                            q.requests_remaining = Math.max(0, Number(q.requests_remaining) - 1);
+                        }
+                        if (q.tokens_remaining !== null && q.tokens_remaining !== undefined) {
+                            q.tokens_remaining = Math.max(0, Number(q.tokens_remaining) - (addPt + addCt));
+                        }
+                        prevQuotas[pid] = q;
+                    }
                 }
                 root.usageSession = {
                     requests: Number(root.usageSession.requests || 0) + 1,
-                    prompt_tokens: Number(root.usageSession.prompt_tokens || 0) + Number(msg.usage.prompt_tokens || 0),
-                    completion_tokens: Number(root.usageSession.completion_tokens || 0) + Number(msg.usage.completion_tokens || 0),
-                    by_provider: prevByProv
+                    prompt_tokens: Number(root.usageSession.prompt_tokens || 0) + addPt,
+                    completion_tokens: Number(root.usageSession.completion_tokens || 0) + addCt,
+                    by_provider: prevByProv,
+                    quotas: prevQuotas
                 };
             }
             root.turnCompleted(msg);
@@ -360,9 +501,11 @@ Item {
             root.listening = false;
             root.liveTranscript = "";
             root.lastError = "";
+            root._pendingTurnError = "";
             root.transcriptCommitted();
             var txt = String(msg.text || "").trim();
             if (txt.length > 0) {
+                root._startTurnTimer();
                 var nextM = root.messages.slice(0);
                 nextM.push({
                     id: "voice-" + Date.now(),
@@ -383,6 +526,15 @@ Item {
         if (msg.type === "tts.speaking") {
             root.speaking = Boolean(msg.speaking);
             root.speakingSentence = root.speaking ? String(msg.sentence || "") : "";
+            if (!root.speaking) {
+                root.ttsLevel = 0.0;
+            }
+            return;
+        }
+
+        if (msg.type === "tts.level") {
+            var rawLvl = Number(msg.level || 0);
+            root.ttsLevel = root.speaking ? Math.max(0.0, Math.min(1.0, rawLvl)) : 0.0;
             return;
         }
 
@@ -390,8 +542,11 @@ Item {
             root.errorReceived(msg);
             // Suppress silent recoverable fallback notices (e.g. Groq rate-limited -> fell back)
             var errMsg = String(msg.message || msg.code || "Unknown error");
-            if (Boolean(msg.recoverable) && (msg.code === "RATE_LIMIT" || errMsg.indexOf("fell back to") !== -1)) {
+            if (Boolean(msg.recoverable) && errMsg.indexOf("fell back to") !== -1) {
                 return;
+            }
+            if (msg.turn_id || root.busy) {
+                root._pendingTurnError = errMsg;
             }
             root.lastError = errMsg;
             errorAutoClearTimer.restart();
@@ -448,6 +603,7 @@ Item {
         var trimmed = String(text || "").trim();
         if (!trimmed) return "";
         root.lastError = "";
+        root._pendingTurnError = "";
         // Optimistically display user message immediately; authoritative snapshot/turn follows
         var next = root.messages.slice(0);
         next.push({
@@ -460,6 +616,7 @@ Item {
             created_at_ms: Date.now()
         });
         root.messages = next;
+        root._startTurnTimer();
         return send("chat.send", { text: trimmed, speak_reply: speakReply }, function(ok, data, err, errCode) {
             if (!ok) {
                 // Resync from daemon on rejection (e.g. BUSY)
@@ -478,11 +635,13 @@ Item {
     function resetChat(callback) {
         root.pendingTransfer = null;
         root.lastError = "";
+        root._pendingTurnError = "";
         return send("chat.reset", {}, callback);
     }
 
     function setProvider(patch, callback) {
         root.lastError = "";
+        root._pendingTurnError = "";
         return send("provider.set", patch || {}, callback);
     }
 
@@ -530,6 +689,7 @@ Item {
 
     function startPtt(callback) {
         root.lastError = "";
+        root._pendingTurnError = "";
         root.liveTranscript = "";
         return send("voice.ptt_start", {}, callback);
     }

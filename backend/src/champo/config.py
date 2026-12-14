@@ -76,7 +76,7 @@ class ChampoConfig(BaseSettings):
     )
 
     default_provider: str = "groq"
-    default_groq_model: str = "openai/gpt-oss-20b"
+    default_groq_model: str = "openai/gpt-oss-120b"
     default_gemini_model: str = "gemini-3.5-flash-lite"
     default_openrouter_model: str = "openrouter/free"
     default_nvidia_model: str = "nvidia/nemotron-3.5-lightning-30b-a3b"

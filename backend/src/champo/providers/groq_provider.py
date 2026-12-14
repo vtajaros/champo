@@ -28,9 +28,10 @@ from champo.core.models import (
     Usage,
 )
 from champo.providers.base import BaseAIProvider, ProviderCapabilities
+from champo.providers.quota import parse_rate_limit_headers
 from champo.security.secrets import SecretStore
 
-GROQ_DEFAULT_MODEL = "openai/gpt-oss-20b"
+GROQ_DEFAULT_MODEL = "openai/gpt-oss-120b"
 
 _GROQ_MODEL_SPECS: tuple[ModelSpec, ...] = (
     ModelSpec(id="openai/gpt-oss-20b", supported_thinking_levels=(), omit_sampling_params=False),
@@ -68,6 +69,7 @@ class GroqProvider(BaseAIProvider):
         )
         self._client: Any | None = None
         self._client_key: str | None = None
+        self.last_rate_limit: dict[str, Any] | None = None
 
     def model_specs(self) -> list[ModelSpec]:
         return list(_GROQ_MODEL_SPECS)
@@ -188,11 +190,25 @@ class GroqProvider(BaseAIProvider):
             status = getattr(exc, "status_code", 400)
             msg = str(exc) or "Groq bad request."
             lower = msg.lower()
+            retryable = False
             if "context" in lower and any(
                 tok in lower for tok in ("length", "token", "limit", "exceed", "too long")
             ):
                 code = ErrorCode.CONTEXT_LENGTH
-            elif any(tok in lower for tok in ("tool_use_failed", "tool schema", "function schema")):
+            elif any(
+                tok in lower
+                for tok in (
+                    "tool_use_failed",
+                    "tool call validation failed",
+                    "attempted to call tool",
+                    "failed to call a function",
+                )
+            ):
+                # Transient model tool-call generation glitch (e.g. leaked <|channel|> tokens):
+                # mark retryable so ProviderManager seamlessly falls back to another provider.
+                code = ErrorCode.TOOL_SCHEMA
+                retryable = True
+            elif any(tok in lower for tok in ("tool schema", "function schema")):
                 code = ErrorCode.TOOL_SCHEMA
             else:
                 code = ErrorCode.BAD_REQUEST
@@ -200,7 +216,7 @@ class GroqProvider(BaseAIProvider):
                 code=code,
                 message=msg,
                 provider=self.provider_id,
-                retryable=False,
+                retryable=retryable,
                 status_code=status if isinstance(status, int) else 400,
             )
 
@@ -289,6 +305,11 @@ class GroqProvider(BaseAIProvider):
 
         try:
             stream = await client.chat.completions.create(**kwargs)
+            resp = getattr(stream, "response", None)
+            if resp is not None:
+                parsed_rl = parse_rate_limit_headers(getattr(resp, "headers", None))
+                if parsed_rl is not None:
+                    self.last_rate_limit = parsed_rl
             async for chunk in stream:
                 chunk_usage = getattr(chunk, "usage", None)
                 if chunk_usage is None:

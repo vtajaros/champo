@@ -283,7 +283,7 @@ def test_config_defaults_and_socket_path_resolution(monkeypatch: pytest.MonkeyPa
     monkeypatch.setenv("XDG_RUNTIME_DIR", "/tmp/champo-xdg-test")
     cfg = ChampoConfig()
     assert cfg.default_provider == "groq"
-    assert cfg.default_groq_model == "openai/gpt-oss-20b"
+    assert cfg.default_groq_model == "openai/gpt-oss-120b"
     assert cfg.default_gemini_model == "gemini-3.5-flash-lite"
     assert cfg.routing_mode is RoutingMode.AUTO
     assert cfg.fallback_enabled is True

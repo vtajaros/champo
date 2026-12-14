@@ -25,9 +25,10 @@ Rectangle {
 
         RowLayout {
             Layout.fillWidth: true
+            spacing: 8
 
             Text {
-                text: "Saved conversations"
+                text: "Conversations"
                 color: theme.fg
                 font.family: theme.fontFamily
                 font.pixelSize: Math.max(11, theme.fontSize - 1)
@@ -36,14 +37,63 @@ Rectangle {
 
             Item { Layout.fillWidth: true }
 
+            // "+ New chat" pill inside History panel (replaces old top-bar New button)
+            Rectangle {
+                Layout.preferredHeight: 22
+                implicitWidth: newChatRow.implicitWidth + 14
+                radius: 6
+                color: newChatMouse.containsMouse
+                    ? theme.alpha(theme.accent, 0.28)
+                    : theme.alpha(theme.accent, 0.16)
+                border.width: 1
+                border.color: theme.alpha(theme.accent, 0.45)
+                opacity: (!client.connected || client.busy) ? 0.45 : 1.0
+
+                Row {
+                    id: newChatRow
+                    anchors.centerIn: parent
+                    spacing: 4
+
+                    Text {
+                        text: "󰐕"
+                        color: theme.accent
+                        font.family: theme.fontFamily
+                        font.pixelSize: Math.max(10, theme.fontSize - 2)
+                        anchors.verticalCenter: parent.verticalCenter
+                    }
+
+                    Text {
+                        text: "New chat"
+                        color: theme.fg
+                        font.family: theme.fontFamily
+                        font.pixelSize: Math.max(10, theme.fontSize - 2)
+                        font.weight: Font.Medium
+                        anchors.verticalCenter: parent.verticalCenter
+                    }
+                }
+
+                MouseArea {
+                    id: newChatMouse
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    enabled: client.connected && !client.busy
+                    cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                    onClicked: {
+                        client.resetChat();
+                        root.open = false;
+                    }
+                }
+            }
+
             Text {
-                text: "Close"
+                text: "✕"
                 color: theme.muted
                 font.family: theme.fontFamily
                 font.pixelSize: Math.max(10, theme.fontSize - 2)
 
                 MouseArea {
                     anchors.fill: parent
+                    anchors.margins: -4
                     cursorShape: Qt.PointingHandCursor
                     onClicked: root.open = false
                 }

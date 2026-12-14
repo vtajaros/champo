@@ -8,6 +8,7 @@ Rectangle {
     required property var client
     required property var theme
     property bool open: false
+    property bool embedded: false
     property bool recording: false
     property int currentStep: 1
     property int enrolledCount: 0
@@ -15,29 +16,52 @@ Rectangle {
     property string statusHint: "Record 3–5 samples saying 'Hey Champo' (5 is best!)."
 
     visible: open
-    implicitHeight: visible ? col.implicitHeight + 20 : 0
-    radius: 10
-    color: theme.alpha(theme.elevated, 0.96)
-    border.width: 1
-    border.color: theme.alpha(theme.accent, 0.65)
+    implicitHeight: visible ? col.implicitHeight + (embedded ? 4 : 20) : 0
+    radius: embedded ? 0 : 10
+    color: embedded ? "transparent" : theme.alpha(theme.elevated, 0.96)
+    border.width: embedded ? 0 : 1
+    border.color: embedded ? "transparent" : theme.alpha(theme.accent, 0.65)
 
     ColumnLayout {
         id: col
         anchors.fill: parent
-        anchors.margins: 10
+        anchors.margins: embedded ? 2 : 10
         spacing: 8
 
         RowLayout {
             Layout.fillWidth: true
+            spacing: 8
+
             Text {
-                text: "Enroll 'Hey Champo' (" + root.enrolledCount + "/" + root.maxSamples + ")"
+                text: "Wake word · 'Hey Champo'"
                 color: theme.fg
                 font.family: theme.fontFamily
-                font.pixelSize: Math.max(11, theme.fontSize - 1)
+                font.pixelSize: Math.max(11, theme.fontSize - 2)
                 font.weight: Font.DemiBold
             }
+
             Item { Layout.fillWidth: true }
+
+            // 5-dot visual sample progress indicator
+            Row {
+                spacing: 4
+
+                Repeater {
+                    model: root.maxSamples
+                    delegate: Rectangle {
+                        required property int index
+                        width: 7
+                        height: 7
+                        radius: 4
+                        color: index < root.enrolledCount
+                            ? theme.accent
+                            : theme.alpha(theme.border, 0.55)
+                    }
+                }
+            }
+
             Text {
+                visible: !root.embedded
                 text: "Close"
                 color: theme.muted
                 font.family: theme.fontFamily

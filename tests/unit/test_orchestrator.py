@@ -848,6 +848,97 @@ async def test_rate_limit_fallback_is_isolated_and_reports_flags(
     assert done["message"].content == "Fallback Gemini answer."
 
 
+async def test_mid_turn_multi_hop_fallback_after_tool_call(
+    fake_secret_store: SecretStore,
+) -> None:
+    """When fallback #1 succeeds with a tool call then 429s on follow-up, hop to fallback #2."""
+    from champo.core.models import RoutingMode
+
+    openrouter = FakeAIProvider(
+        "openrouter",
+        responses=[
+            ScriptedResponse(
+                error=ProviderError(
+                    code=ErrorCode.RATE_LIMIT,
+                    message="OpenRouter 429",
+                    provider="openrouter",
+                    retryable=True,
+                    status_code=429,
+                )
+            )
+        ],
+    )
+    groq = FakeAIProvider(
+        "groq",
+        responses=[
+            ScriptedResponse(
+                tool_calls=[
+                    ToolCall(id="tc_time", name="get_time", arguments={})
+                ]
+            ),
+            ScriptedResponse(
+                error=ProviderError(
+                    code=ErrorCode.RATE_LIMIT,
+                    message="Groq 429 on tool follow-up",
+                    provider="groq",
+                    retryable=True,
+                    status_code=429,
+                )
+            ),
+        ],
+    )
+    gemini = FakeAIProvider(
+        "gemini",
+        responses=[ScriptedResponse(text_chunks=["It is 29C and clear today."])],
+    )
+
+    store = SecretStore(
+        keyring_get=lambda _s, _u: None,
+        env={
+            "CHAMPO_OPENROUTER_API_KEY": "or_key",
+            "CHAMPO_GROQ_API_KEY": "groq_key",
+            "CHAMPO_GEMINI_API_KEY": "gem_key",
+        },
+    )
+    pm = ProviderManager(
+        providers={"openrouter": openrouter, "groq": groq, "gemini": gemini},
+        secret_store=store,
+        active_provider="openrouter",
+        routing_mode=RoutingMode.MANUAL,
+        fallback_enabled=True,
+        context_transfer_policy=ContextTransferPolicy.ISOLATED,
+    )
+    reg = ToolRegistry()
+    register_builtin_tools(reg)
+    sink = RecordingEventSink()
+    fsm = AssistantFSM()
+    session_store = InMemorySessionStore()
+    orch = Orchestrator(
+        config=ChampoConfig(),
+        fsm=fsm,
+        session_store=session_store,
+        provider_manager=pm,
+        tool_registry=reg,
+        confirmation_gate=ConfirmationGate(),
+        event_sink=sink,
+    )
+
+    await orch.start_turn("What's the weather?")
+    await orch.wait_for_active_turn()
+
+    assert fsm.state is AssistantState.IDLE
+    assert len(gemini.calls) == 1
+    # Gemini received the current turn's tool call & tool result despite isolated fallback!
+    gemini_roles = [m.role for m in gemini.calls[0].messages]
+    assert Role.TOOL in gemini_roles
+
+    done = sink.turn_dones[-1]
+    assert done["fallback_used"] is True
+    assert done["provider"] == "gemini"
+    assert done["message"] is not None
+    assert done["message"].content == "It is 29C and clear today."
+
+
 async def test_non_retryable_provider_error_transitions_error_to_idle(
     fake_secret_store: SecretStore,
 ) -> None:
@@ -884,7 +975,7 @@ async def test_non_retryable_provider_error_transitions_error_to_idle(
     assert sink.turn_dones[0]["message"] is None
 
 
-async def test_mid_stream_provider_error_does_not_fallback_and_recovers(
+async def test_mid_stream_provider_error_resets_and_falls_back_cleanly(
     fake_secret_store: SecretStore,
 ) -> None:
     groq = FakeAIProvider(
@@ -905,7 +996,7 @@ async def test_mid_stream_provider_error_does_not_fallback_and_recovers(
     )
     gemini = FakeAIProvider(
         "gemini",
-        responses=[ScriptedResponse(text_chunks=["Should never splice mid-stream"])],
+        responses=[ScriptedResponse(text_chunks=["Clean fallback answer"])],
     )
     orch, _, _, sink, _, fsm = _build_orchestrator(
         fake_secret_store,
@@ -918,13 +1009,14 @@ async def test_mid_stream_provider_error_does_not_fallback_and_recovers(
     await orch.wait_for_active_turn()
 
     assert fsm.state is AssistantState.IDLE
-    assert len(gemini.calls) == 0  # No mid-sentence provider splicing
-    assert [c["delta"] for c in sink.text_chunks] == ["Partial "]
+    assert len(gemini.calls) == 1
     assert len(sink.errors) == 1
     assert sink.errors[0]["code"] is ErrorCode.RATE_LIMIT
     assert len(sink.turn_dones) == 1
-    assert sink.turn_dones[0]["fallback_used"] is False
-    assert sink.turn_dones[0]["message"] is None
+    assert sink.turn_dones[0]["fallback_used"] is True
+    assert sink.turn_dones[0]["message"] is not None
+    # Partial text from aborted Groq stream was cleared rather than spliced
+    assert sink.turn_dones[0]["message"].content == "Clean fallback answer"
 
 
 async def test_immediate_cancel_and_invalid_start_turn_overrides(
@@ -1021,7 +1113,7 @@ async def test_build_snapshot_schema_and_security_invariants(
     assert snap["has_more_messages"] is True
     assert snap["oldest_seq"] == 3
     assert snap["pending_confirmations"] == []
-    assert snap["usage_session"] == {
+    assert {k: v for k, v in snap["usage_session"].items() if k != "quotas"} == {
         "requests": 0,
         "prompt_tokens": 0,
         "completion_tokens": 0,
@@ -1030,6 +1122,7 @@ async def test_build_snapshot_schema_and_security_invariants(
             "gemini": {"requests": 0, "prompt_tokens": 0, "completion_tokens": 0},
         },
     }
+    assert set(snap["usage_session"]["quotas"].keys()) == {"groq", "gemini"}
 
     serialized = json.dumps(snap)
     assert "TOP_SECRET_THOUGHT_SIG" not in serialized
