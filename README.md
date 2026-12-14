@@ -27,11 +27,11 @@
 
 | Pillar | What It Does |
 |---|---|
-| **Multi-Provider AI & Auto Routing** | Deterministic routing and retryable fallback across configured **Groq**, **Gemini**, **OpenRouter**, **NVIDIA NIM**, and **Cloudflare Workers AI**, with optional local **Ollama** fallback. |
+| **Multi-Provider AI & Auto Routing** | Deterministic coding-aware routing, mid-stream & retryable fallback across configured **Groq**, **Gemini**, **OpenRouter**, **NVIDIA NIM**, and **Cloudflare Workers AI**, with optional local **Ollama** fallback. |
 | **Native Rust Voice & Kokoro TTS** | Always-on **3.5 MB** Rust `"Hey Champo"` voiceprint listener, FFT adaptive VAD, live dictation, 2.5s follow-up window, PipeWire media ducking, and local **Kokoro-82M** neural TTS. |
 | **Safe 3-Tier Desktop Automation** | Zero `shell=True` and zero file-delete tools—Hyprland control, workspace app launcher, Weather/calendar/AI quota context, Tether timers, media, and Tier-2 `ffmpeg` / MCP. |
 | **Local Memory & Obsidian RAG** | Encrypted-permission (`0600`) SQLite `WAL` + `FTS5` for sessions, auto-injected user preferences, reminders, and local Markdown vault search. |
-| **Caelestia Quickshell UI** | Wallpaper-synced right-edge drawer, grouped provider/model picker, Auto/Manual routing and thinking controls, per-provider usage strip, 2×3 Bento actions, and inline LaTeX rendering. |
+| **Caelestia Quickshell UI** | Wallpaper-synced right-edge drawer (detachable to a Hyprland window), grouped provider/model picker, quota headroom dashboard, syntax-highlighted code cards, 2×3 Bento actions, and inline LaTeX rendering. |
 
 ---
 
@@ -46,8 +46,8 @@
   - **NVIDIA NIM**: OpenAI-compatible streaming API with Nemotron models and tool calling.
   - **Cloudflare Workers AI**: OpenAI-compatible streaming API with Llama and Qwen models (text generation; configure an account ID).
   - **Ollama (Offline Local)**: `qwen3:4b` (or any installed local model at `127.0.0.1:11434`)
-- **Smart Auto Routing & Fallback**: Routes long prompts, attachments, and deep-reasoning requests to Gemini; balances ordinary turns across configured remote providers; and retries other available providers on retryable failures before falling back to reachable local Ollama.
-- **Provider and Model Controls**: The drawer shows provider readiness, groups models by provider, and exposes Auto/Manual routing, supported thinking levels, and a live per-provider input/output token usage strip. Provider switches can ask whether to carry the conversation over or start with isolated context.
+- **Smart Auto Routing & Fallback**: Routes coding prompts via a fast-first coding model ranking, routes long prompts, attachments, and deep-reasoning requests to Gemini, balances ordinary turns across configured remote providers, and retries other available providers (including mid-stream fallback) before falling back to reachable local Ollama.
+- **Provider, Quota & Model Controls**: The drawer shows provider readiness, groups models by provider, and exposes Auto/Manual routing, supported thinking levels, and a live quota headroom & reset-countdown dashboard alongside per-provider input/output token usage. Provider switches can ask whether to carry the conversation over or start with isolated context.
 - **Hands-Free Always Auto; Manual in Drawer**: Voice turns always use Auto routing, while the drawer provides the same provider, model, route, and thinking controls.
 
 ### 🎙️ Native Rust Hands-Free Voice & Local Neural TTS
@@ -81,10 +81,10 @@
 
 ### 🎨 Caelestia Quickshell UI & Mascot Easter Egg
 
-- **Morphing Wayland Overlays**: Wallpaper-synced right-edge concave-fillet drawer (`ChampoDrawer.qml`) and an ultra-minimal avatar-only wake tab (`ChampoWakePill.qml`) that auto-opens the drawer as soon as Champo begins outputting or speaking.
-- **Provider Controls & Usage**: Grouped provider/model picker with credential readiness, Auto/Manual route toggle, supported thinking-level controls, and a collapsible per-provider token usage breakdown.
-- **Clean Layout**: Time-aware empty-state hero with a **2×3 Bento Quick-Action Grid** (`Weather`, `Timer 5m`, `Windows`, `System`, `Media`, `Reminders`), collapsible **Settings (`󰒓`)**, and auto-dismissing error banners.
-- **Math in Chat**: Common inline/display LaTeX is rendered as Unicode symbols and scripts without embedding a browser engine.
+- **Morphing & Detachable Wayland Overlays**: Wallpaper-synced right-edge concave-fillet drawer (`ChampoDrawer.qml`) that can detach into a floating Hyprland window (`/detach` / `/dock`), paired with an ultra-minimal avatar-only wake tab (`ChampoWakePill.qml`) that auto-opens the drawer as soon as Champo begins outputting or speaking.
+- **Provider Controls & Quota Dashboard**: Grouped provider/model picker with credential readiness, Auto/Manual route toggle, supported thinking-level controls, and an expandable `UsageStrip` showing live per-provider quota headroom, reset countdown timers, and session token usage (`/usage`).
+- **Rich Code Cards & Math in Chat**: Fenced code blocks (including while streaming) render as `CodeBlockCard`s with language badges, lightweight syntax highlighting, horizontal scrolling, and one-click `wl-copy` / Qt clipboard copy; common inline/display LaTeX renders as Unicode math without embedding a browser engine.
+- **Clean Layout & Slash Menu**: Time-aware empty-state hero with a **2×3 Bento Quick-Action Grid** (`Weather`, `Timer 5m`, `Windows`, `System`, `Media`, `Reminders`), collapsible **Settings (`󰒓`)**, interactive `/commands` slash-command menu, and auto-dismissing error banners.
 - **Cat Petting Easter Egg**: Click Champo's avatar (hero or header) 3 times for a synthesized **`meow`** (`Meow~ 🐾`), or 5 times for a warm 25Hz **`purr`** (`purrrr… 🐾`)!
 
 ---
@@ -100,8 +100,9 @@
 | End with **"please"** / **"thanks"** | Submit voice prompt immediately without waiting for silence |
 | Speak within **2.5s** after reply | Follow-up conversation without repeating *"Hey Champo"* |
 | Click Champo avatar **3× / 5×** | Synthesized **Meow~** / **Purr** easter egg |
-| `/model`, `/route`, `/think` | Browse models or change routing and thinking level |
-| `/voice`, `/mute`, `/stop`, `/history`, `/settings`, `/status` | Control voice, playback, history, settings, and inspect current usage |
+| `/model`, `/route`, `/think`, `/clear` | Browse models, change routing/thinking level, or start a fresh session |
+| `/voice`, `/mute`, `/stop`, `/usage` | Control voice/playback or inspect model quotas & token usage |
+| `/history`, `/settings`, `/detach`, `/dock`, `/status`, `/commands` | Toggle history/settings, detach/dock window, inspect status, or list commands |
 
 ---
 
@@ -174,9 +175,9 @@ Open the Champo drawer (`Super+Shift+C`), click **`󰒓` Settings**, and record 
 |---|---|---|
 | `uv run champo-daemon` | repo root | Run backend daemon in foreground |
 | `uv run champo-cli` | repo root | Headless interactive IPC CLI client |
-| `uv run pytest -q` | repo root | Run the offline Python unit & IPC test suite |
+| `uv run pytest -q` | repo root | Run the offline Python unit & IPC test suite (255 tests) |
 | `uv run ruff check .` | repo root | Lint Python codebase |
-| `uv run mypy backend/src` | repo root | Strict static type checking across 58 modules |
+| `uv run mypy backend/src` | repo root | Strict static type checking across 59 modules |
 | `cargo test` | `rust/` | Run Rust `champo-ctl` & `champo-ear` tests (16 tests) |
 | `cargo build --release` | `rust/` | Build optimized native Rust binaries |
 
@@ -219,7 +220,7 @@ champo/
 │   ├── storage/         # SQLite WAL + FTS5 sessions, preferences, reminders & Vault RAG
 │   ├── tools/           # 3-tier ToolRegistry, Hyprland, Weather, Calendar, AI usage, Tether, ffmpeg, MCP
 │   └── voice/           # Kokoro-82M / Piper TTS, Groq / whisper.cpp STT, ducking, SFX
-├── frontend/ChampoCore/ # Reusable QML components (provider controls, usage strip, math renderer, chat)
+├── frontend/ChampoCore/ # Reusable QML components (ChampoChatView, CodeBlockCard, UsageStrip, math renderer)
 ├── rust/
 │   ├── champo-ear/      # Pure-Rust always-on voiceprint wake + FFT VAD + follow-up daemon
 │   └── champo-ctl/      # Sub-5ms native CLI client for Hyprland scripts/hotkeys
@@ -245,4 +246,7 @@ Measured live on Arch Linux (Intel i7-1355U, 15.3 GB RAM, PipeWire):
 
 ## License
 
-MIT
+CHAMPO is licensed under the **[MIT License](LICENSE)** (matching `pyproject.toml` and `rust/Cargo.toml`).
+
+- **What the MIT License means**: It is a short, permissive open-source license that lets anyone use, copy, modify, merge, publish, distribute, sublicense, and sell copies of this software, provided the original copyright and license notice in [LICENSE](LICENSE) are kept intact. The software is provided "as is", without warranty.
+- **Why MIT**: CHAMPO's own Python, QML, and Rust code is original and builds on a largely permissive ecosystem (`pydantic`, `aiosqlite`, `keyring`, `onnxruntime`, `anyio`, and Rust's `serde`/`libc`/`base64` are MIT or MIT/Apache-2.0; `groq`, `google-genai`, and `sherpa-onnx` are Apache-2.0; `psutil` and `httpx` are BSD-3-Clause). Note that third-party TTS dependencies (`edge-tts` under `LGPL-3.0-only AND MIT`, and `phonemizer` under `GPL-3.0` via `kokoro-onnx`) remain governed by their own upstream licenses.
