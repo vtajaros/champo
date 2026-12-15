@@ -27,11 +27,11 @@
 
 | Pillar | What It Does |
 |---|---|
-| **Multi-Provider AI & Auto Routing** | Deterministic coding-aware routing, mid-stream & retryable fallback across configured **Groq**, **Gemini**, **OpenRouter**, **NVIDIA NIM**, and **Cloudflare Workers AI**, with optional local **Ollama** fallback. |
+| **Multi-Provider AI & Auto Routing** | Deterministic coding-aware routing, mid-stream & retryable fallback across **Groq**, **Gemini**, **OpenRouter**, **NVIDIA NIM**, and **Cloudflare Workers AI**, plus auto-routing to **Gemini** for images and Gmail. |
 | **Native Rust Voice & Kokoro TTS** | Always-on **3.5 MB** Rust `"Hey Champo"` voiceprint listener, FFT adaptive VAD, live dictation, 2.5s follow-up window, PipeWire media ducking, and local **Kokoro-82M** neural TTS. |
-| **Safe 3-Tier Desktop Automation** | Zero `shell=True` and zero file-delete tools—Hyprland control, workspace app launcher, Weather/calendar/AI quota context, Tether timers, media, and Tier-2 `ffmpeg` / MCP. |
-| **Local Memory & Obsidian RAG** | Encrypted-permission (`0600`) SQLite `WAL` + `FTS5` for sessions, auto-injected user preferences, reminders, and local Markdown vault search. |
-| **Caelestia Quickshell UI** | Wallpaper-synced right-edge drawer (detachable to a Hyprland window), grouped provider/model picker, quota headroom dashboard, syntax-highlighted code cards, 2×3 Bento actions, and inline LaTeX rendering. |
+| **Safe 3-Tier Desktop & Gmail Automation** | Tier-0 read-only inspection (`list_directory`, `read_file`, `fetch_url`, read-only Gmail IMAP + zero-token background notifier) and Tier-2 confirmed `run_shell_command`, `write_file`, `web_search`, `ffmpeg`, and MCP. |
+| **Local Memory & Obsidian RAG** | Encrypted-permission (`0600`) SQLite `WAL` + `FTS5` for pinned/renamed sessions, auto-injected user preferences, reminders, and local Markdown vault search. |
+| **Antigravity & Caelestia Quickshell UI** | Wallpaper-synced right-edge drawer + Antigravity-style detached window with searchable/pinnable sidebar, working-folder bar, Claude-style pasted-text chips, 1-image vision paste, styled Markdown tables, and 2×2 Bento actions. |
 
 ---
 
@@ -39,14 +39,13 @@
 
 ### 🧠 Multi-Provider AI, Auto Routing & Fallback
 
-- **Six Provider Adapters Behind One Interface (`BaseAIProvider`)**:
+- **Five Provider Adapters Behind One Interface (`BaseAIProvider`)**:
   - **Groq**: `openai/gpt-oss-20b`, `openai/gpt-oss-120b`, `qwen/qwen3.8-27b`
-  - **Google Gemini**: `gemini-3.5-flash-lite`, `gemini-4-hydrogen`, `gemini-3.8-flash` (with native `thinking_level` & `thought_signature` preservation)
+  - **Google Gemini**: `gemini-3.5-flash-lite`, `gemini-4-hydrogen`, `gemini-3.8-flash` (with native vision, `thinking_level` & `thought_signature` preservation)
   - **OpenRouter**: OpenAI-compatible streaming API, including `openrouter/free`, `openrouter/auto`, and selected free models.
   - **NVIDIA NIM**: OpenAI-compatible streaming API with Nemotron models and tool calling.
   - **Cloudflare Workers AI**: OpenAI-compatible streaming API with Llama and Qwen models (text generation; configure an account ID).
-  - **Ollama (Offline Local)**: `qwen3:4b` (or any installed local model at `127.0.0.1:11434`)
-- **Smart Auto Routing & Fallback**: Routes coding prompts via a fast-first coding model ranking, routes long prompts, attachments, and deep-reasoning requests to Gemini, balances ordinary turns across configured remote providers, and retries other available providers (including mid-stream fallback) before falling back to reachable local Ollama.
+- **Smart Auto Routing & Privacy Locks**: Routes coding prompts via a fast-first coding model ranking, auto-routes pasted images to **Gemini Vision** (even in Manual mode), locks **Gmail** turns strictly to **Google Gemini** with zero third-party fallback, balances ordinary turns across configured providers, and retries other available providers on retryable errors.
 - **Provider, Quota & Model Controls**: The drawer shows provider readiness, groups models by provider, and exposes Auto/Manual routing, supported thinking levels, and a live quota headroom & reset-countdown dashboard alongside per-provider input/output token usage. Provider switches can ask whether to carry the conversation over or start with isolated context.
 - **Hands-Free Always Auto; Manual in Drawer**: Voice turns always use Auto routing, while the drawer provides the same provider, model, route, and thinking controls.
 
@@ -61,16 +60,19 @@
   - Voice prompts speak replies aloud via lazy-loaded **Kokoro-82M** (`am_puck`, auto-unloads after 5m idle to keep RAM low) with optional PipeWire media ducking and recovery after daemon restarts; typed drawer chats stay text-only.
   - Sentence-aware TTS cleans Markdown and reads common LaTeX math and clock times naturally; inline and display LaTeX in chat renders as Unicode math without a WebEngine.
 
-### 🖥️ Safe Desktop Automation (3-Tier Permission Model)
+### 🖥️ Safe Desktop, Workspace & Gmail Automation (3-Tier Permission Model)
 
-- **Strict Safety Contract**: No arbitrary shell execution (`shell=True` forbidden), Pydantic argument validation, `shutil.which` dependency checks, and zero destructive file-delete tools.
-- **Tier 0 (Read-Only — Silent Auto-Execute)**: `get_current_time`, `get_system_summary`, `get_weather` (reads Quickshell's local `hyprdeck-weather` cache in <1ms), `get_calendar_events`, `get_ai_usage`, `list_windows`, `find_files` (`fd`), `search_text` (`rg`), memory & Obsidian vault search.
+- **Strict Safety Contract**: Pydantic argument validation, `shutil.which` dependency checks, hard safety guardrails blocking catastrophic shell commands (`rm -rf /`, `mkfs`, raw block-device writes, fork bombs), and explicit 1-click confirmation for state-changing actions.
+- **Tier 0 (Read-Only — Silent Auto-Execute)**:
+  - **Desktop & Local Context**: `get_current_time`, `get_system_summary`, `get_weather` (reads Quickshell's local `hyprdeck-weather` cache in <1ms), `get_calendar_events`, `get_ai_usage`, `list_windows`, `find_files` (`fd`), `search_text` (`rg`), memory & Obsidian vault search.
+  - **Workspace & Silent Web Fetch**: `list_directory`, `read_file`, and `fetch_url` (silently fetches public URLs/APIs directly inside Champo without opening Firefox).
+  - **Read-Only Gmail IMAP + Zero-Token Notifier**: `gmail_list_messages`, `gmail_search`, and `gmail_read_message` using strict `EXAMINE` (`readonly=True`) + `BODY.PEEK[]` (never marks emails read). Clicking **Emails** runs a direct 0-token IMAP check, and a lightweight background poller pushes native `notify-send` alerts to your Quickshell tray for new unread emails.
 - **Tier 1 (Reversible — Auto-Execute + Status Pill)**:
-  - **Hyprland Control**: `switch_workspace`, `focus_window`, `close_window` (supports both Hyprland Lua `hl.dsp.*` and legacy dispatchers).
-  - **Apps & Browser**: `launch_app` (`.desktop`-only with optional `workspace=N` targeting) and `web_search` (detached Firefox tab/window with workspace targeting).
-  - **System & Media**: `control_volume` (`wpctl`), `control_media` (`playerctl`), `control_brightness` (`brightnessctl`), Wayland clipboard, desktop notifications.
-  - **Tether Integration**: Direct Unix socket tools (`tether_add_timer`, `tether_add_task`, `tether_pomodoro`, `tether_status`).
-- **Tier 2 (Explicit Approve/Deny Confirmation Card in UI)**: Safe `ffmpeg` media presets (`convert_media`) and external stdio **MCP** tool servers.
+  - **Hyprland Control**: `switch_workspace`, `focus_window`, `close_window` (supports both Hyprland Lua `hl.dsp.*` and legacy dispatchers), plus `launch_app` (`.desktop`-only with optional `workspace=N` targeting).
+  - **System, Media & Tether**: `control_volume` (`wpctl`), `control_media` (`playerctl`), `control_brightness` (`brightnessctl`), Wayland clipboard, desktop notifications, and direct Tether Unix socket tools (`tether_add_timer`, `tether_add_task`, `tether_pomodoro`, `tether_status`).
+- **Tier 2 (Explicit 1-Click Approve/Deny Card with Plain-English Summary)**:
+  - **Workspace Shell & File Creation**: `run_shell_command` (up to 5-minute timeout for `ffmpeg`/builds, clean process-group kill on Stop, expandable terminal output + **Open Folder** action) and `write_file` (atomic writes with auto parent dirs & optional executable bit).
+  - **Browser & Media**: `web_search` (Yes/No confirmation before opening Firefox, auto-switches to Firefox's Hyprland workspace), `convert_media`, and external stdio **MCP** tool servers.
 
 ### 🗄️ Local-First Memory & Obsidian Vault RAG
 
@@ -79,13 +81,15 @@
 - **Local Markdown / Obsidian RAG**: Indexes local notes into `knowledge.db` (`FTS5`) for instant `search_notes` and `read_note` retrieval.
 - **Relevant Desktop Context**: Weather, upcoming calendar events, and AI-provider quota summaries are read from local Quickshell caches when a prompt asks about them; explicit read-only tools are also available.
 
-### 🎨 Caelestia Quickshell UI & Mascot Easter Egg
+### 🎨 Antigravity & Caelestia Quickshell UI
 
-- **Morphing & Detachable Wayland Overlays**: Wallpaper-synced right-edge concave-fillet drawer (`ChampoDrawer.qml`) that can detach into a floating Hyprland window (`/detach` / `/dock`), paired with an ultra-minimal avatar-only wake tab (`ChampoWakePill.qml`) that auto-opens the drawer as soon as Champo begins outputting or speaking.
-- **Provider Controls & Quota Dashboard**: Grouped provider/model picker with credential readiness, Auto/Manual route toggle, supported thinking-level controls, and an expandable `UsageStrip` showing live per-provider quota headroom, reset countdown timers, and session token usage (`/usage`).
-- **Rich Code Cards & Math in Chat**: Fenced code blocks (including while streaming) render as `CodeBlockCard`s with language badges, lightweight syntax highlighting, horizontal scrolling, and one-click `wl-copy` / Qt clipboard copy; common inline/display LaTeX renders as Unicode math without embedding a browser engine.
-- **Clean Layout & Slash Menu**: Time-aware empty-state hero with a **2×3 Bento Quick-Action Grid** (`Weather`, `Timer 5m`, `Windows`, `System`, `Media`, `Reminders`), collapsible **Settings (`󰒓`)**, interactive `/commands` slash-command menu, and auto-dismissing error banners.
-- **Cat Petting Easter Egg**: Click Champo's avatar (hero or header) 3 times for a synthesized **`meow`** (`Meow~ 🐾`), or 5 times for a warm 25Hz **`purr`** (`purrrr… 🐾`)!
+- **Morphing Drawer & Antigravity-Style Detached Window**: Wallpaper-synced right-edge concave-fillet drawer (`ChampoDrawer.qml`) that detaches into a standalone Hyprland window (`ChampoWindow.qml`, also searchable in Walker via `champo.desktop`) featuring a collapsible `284px` left sidebar with live conversation search, **pin & inline rename**, relative timestamps, a centered `840px` reading column, hybrid theming (follows system theme by default with a dedicated obsidian palette toggle in Settings), and fresh-start sessions on daemon reboot.
+- **Smart Composer (Working Folder, Pasted Chips & Vision)**:
+  - **Working Folder Bar**: Pick a folder (`zenity`) or copy a folder in your file manager (`Ctrl+C`) and paste (`Ctrl+V`) into Champo (`text/uri-list`) to set the active working directory for shell & file tools.
+  - **Claude-Style Pasted Context Chips**: Pasting long text (`>= 400 chars` or `>= 8 lines`) collapses into a compact `PASTED` card with preview, line/char count, and an edit/inspect modal.
+  - **1-Image Paste & Vision**: Paste screenshots (`Ctrl+V` via `wl-paste`) or attach via `+` (auto-downscaled with `magick`) to analyze images with Gemini Vision.
+- **Rich Structured Output**: Styled Markdown tables (`MarkdownTableCard`), accent-bordered callout blockquotes, hairline dividers, syntax-highlighted `CodeBlockCard`s with one-click copy, inline/display Unicode LaTeX math, expandable tool output cards with **Open Folder**, and a hover **Copy** button on replies.
+- **Clean Layout & Mascot Easter Egg**: Time-aware empty-state hero with a minimalist **2×2 Bento Quick-Action Grid** (`Emails`, `Weather`, `Reminders`, `System`), interactive `/commands` menu, and clicking Champo's avatar 3× / 5× for a synthesized **`meow`** or **`purr`**!
 
 ---
 
@@ -111,21 +115,8 @@
 ### 1. System Prerequisites (Arch Linux)
 
 ```bash
-sudo pacman -S uv pipewire wireplumber fd ripgrep ffmpeg gtk3 rust
+sudo pacman -S uv pipewire wireplumber fd ripgrep ffmpeg gtk3 rust wl-clipboard imagemagick zenity libnotify
 ```
-
-<details>
-<summary><b>🦙 Optional: Local Offline LLM Fallback (Ollama)</b></summary>
-
-```bash
-sudo pacman -S ollama
-sudo systemctl enable --now ollama
-ollama pull qwen3:4b
-```
-
-Ollama keeps `qwen3:4b` unloaded when idle and can act as the local fallback when configured remote providers fail with retryable errors.
-
-</details>
 
 ### 2. Install Python Daemon & Build Rust Sidecars
 
@@ -151,9 +142,14 @@ CHAMPO_OPENROUTER_API_KEY=sk-or-...
 CHAMPO_NVIDIA_API_KEY=nvapi-...
 CHAMPO_CLOUDFLARE_API_KEY=...
 CHAMPO_CLOUDFLARE_ACCOUNT_ID=...
+
+# Optional: Read-only Gmail IMAP & background new-email notifications
+CHAMPO_GMAIL_ADDRESS=yourname@gmail.com
+CHAMPO_GMAIL_APP_PASSWORD=abcdefghijklmnop
+CHAMPO_GMAIL_POLL_INTERVAL_SEC=300
 ```
 
-Only configure the providers you use. Keys can also be stored in the system keyring; Cloudflare requires both an API token and account ID. Local Ollama does not require an API key.
+Only configure the providers you use. Keys can also be stored in the system keyring; Cloudflare requires both an API token and account ID.
 
 ### 4. Enable `systemd --user` Services & Quickshell
 
