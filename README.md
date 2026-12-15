@@ -58,7 +58,7 @@
   - Live interim dictation streamed directly into the drawer chatbox (`voice.speech_partial`).
   - Polite instant submit cues (*"please"*, *"thanks"*, *"thank you"*) and a **2.5s post-response follow-up listening window** (no wake word needed for follow-ups).
   - Voice prompts speak replies aloud via lazy-loaded **Kokoro-82M** (`am_puck`, auto-unloads after 5m idle to keep RAM low) with optional PipeWire media ducking and recovery after daemon restarts; typed drawer chats stay text-only.
-  - Sentence-aware TTS cleans Markdown and reads common LaTeX math and clock times naturally; inline and display LaTeX in chat renders as Unicode math without a WebEngine.
+  - Sentence-aware TTS strips Markdown (including heading `#` hashes), expands shortened weekday/month names (`Mon` → `Monday`, `Dec` → `December`), and reads common LaTeX math, units, and clock times naturally; inline and display LaTeX in chat renders as Unicode math without a WebEngine.
 
 ### 🖥️ Safe Desktop, Workspace & Gmail Automation (3-Tier Permission Model)
 

@@ -184,7 +184,7 @@ class GmailListArgs(BaseModel):
 
 
 class GmailListMessagesTool(BaseTool):
-    """Tier-0 read-only Gmail inbox listing tool (local-Ollama-only)."""
+    """Tier-0 read-only Gmail inbox listing tool (Google Gemini-only)."""
 
     name = "gmail_list_messages"
     description = (
@@ -232,7 +232,7 @@ class GmailSearchArgs(BaseModel):
 
 
 class GmailSearchTool(BaseTool):
-    """Tier-0 read-only Gmail search tool (local-Ollama-only)."""
+    """Tier-0 read-only Gmail search tool (Google Gemini-only)."""
 
     name = "gmail_search"
     description = (
@@ -282,7 +282,7 @@ class GmailReadArgs(BaseModel):
 
 
 class GmailReadMessageTool(BaseTool):
-    """Tier-0 read-only Gmail message reader using BODY.PEEK[] (local-Ollama-only)."""
+    """Tier-0 read-only Gmail message reader using BODY.PEEK[] (Google Gemini-only)."""
 
     name = "gmail_read_message"
     description = (
@@ -325,7 +325,7 @@ class GmailReadMessageTool(BaseTool):
 
 
 def is_gmail_tool(name: str) -> bool:
-    """Return True for any read-only Gmail tool that must remain strictly local-Ollama-only."""
+    """Return True for any read-only Gmail tool that must remain strictly Google Gemini-only."""
     return name.startswith("gmail_")
 
 

@@ -1,7 +1,7 @@
 import QtQuick
 import QtQuick.Layouts
 
-// 3-sample 'Hey Google'-style personal voice enrollment card inside ChampoDrawer.
+// 5-sample 'Hey Google'-style personal voice enrollment card inside ChampoDrawer.
 Rectangle {
     id: root
 
@@ -13,7 +13,7 @@ Rectangle {
     property int currentStep: 1
     property int enrolledCount: 0
     property int maxSamples: 5
-    property string statusHint: "Record 3–5 samples saying 'Hey Champo' (5 is best!)."
+    property string statusHint: "Record 5 samples saying 'Hey Champo' (activates at 3+)."
 
     visible: open
     implicitHeight: visible ? col.implicitHeight + (embedded ? 4 : 20) : 0
@@ -162,7 +162,7 @@ Rectangle {
                             if (ok) {
                                 root.enrolledCount = 0;
                                 root.currentStep = 1;
-                                root.statusHint = "Cleared. Record 3 samples of 'Hey Champo'.";
+                                root.statusHint = "Cleared. Record 5 samples of 'Hey Champo'.";
                             }
                         });
                     }

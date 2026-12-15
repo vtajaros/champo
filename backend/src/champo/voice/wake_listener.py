@@ -18,7 +18,7 @@ from typing import Any
 from champo.config import ChampoConfig
 from champo.voice.capture import pcm16_to_wav, resolve_internal_mic_source
 from champo.voice.vad import SileroVAD
-from champo.voice.voiceprint import VoiceprintMatcher
+from champo.voice.voiceprint import MAX_ENROLLMENT_SAMPLES, VoiceprintMatcher
 
 logger = logging.getLogger("champo.wake")
 
@@ -530,7 +530,7 @@ class WakeDaemon:
 
 
 async def run_enrollment_wizard(audio_target: str = "auto_internal") -> None:
-    """Interactive 3-sample 'Hey Google'-style CLI enrollment for 'Hey Champo'."""
+    """Interactive 5-sample 'Hey Google'-style CLI enrollment for 'Hey Champo'."""
     matcher = VoiceprintMatcher()
     target: str | None = None
     if audio_target == "auto_internal":
@@ -538,12 +538,13 @@ async def run_enrollment_wizard(audio_target: str = "auto_internal") -> None:
     elif audio_target != "default":
         target = audio_target
 
-    print("\nCHAMPO Voice Enrollment (3 samples of 'Hey Champo')")
+    total = MAX_ENROLLMENT_SAMPLES
+    print(f"\nCHAMPO Voice Enrollment ({total} samples of 'Hey Champo')")
     print(f"Microphone: {target or 'system default'}\n")
-    for idx in range(1, 4):
+    for idx in range(1, total + 1):
         await asyncio.to_thread(
             input,
-            f"Press Enter, then say 'Hey Champo' ({idx}/3)... ",
+            f"Press Enter, then say 'Hey Champo' ({idx}/{total})... ",
         )
         cmd = ["pw-record"]
         if target:
@@ -575,7 +576,7 @@ async def run_enrollment_wizard(audio_target: str = "auto_internal") -> None:
                     await asyncio.wait_for(proc.wait(), timeout=1.0)
         wav = pcm16_to_wav(bytes(buf), sample_rate=SAMPLE_RATE, channels=1)
         st = matcher.save_sample(idx, wav)
-        print(f"  Saved sample {idx}/3 (enrolled={st['enrolled_count']}/3)")
+        print(f"  Saved sample {idx}/{total} (enrolled={st['enrolled_count']}/{total})")
 
     print("\nEnrollment complete! Personal 'Hey Champo' voiceprint is now active.")
 
@@ -589,7 +590,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--socket", type=Path, default=None)
     parser.add_argument("--phrase", action="append", default=None)
     parser.add_argument("--vad-threshold", type=float, default=0.015)
-    parser.add_argument("--enroll", action="store_true", help="Record 3 samples of 'Hey Champo'")
+    parser.add_argument("--enroll", action="store_true", help=f"Record {MAX_ENROLLMENT_SAMPLES} samples of 'Hey Champo'")
     args = parser.parse_args(argv)
 
     cfg = ChampoConfig.load()

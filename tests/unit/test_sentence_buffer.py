@@ -103,3 +103,41 @@ def test_strip_markdown_expands_temperatures_units_and_math_symbols() -> None:
         strip_markdown_for_speech("58 ÷ (55 × √34) ≈ 0.181")
         == "58 divided by (55 times square root of 34) approximately 0.181"
     )
+
+
+def test_strip_markdown_removes_heading_hashes_everywhere() -> None:
+    assert strip_markdown_for_speech("### Recent Emails Overview") == "Recent Emails Overview"
+    assert strip_markdown_for_speech("- ### Recent Emails Overview") == "Recent Emails Overview"
+    assert strip_markdown_for_speech("> ### Recent Emails") == "Recent Emails"
+    assert strip_markdown_for_speech("Summary.### Next Section") == "Summary. Next Section"
+    assert strip_markdown_for_speech("###Recent") == "Recent"
+
+
+def test_strip_markdown_expands_shortened_days_and_months() -> None:
+    assert strip_markdown_for_speech("Mon, Dec 15") == "Monday, December 15"
+    assert (
+        strip_markdown_for_speech("Mon–Fri, Jan to Sept")
+        == "Monday–Friday, January to September"
+    )
+    assert (
+        strip_markdown_for_speech("Tue, Wed, Thu, Fri, Sat, Sun")
+        == "Tuesday, Wednesday, Thursday, Friday, Saturday, Sunday"
+    )
+    assert (
+        strip_markdown_for_speech("Feb, Mar, Apr, Jun, Jul, Aug, Oct, Nov")
+        == "February, March, April, June, July, August, October, November"
+    )
+    assert strip_markdown_for_speech("Tues and Thurs") == "Tuesday and Thursday"
+    # Should not alter lowercase words or SAT acronym
+    assert strip_markdown_for_speech("The cat sat in the sun.") == "The cat sat in the sun."
+    assert strip_markdown_for_speech("Studying for the SAT exam.") == "Studying for the SAT exam."
+
+
+def test_sentence_buffer_keeps_day_month_abbreviations_together() -> None:
+    buf = SentenceBuffer()
+    out = buf.push("Meeting on Mon. Dec. 15 at 09:00. See you then!")
+    out.extend(buf.flush())
+    assert out == [
+        "Meeting on Monday December 15 at 9 AM.",
+        "See you then!",
+    ]

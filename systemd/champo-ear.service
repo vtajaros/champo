@@ -1,7 +1,7 @@
 [Unit]
 Description=CHAMPO Always-On 'Hey Champo' Native Rust Wake Listener (champo-ear)
 PartOf=graphical-session.target
-After=champo.service pipewire.service
+After=graphical-session.target champo.service pipewire.service
 
 [Service]
 Type=simple

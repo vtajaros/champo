@@ -8,7 +8,7 @@ _FENCED_CODE_RE = re.compile(r"```[\s\S]*?```")
 _IMAGE_RE = re.compile(r"!\[([^\]]*)\]\([^)]*\)")
 _LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]*\)")
 _INLINE_CODE_RE = re.compile(r"`([^`]+)`")
-_HEADING_RE = re.compile(r"(?m)^\s*#{1,6}\s+")
+_HEADING_RE = re.compile(r"(?m)^\s*#{1,6}(?:\s+|$)")
 _BOLD_ITALIC_STAR_RE = re.compile(r"\*{1,3}([^*\n]+?)\*{1,3}")
 _BOLD_ITALIC_UNDER_RE = re.compile(r"(?<!\w)_{1,3}([^_\n]+?)_{1,3}(?!\w)")
 _WHITESPACE_RE = re.compile(r"\s+")
@@ -36,6 +36,28 @@ _ABBREVIATIONS: frozenset[str] = frozenset(
         "inc.",
         "ltd.",
         "approx.",
+        "mon.",
+        "tue.",
+        "tues.",
+        "wed.",
+        "thu.",
+        "thur.",
+        "thurs.",
+        "fri.",
+        "sat.",
+        "sun.",
+        "jan.",
+        "feb.",
+        "mar.",
+        "apr.",
+        "jun.",
+        "jul.",
+        "aug.",
+        "sep.",
+        "sept.",
+        "oct.",
+        "nov.",
+        "dec.",
     }
 )
 
@@ -165,19 +187,89 @@ def _normalize_units_and_symbols_for_speech(text: str) -> str:
     return s
 
 
+_DATE_ABBR_MAP: dict[str, str] = {
+    "Mon": "Monday",
+    "MON": "Monday",
+    "Tue": "Tuesday",
+    "Tues": "Tuesday",
+    "TUE": "Tuesday",
+    "TUES": "Tuesday",
+    "Wed": "Wednesday",
+    "WED": "Wednesday",
+    "Thu": "Thursday",
+    "Thur": "Thursday",
+    "Thurs": "Thursday",
+    "THU": "Thursday",
+    "THUR": "Thursday",
+    "THURS": "Thursday",
+    "Fri": "Friday",
+    "FRI": "Friday",
+    "Sat": "Saturday",
+    "Sun": "Sunday",
+    "Jan": "January",
+    "JAN": "January",
+    "Feb": "February",
+    "FEB": "February",
+    "Mar": "March",
+    "MAR": "March",
+    "Apr": "April",
+    "APR": "April",
+    "Jun": "June",
+    "JUN": "June",
+    "Jul": "July",
+    "JUL": "July",
+    "Aug": "August",
+    "AUG": "August",
+    "Sep": "September",
+    "Sept": "September",
+    "SEP": "September",
+    "SEPT": "September",
+    "Oct": "October",
+    "OCT": "October",
+    "Nov": "November",
+    "NOV": "November",
+    "Dec": "December",
+    "DEC": "December",
+}
+_DATE_ABBR_RE = re.compile(
+    r"\b("
+    + "|".join(sorted(_DATE_ABBR_MAP, key=len, reverse=True))
+    + r")\b(\.?)(?=\s|$|[,;:!?\-–—/)\]])"
+)
+
+
+def _normalize_dates_for_speech(text: str) -> str:
+    """Expand shortened weekday and month names (e.g. Mon -> Monday, Dec -> December)."""
+
+    def _replace(match: re.Match[str]) -> str:
+        word = _DATE_ABBR_MAP[match.group(1)]
+        dot = match.group(2)
+        if dot:
+            # Keep sentence-ending period at end of string, drop mid-sentence abbreviation dot.
+            tail = text[match.end() :]
+            if not tail.strip():
+                return f"{word}."
+        return word
+
+    return _DATE_ABBR_RE.sub(_replace, text)
+
+
 def strip_markdown_for_speech(text: str) -> str:
     """Strip markdown syntax so TTS reads natural prose."""
     cleaned = _FENCED_CODE_RE.sub(" code snippet ", text)
     cleaned = _normalize_latex_for_speech(cleaned)
     cleaned = _normalize_times_for_speech(cleaned)
     cleaned = _normalize_units_and_symbols_for_speech(cleaned)
+    cleaned = _normalize_dates_for_speech(cleaned)
     cleaned = _IMAGE_RE.sub(r"\1", cleaned)
     cleaned = _LINK_RE.sub(r"\1", cleaned)
     cleaned = re.sub(r"(?m)^\s*\|?(?:\s*:?-+:?\s*\|)+\s*$", " ", cleaned)
     cleaned = cleaned.replace("|", ", ")
     cleaned = _INLINE_CODE_RE.sub(r"\1", cleaned)
-    cleaned = _HEADING_RE.sub("", cleaned)
+    cleaned = re.sub(r"(?m)^\s*>\s*", "", cleaned)
     cleaned = re.sub(r"(?m)^\s*[-*•◦]\s+", "", cleaned)
+    cleaned = _HEADING_RE.sub("", cleaned)
+    cleaned = re.sub(r"#{2,}\s*", " ", cleaned)
     # Apply emphasis stripping twice to handle nested formatting like **_text_**.
     for _ in range(2):
         cleaned = _BOLD_ITALIC_STAR_RE.sub(r"\1", cleaned)
