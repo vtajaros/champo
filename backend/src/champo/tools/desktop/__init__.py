@@ -14,6 +14,7 @@ from champo.tools.desktop.desktop_context_tools import (
     GetCalendarEventsArgs,
     GetCalendarEventsTool,
 )
+from champo.tools.desktop.gmail_tools import register_gmail_tools
 from champo.tools.desktop.hyprland_tools import (
     CloseWindowArgs,
     CloseWindowTool,
@@ -59,6 +60,13 @@ from champo.tools.desktop.tether_tools import (
     TetherStatusTool,
 )
 from champo.tools.desktop.weather_tools import GetWeatherArgs, GetWeatherTool
+from champo.tools.desktop.workspace_tools import (
+    FetchUrlTool,
+    ListDirectoryTool,
+    ReadFileTool,
+    RunShellCommandTool,
+    WriteFileTool,
+)
 from champo.tools.registry import ToolRegistry
 
 
@@ -86,6 +94,12 @@ def register_desktop_tools(registry: ToolRegistry) -> None:
     registry.register(GetWeatherTool())
     registry.register(GetCalendarEventsTool())
     registry.register(GetAIUsageTool())
+    registry.register(ListDirectoryTool())
+    registry.register(ReadFileTool())
+    registry.register(WriteFileTool())
+    registry.register(RunShellCommandTool())
+    registry.register(FetchUrlTool())
+    register_gmail_tools(registry)
 
 
 __all__ = [

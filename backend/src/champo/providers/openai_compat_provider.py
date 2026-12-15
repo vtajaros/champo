@@ -183,7 +183,7 @@ class OpenAICompatibleProvider(BaseAIProvider):
             if msg.role is Role.SYSTEM:
                 payload.append({"role": "system", "content": msg.content})
             elif msg.role is Role.USER:
-                payload.append({"role": "user", "content": msg.content})
+                payload.append({"role": "user", "content": msg.rendered_user_text()})
             elif msg.role is Role.ASSISTANT:
                 entry: dict[str, Any] = {
                     "role": "assistant",

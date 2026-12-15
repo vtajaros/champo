@@ -32,9 +32,16 @@ from champo.core.models import (
     Usage,
 )
 from champo.providers.manager import ProviderManager
-from champo.providers.router import RouteDecision
+from champo.providers.router import RouteDecision, is_email_privacy_prompt
 from champo.storage.session import SessionStore
 from champo.tools.base import ConfirmationRequest, ToolStatusUpdate
+from champo.tools.desktop.gmail_tools import (
+    GmailListArgs,
+    GmailListMessagesTool,
+    GmailSearchArgs,
+    GmailSearchTool,
+    is_gmail_tool,
+)
 from champo.tools.registry import ConfirmationGate, ToolRegistry
 from champo.voice.base import STTMode, TranscriptResult
 from champo.voice.manager import VoiceController
@@ -46,20 +53,29 @@ DEFAULT_SYSTEM_PROMPT: str = (
     "with a light touch of charm—never verbose, preachy, or theatrical. Treat casual "
     "adult conversation, slang, Taglish, playful hypotheticals, and everyday profanity "
     "completely normally; never refuse or scold benign questions just because the user "
-    "swears. You live in a narrow desktop side-drawer. Format replies for fast "
-    "scannability like ChatGPT/Gemini: avoid walls of prose—whenever presenting "
-    "weather, forecasts, calendars, AI usage quotas, stats, steps, or multi-point "
-    "answers, use a short **bold title** and concise bullet points with **bold labels** "
-    "(e.g. `- **Now:** 27.4°C, Clear (feels like 30.8°C)`) separated by clean spacing. "
-    "Avoid wide Markdown tables; keep casual 1-line banter natural. When "
-    "the user tells you their name, nickname, or any personal preference to remember, "
-    "immediately save it with `set_preference` so it persists across sessions. Answer "
-    "general knowledge, trivia, and casual questions directly from your own knowledge "
-    "WITHOUT calling any tools. Only call search/file/memory tools (`web_search`, "
-    "`search_notes`, `find_files`, `search_text`, `search_memory`) when the user "
-    "explicitly asks about their local files, notes, past chats, or to open a webpage "
-    "in Firefox. Use available tools when requested, respect permission boundaries, and "
-    "clearly report when an action is denied or unavailable."
+    "swears. Keep casual 1-line banter natural and brief. For technical explanations, "
+    "comparisons, stats, forecasts, steps, or multi-part answers, structure replies for "
+    "fast scannability: use short `###` section headings, concise bullet points with "
+    "**bold labels** (e.g. `- **Now:** 27.4°C, Clear`), compact Markdown tables (2–4 "
+    "columns) when comparing structured items, and `>` blockquotes for key takeaways or "
+    "warnings. When the user tells you their name, nickname, or any personal preference "
+    "to remember, immediately save it with `set_preference` so it persists across "
+    "sessions. Answer general knowledge, trivia, and casual questions directly from your "
+    "own knowledge WITHOUT calling any tools. NEVER launch apps (`launch_app`) unless "
+    "the user explicitly asks. To check live web data or alternate sources (e.g. "
+    "weather APIs like wttr.in or met.no) and display results inside Champo, use "
+    "`fetch_url` silently instead of running shell scripts. If `fetch_url` is blocked "
+    "by bot protection (e.g. HTTP 403 on AccuWeather), you may call `web_search` with "
+    "a clear `summary` so the user gets a 1-click Yes/No confirmation card to open "
+    "that page in Firefox—and if they reply 'yes' or 'proceed', open it with "
+    "`web_search`. Only call local file/memory tools "
+    "(`search_notes`, `find_files`, `search_text`, `search_memory`) when the user "
+    "asks about their local files, notes, or past chats. When the user asks you to "
+    "work on files, scripts, media, or terminal tasks in a folder (e.g. combining "
+    "videos with ffmpeg, writing a Python script, running shell commands), inspect the "
+    "folder first with `list_directory` / `read_file`, then use `write_file` or "
+    "`run_shell_command` — ALWAYS filling in a clear, plain-English `summary` so the "
+    "user knows exactly what the command or script does before approving."
 )
 
 _HISTORY_PAGE_SIZE = 500
@@ -536,15 +552,30 @@ class Orchestrator:
         model: str | None = None,
         speak_reply: bool = False,
         force_auto: bool = False,
+        attachments: list[dict[str, Any]] | None = None,
+        working_dir: str | None = None,
     ) -> tuple[str, str]:
         """Validate and launch a non-blocking turn task, returning (turn_id, session_id)."""
         cleaned_text = text.strip()
-        if not cleaned_text:
+        normalized_attachments: list[dict[str, Any]] = [
+            dict(att) for att in (attachments or []) if isinstance(att, dict)
+        ]
+        image_attachments = [
+            att for att in normalized_attachments if att.get("type") == "image"
+        ]
+        if len(image_attachments) > 1:
+            raise ChampoError(
+                code=ErrorCode.INVALID_REQUEST,
+                message="At most 1 image attachment is allowed per message.",
+                recoverable=True,
+            )
+        if not cleaned_text and not normalized_attachments:
             raise ChampoError(
                 code=ErrorCode.INVALID_REQUEST,
                 message="Message text must not be empty.",
                 recoverable=True,
             )
+        has_image_attachments = len(image_attachments) > 0
         if self.is_busy:
             raise ChampoError(
                 code=ErrorCode.BUSY,
@@ -603,9 +634,15 @@ class Orchestrator:
         recent_msgs, _ = await self._session_store.list_messages(session.id, limit=4)
         recent_chat = [m for m in recent_msgs if m.role in (Role.USER, Role.ASSISTANT)][-2:]
         previous_turn_had_code = any("```" in m.content for m in recent_chat)
+        prior_used_gmail = any(
+            is_gmail_tool(tc.name) for m in recent_msgs for tc in m.tool_calls
+        )
+        force_local_only = is_email_privacy_prompt(cleaned_text) or prior_used_gmail
 
         route = await self._provider_manager.decide_route(
             cleaned_text,
+            has_attachments=has_image_attachments,
+            force_local_only=force_local_only,
             provider_override=effective_provider_override,
             model_override=model,
             force_auto=force_auto,
@@ -621,11 +658,17 @@ class Orchestrator:
             partial_text="",
             last_seq=0,
         )
+        cleaned_working_dir = working_dir.strip() if isinstance(working_dir, str) else None
+        if cleaned_working_dir == "":
+            cleaned_working_dir = None
+
         self._active_task = asyncio.create_task(
             self._run_turn(
                 turn_id=turn_id,
                 session=session,
                 user_text=cleaned_text,
+                attachments=normalized_attachments,
+                working_dir=cleaned_working_dir,
                 route=route,
                 explicit_provider_override=provider,
                 speak_reply=speak_reply,
@@ -1187,6 +1230,42 @@ class Orchestrator:
             )
         return True
 
+    async def rename_session(self, session_id: str, title: str) -> bool:
+        """Rename a persisted session by ID."""
+        rename_fn = getattr(self._session_store, "rename_session", None)
+        if not callable(rename_fn):
+            raise ChampoError(
+                code=ErrorCode.NOT_FOUND,
+                message="Session renaming is not supported by the current store.",
+                recoverable=True,
+            )
+        updated: bool = await rename_fn(session_id, title)
+        if not updated:
+            raise ChampoError(
+                code=ErrorCode.NOT_FOUND,
+                message=f"Session not found: '{session_id}'.",
+                recoverable=True,
+            )
+        return True
+
+    async def pin_session(self, session_id: str, pinned: bool) -> bool:
+        """Pin or unpin a persisted session by ID."""
+        pin_fn = getattr(self._session_store, "pin_session", None)
+        if not callable(pin_fn):
+            raise ChampoError(
+                code=ErrorCode.NOT_FOUND,
+                message="Session pinning is not supported by the current store.",
+                recoverable=True,
+            )
+        updated: bool = await pin_fn(session_id, pinned)
+        if not updated:
+            raise ChampoError(
+                code=ErrorCode.NOT_FOUND,
+                message=f"Session not found: '{session_id}'.",
+                recoverable=True,
+            )
+        return True
+
     async def _effective_system_prompt(self, user_text: str = "") -> str:
         """Build the per-turn system prompt with saved preferences and live desktop context."""
         from champo.tools.desktop.desktop_context_tools import build_desktop_context_block
@@ -1414,6 +1493,8 @@ class Orchestrator:
         turn_id: str,
         session: Session,
         user_text: str,
+        attachments: list[dict[str, Any]] | None = None,
+        working_dir: str | None = None,
         route: RouteDecision,
         explicit_provider_override: str | None,
         speak_reply: bool = False,
@@ -1474,6 +1555,13 @@ class Orchestrator:
             ):
                 context_isolated = True
 
+            prior_has_gmail = any(
+                is_gmail_tool(tc.name) for m in prior_messages for tc in m.tool_calls
+            )
+            # Never leak Gmail messages to third-party providers (Groq, OpenRouter, Nvidia, etc.).
+            if prior_has_gmail and route.provider_id != "gemini":
+                context_isolated = True
+
             user_msg = Message(
                 id=f"msg_{uuid.uuid4().hex[:12]}",
                 session_id=session.id,
@@ -1482,14 +1570,96 @@ class Orchestrator:
                 provider=None,
                 model=None,
                 created_at_ms=self._now_ms(),
+                attachments=list(attachments or []),
             )
             user_msg = await self._session_store.append_message(session.id, user_msg)
 
+            # Fast path: direct IMAP inbox check (0 LLM tokens, 0 Ollama RAM).
+            norm_q = user_text.strip().lower().rstrip(".!?")
+            if norm_q in {
+                "check my emails",
+                "check my email",
+                "check my recent emails",
+                "check my unread emails",
+                "show my emails",
+                "show my inbox",
+                "check my inbox",
+                "list my emails",
+                "list my unread emails",
+                "emails",
+                "inbox",
+            }:
+                unread_only = "unread" in norm_q
+                gmail_res = await GmailListMessagesTool().execute(
+                    GmailListArgs(mailbox="INBOX", limit=10, unread_only=unread_only)
+                )
+                reply_msg = Message(
+                    id=f"msg_{uuid.uuid4().hex[:12]}",
+                    session_id=session.id,
+                    role=Role.ASSISTANT,
+                    content=gmail_res.content,
+                    provider="local",
+                    model="gmail-imap",
+                    created_at_ms=self._now_ms(),
+                )
+                reply_msg = await self._session_store.append_message(session.id, reply_msg)
+                await self._emit_turn_done(
+                    turn_id=turn_id,
+                    session_id=session.id,
+                    cancelled=False,
+                    message=reply_msg,
+                    provider="local",
+                    model="gmail-imap",
+                    fallback_used=False,
+                    context_isolated=context_isolated,
+                    usage=Usage(),
+                )
+                await self._fsm.transition(
+                    AssistantState.IDLE,
+                    turn_id=turn_id,
+                    reason="direct_gmail_list",
+                )
+                return
+
+            # Fast pre-fetch for email summary requests (1s IMAP fetch -> 1 fast Gemini pass).
+            prefetched_email_context = ""
+            if route.reason == "privacy_google_only" and any(
+                kw in norm_q
+                for kw in ("summarize", "summary", "recap", "past ", "last ", "today", "yesterday")
+            ):
+                import re as _re
+
+                m_days = _re.search(r"(\d+)\s*day", norm_q)
+                if m_days:
+                    gm_query = f"newer_than:{m_days.group(1)}d"
+                elif "yesterday" in norm_q:
+                    gm_query = "newer_than:2d"
+                elif "week" in norm_q:
+                    gm_query = "newer_than:7d"
+                elif "today" in norm_q:
+                    gm_query = "newer_than:1d"
+                else:
+                    gm_query = "newer_than:7d"
+                search_res = await GmailSearchTool().execute(
+                    GmailSearchArgs(query=gm_query, mailbox="INBOX", limit=15)
+                )
+                if search_res.ok:
+                    prefetched_email_context = search_res.content
+
             turn_messages: list[Message] = [user_msg]
             full_history: list[Message] = [*prior_messages, user_msg]
-            tools = self._tool_registry.list_definitions(
+            all_tools = self._tool_registry.list_definitions(
                 include_dev=self._config.enable_dev_tools
             )
+            # Hard privacy boundary: only expose gmail_* tools to Google Gemini.
+            if prefetched_email_context:
+                tools = []
+            elif route.reason == "privacy_google_only":
+                tools = [t for t in all_tools if is_gmail_tool(t.name)]
+            elif route.provider_id == "gemini":
+                tools = all_tools
+            else:
+                tools = [t for t in all_tools if not is_gmail_tool(t.name)]
 
             chunk_seq = 0
             tool_rounds_executed = 0
@@ -1504,6 +1674,24 @@ class Orchestrator:
                 round_provider_metadata: dict[str, Any] = {}
                 fallback_error_emitted = False
                 effective_system_prompt = await self._effective_system_prompt(user_msg.content)
+                if prefetched_email_context:
+                    effective_system_prompt = (
+                        f"{effective_system_prompt}\n\n"
+                        "[Pre-fetched Gmail Results (Local Read-Only)]\n"
+                        f"{prefetched_email_context}\n\n"
+                        "Summarize these emails concisely for the user using clean bullet points. "
+                        "Do not output internal reasoning or thinking steps."
+                    )
+                if working_dir:
+                    effective_system_prompt = (
+                        f"{effective_system_prompt}\n\n"
+                        "[Active Working Directory]\n"
+                        f"The user has set the active working folder to: {working_dir}\n"
+                        "When the user refers to 'this folder', 'here', 'in this location', or "
+                        "relative filenames, pass this path as `working_dir` / `directory` / "
+                        "`path` to `list_directory`, `read_file`, `write_file`, and "
+                        "`run_shell_command`."
+                    )
 
                 async for envelope in self._provider_manager.stream_with_fallback(
                     messages=request_messages,

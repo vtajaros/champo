@@ -344,6 +344,9 @@ Item {
                 if (finalTtftMs > 0) {
                     enriched.ttft_ms = finalTtftMs;
                 }
+                if (root.activeTools && root.activeTools.length > 0) {
+                    enriched.tool_runs = root.activeTools.slice(0);
+                }
                 var next = root.messages.slice(0);
                 next.push(enriched);
                 root.messages = next;
@@ -591,22 +594,38 @@ Item {
         return send("snapshot.get", {}, callback);
     }
 
-    function sendChat(text, speakReplyOrCb, maybeCb) {
+    function sendChat(text, speakReplyOrCb, maybeCb, maybeAttachments, maybeWorkingDir) {
         var speakReply = false;
         var callback = null;
+        var attachments = [];
+        var workingDir = "";
         if (typeof speakReplyOrCb === "function") {
             callback = speakReplyOrCb;
+        } else if (Array.isArray(speakReplyOrCb)) {
+            attachments = speakReplyOrCb;
+            if (typeof maybeCb === "function") callback = maybeCb;
+            else if (typeof maybeCb === "string") workingDir = maybeCb;
         } else {
             speakReply = Boolean(speakReplyOrCb);
-            callback = maybeCb || null;
+            if (Array.isArray(maybeCb)) {
+                attachments = maybeCb;
+                if (typeof maybeAttachments === "string") workingDir = maybeAttachments;
+                else if (typeof maybeAttachments === "function") callback = maybeAttachments;
+                if (typeof maybeWorkingDir === "string") workingDir = maybeWorkingDir;
+                else if (typeof maybeWorkingDir === "function") callback = maybeWorkingDir;
+            } else {
+                callback = maybeCb || null;
+                if (Array.isArray(maybeAttachments)) attachments = maybeAttachments;
+                if (typeof maybeWorkingDir === "string") workingDir = maybeWorkingDir;
+            }
         }
         var trimmed = String(text || "").trim();
-        if (!trimmed) return "";
+        if (!trimmed && attachments.length === 0) return "";
         root.lastError = "";
         root._pendingTurnError = "";
         // Optimistically display user message immediately; authoritative snapshot/turn follows
         var next = root.messages.slice(0);
-        next.push({
+        var optimisticMsg = {
             id: "local-" + Date.now(),
             seq: 0,
             role: "user",
@@ -614,10 +633,22 @@ Item {
             provider: null,
             model: null,
             created_at_ms: Date.now()
-        });
+        };
+        if (attachments.length > 0) {
+            optimisticMsg.attachments = attachments.slice(0);
+        }
+        next.push(optimisticMsg);
         root.messages = next;
         root._startTurnTimer();
-        return send("chat.send", { text: trimmed, speak_reply: speakReply }, function(ok, data, err, errCode) {
+        var reqPayload = { text: trimmed, speak_reply: speakReply };
+        if (attachments.length > 0) {
+            reqPayload.attachments = attachments;
+        }
+        var cleanDir = String(workingDir || "").trim();
+        if (cleanDir.length > 0) {
+            reqPayload.working_dir = cleanDir;
+        }
+        return send("chat.send", reqPayload, function(ok, data, err, errCode) {
             if (!ok) {
                 // Resync from daemon on rejection (e.g. BUSY)
                 requestSnapshot();
@@ -750,7 +781,21 @@ Item {
 
     function deleteSession(sessionId, callback) {
         return send("session.delete", { session_id: String(sessionId || "") }, function(ok, data, err, errCode) {
-            if (ok) fetchSessions();
+            if (ok) fetchSessions(60);
+            if (callback) callback(ok, data, err, errCode);
+        });
+    }
+
+    function renameSession(sessionId, title, callback) {
+        return send("session.rename", { session_id: String(sessionId || ""), title: String(title || "") }, function(ok, data, err, errCode) {
+            if (ok) fetchSessions(60);
+            if (callback) callback(ok, data, err, errCode);
+        });
+    }
+
+    function pinSession(sessionId, pinned, callback) {
+        return send("session.pin", { session_id: String(sessionId || ""), pinned: Boolean(pinned) }, function(ok, data, err, errCode) {
+            if (ok) fetchSessions(60);
             if (callback) callback(ok, data, err, errCode);
         });
     }

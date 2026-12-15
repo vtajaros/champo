@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import shlex
 from pathlib import Path
 from typing import Literal
@@ -78,6 +79,38 @@ async def _switch_hypr_workspace(runner: CommandRunner, workspace: int) -> None:
             None,
             DEFAULT_TIMEOUT_SEC,
         )
+
+
+async def _focus_existing_firefox(runner: CommandRunner) -> int | None:
+    """If a Firefox window is already open on Hyprland, switch to its workspace and focus it."""
+    res = await runner(("hyprctl", "clients", "-j"), None, DEFAULT_TIMEOUT_SEC)
+    if res.returncode != 0 or not res.stdout.strip():
+        return None
+    try:
+        clients = json.loads(res.stdout)
+    except ValueError:
+        return None
+    if not isinstance(clients, list):
+        return None
+    for client in clients:
+        if not isinstance(client, dict):
+            continue
+        cls_name = str(client.get("class") or client.get("initialClass") or "").lower()
+        if "firefox" not in cls_name:
+            continue
+        ws_obj = client.get("workspace")
+        ws_id = ws_obj.get("id") if isinstance(ws_obj, dict) else None
+        addr = str(client.get("address") or "").strip()
+        if isinstance(ws_id, int) and ws_id > 0:
+            await _switch_hypr_workspace(runner, ws_id)
+        if addr:
+            await runner(
+                ("hyprctl", "dispatch", "focuswindow", f"address:{addr}"),
+                None,
+                DEFAULT_TIMEOUT_SEC,
+            )
+        return ws_id if isinstance(ws_id, int) and ws_id > 0 else None
+    return None
 
 
 async def _hypr_exec_detached(runner: CommandRunner, cmd: str) -> tuple[bool, str]:
@@ -252,6 +285,13 @@ class WebSearchArgs(BaseModel):
         le=99,
         description="Optional Hyprland workspace number to open the Firefox window on.",
     )
+    summary: str = Field(
+        default="",
+        description=(
+            "Short plain-English reason for opening this Firefox tab "
+            "(e.g. 'Open AccuWeather in Firefox because automated fetch was blocked')."
+        ),
+    )
 
     @field_validator("url")
     @classmethod
@@ -288,7 +328,7 @@ class WebSearchTool(BaseTool):
         "up general knowledge, trivia, or facts you can answer directly. Pass 'workspace' "
         "(1..99) to open on a specific Hyprland workspace."
     )
-    tier = PermissionTier.REVERSIBLE
+    tier = PermissionTier.DESTRUCTIVE
     args_model = WebSearchArgs
     required_binaries = ("firefox",)
 
@@ -304,6 +344,7 @@ class WebSearchTool(BaseTool):
             encoded = quote_plus(parsed.query)
             target_url = _SEARCH_URLS[parsed.engine].format(query=encoded)
 
+        focused_ws: int | None = parsed.workspace
         try:
             if parsed.workspace is not None:
                 await _switch_hypr_workspace(self._runner, parsed.workspace)
@@ -337,6 +378,7 @@ class WebSearchTool(BaseTool):
                             ok=False,
                             content=f"Failed to open browser tab: {err}",
                         )
+                focused_ws = await _focus_existing_firefox(self._runner)
         except TimeoutError:
             return ToolResult(
                 call_id="",
@@ -345,10 +387,10 @@ class WebSearchTool(BaseTool):
                 content="Timed out opening Firefox tab.",
             )
 
-        ws_msg = f" on workspace {parsed.workspace}" if parsed.workspace is not None else ""
+        ws_msg = f" on workspace {focused_ws}" if focused_ws is not None else ""
         meta: dict[str, object] = {"url": target_url}
-        if parsed.workspace is not None:
-            meta["workspace"] = parsed.workspace
+        if focused_ws is not None:
+            meta["workspace"] = focused_ws
         return ToolResult(
             call_id="",
             name=self.name,

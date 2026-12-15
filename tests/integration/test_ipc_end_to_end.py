@@ -620,7 +620,6 @@ async def test_build_runtime_wires_daemon_components_and_event_sink(tmp_path: Pa
             "openrouter",
             "nvidia",
             "cloudflare",
-            "ollama",
         }
         tool_names = {t.name for t in orchestrator.tool_registry.list_definitions(include_dev=True)}
         assert {"get_current_time", "get_system_summary", "dry_run_admin_action"} <= tool_names

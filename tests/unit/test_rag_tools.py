@@ -181,13 +181,10 @@ def test_build_runtime_wires_ollama_and_rag_tools(tmp_path: Path) -> None:
         db_path=tmp_path / "champo.db",
         knowledge_db_path=tmp_path / "knowledge.db",
         knowledge_dirs=[tmp_path],
-        default_provider="ollama",
-        default_ollama_model="llama3.2:3b",
     )
     orchestrator, _, provider_manager = build_runtime(cfg)
-    assert "ollama" in provider_manager.providers
-    assert provider_manager.active_provider == "ollama"
-    assert provider_manager.active_model == "llama3.2:3b"
+    assert "ollama" not in provider_manager.providers
+    assert "gemini" in provider_manager.providers
     assert orchestrator.tool_registry.get("search_notes") is not None
     assert orchestrator.tool_registry.get("read_note") is not None
 

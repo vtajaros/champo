@@ -1,21 +1,296 @@
 import QtQuick
 import QtQuick.Layouts
+import Quickshell
+import Quickshell.Io
 
-// Full Champo assistant view — reusable in both ChampoDrawer.qml and standalone frontend/shell.qml.
-ColumnLayout {
+// Full Champo assistant view — reusable in ChampoDrawer.qml (compact),
+// ChampoWindow.qml (detached Antigravity-style sidebar + centered column), and standalone shell.qml.
+Item {
     id: root
 
     required property var client
     property var theme: defaultTheme
     property bool canDetach: false
     property bool detached: false
+    property bool followSystemTheme: false
 
     signal closeRequested()
     signal detachToggled()
+    signal followSystemThemeToggled()
 
     ChampoThemeDefaults { id: defaultTheme }
 
-    spacing: 10
+    // Detached sidebar state (auto-collapses when narrow < 780px)
+    property bool sidebarUserCollapsed: false
+    property bool sidebarForceOpenNarrow: false
+    readonly property bool isNarrowDetached: root.detached && root.width > 0 && root.width < 780
+    readonly property bool effectiveSidebarOpen: root.detached && (
+        isNarrowDetached ? sidebarForceOpenNarrow : !sidebarUserCollapsed
+    )
+
+    function toggleSidebar() {
+        if (root.isNarrowDetached) {
+            root.sidebarForceOpenNarrow = !root.sidebarForceOpenNarrow;
+        } else {
+            root.sidebarUserCollapsed = !root.sidebarUserCollapsed;
+        }
+    }
+
+    // Active working directory (Antigravity-style folder context bar above composer)
+    property string activeWorkingDir: ""
+    readonly property string activeWorkingDirLabel: {
+        var p = String(activeWorkingDir || "").replace(/\/+$/, "");
+        if (!p) return "";
+        var idx = p.lastIndexOf("/");
+        return idx !== -1 && idx + 1 < p.length ? p.slice(idx + 1) : p;
+    }
+
+    function handleEscapeKey() {
+        if (pastedModal.open) {
+            pastedModal.close();
+            promptInput.forceActiveFocus();
+            return;
+        }
+        if (root.settingsOpen) {
+            root.settingsOpen = false;
+            promptInput.forceActiveFocus();
+            return;
+        }
+        if (root.modelPickerOpen) {
+            root.modelPickerOpen = false;
+            promptInput.text = "";
+            promptInput.forceActiveFocus();
+            return;
+        }
+        if (sessionHistory.open) {
+            sessionHistory.open = false;
+            promptInput.forceActiveFocus();
+            return;
+        }
+        if (client.listening) {
+            client.cancelTurn();
+            return;
+        }
+        // In detached mode, behave like a normal tiled Hyprland window (don't close on Esc).
+        if (!root.detached) {
+            root.closeRequested();
+        }
+    }
+
+    Keys.onEscapePressed: function(event) {
+        event.accepted = true;
+        root.handleEscapeKey();
+    }
+
+    function displayStateLabel() {
+        if (!client.connected) return "offline";
+        var s = String(client.state || "IDLE").toUpperCase();
+        if (s === "PROCESSING" || s === "EXECUTING") return "cooking";
+        return s.toLowerCase();
+    }
+
+    function resetTransientPanels() {
+        root.settingsOpen = false;
+        sessionHistory.open = false;
+        root.modelPickerOpen = false;
+        pastedModal.open = false;
+    }
+
+    function openFolderPicker() {
+        if (folderPickerProc.running) return;
+        var startDir = root.activeWorkingDir.length > 0 ? root.activeWorkingDir : Quickshell.env("HOME");
+        folderPickerProc.command = [
+            "sh",
+            "-c",
+            "picked=$(zenity --file-selection --directory --title='Select working folder for Champo' "
+            + "--filename=\"$1/\" 2>/dev/null); [ -n \"$picked\" ] && [ -d \"$picked\" ] && printf '%s' \"$picked\"",
+            "_",
+            String(startDir || "")
+        ];
+        folderPickerProc.running = true;
+    }
+
+    Process {
+        id: folderPickerProc
+        running: false
+        stdout: StdioCollector {
+            waitForEnd: true
+            onStreamFinished: {
+                var dir = String(this.text || "").trim();
+                if (dir.length > 0) {
+                    root.activeWorkingDir = dir;
+                    root._showToast("Working folder set: " + root.activeWorkingDirLabel);
+                }
+            }
+        }
+    }
+
+    // Pending composer attachments: multiple "pasted_text" chips + at most 1 "image"
+    property var pendingAttachments: []
+    readonly property bool hasImageAttachment: {
+        for (var i = 0; i < pendingAttachments.length; i++) {
+            if (pendingAttachments[i] && pendingAttachments[i].type === "image") return true;
+        }
+        return false;
+    }
+
+    function addPastedTextChip(rawText) {
+        var text = String(rawText || "");
+        if (!text.trim()) return;
+        var lines = text.replace(/\r\n/g, "\n").split("\n").length;
+        var next = root.pendingAttachments.slice(0);
+        next.push({
+            type: "pasted_text",
+            id: "paste_" + Date.now() + "_" + next.length,
+            title: "Pasted text",
+            content: text,
+            char_count: text.length,
+            line_count: lines
+        });
+        root.pendingAttachments = next;
+    }
+
+    function addImageAttachment(path, mimeType, name) {
+        if (root.hasImageAttachment) {
+            root._showToast("Limit: 1 image per message — remove the current image first.");
+            return;
+        }
+        var next = root.pendingAttachments.slice(0);
+        next.push({
+            type: "image",
+            id: "img_" + Date.now(),
+            path: String(path || ""),
+            mime_type: String(mimeType || "image/jpeg"),
+            name: String(name || "image")
+        });
+        root.pendingAttachments = next;
+    }
+
+    function removeAttachment(idx) {
+        if (idx < 0 || idx >= root.pendingAttachments.length) return;
+        var next = root.pendingAttachments.slice(0);
+        next.splice(idx, 1);
+        root.pendingAttachments = next;
+    }
+
+    function updatePastedText(idx, updatedText) {
+        if (idx < 0 || idx >= root.pendingAttachments.length) return;
+        var next = root.pendingAttachments.slice(0);
+        var item = Object.assign({}, next[idx]);
+        var t = String(updatedText || "");
+        item.content = t;
+        item.char_count = t.length;
+        item.line_count = t.length > 0 ? t.replace(/\r\n/g, "\n").split("\n").length : 0;
+        next[idx] = item;
+        root.pendingAttachments = next;
+    }
+
+    function handleClipboardPaste() {
+        if (clipboardPasteProc.running) return;
+        clipboardPasteProc.command = [
+            "sh",
+            "-c",
+            "types=$(wl-paste --list-types 2>/dev/null); "
+            + "if printf '%s\\n' \"$types\" | grep -q '^text/uri-list$'; then "
+            + "  uri=$(wl-paste --type text/uri-list 2>/dev/null | grep '^file://' | head -n1 | tr -d '\\r'); "
+            + "  if [ -n \"$uri\" ]; then "
+            + "    p=$(python3 -c 'import sys,urllib.parse; print(urllib.parse.unquote(urllib.parse.urlparse(sys.argv[1]).path))' \"$uri\" 2>/dev/null); "
+            + "    if [ -d \"$p\" ]; then printf 'DIR\\n%s' \"$p\"; exit 0; fi; "
+            + "  fi; "
+            + "fi; "
+            + "if printf '%s\\n' \"$types\" | grep -q '^image/'; then "
+            + "  dir=\"$HOME/.local/share/champo/attachments\"; mkdir -p \"$dir\"; "
+            + "  ts=$(date +%s%3N); raw=\"$dir/raw_${ts}.img\"; out=\"$dir/img_${ts}.jpg\"; "
+            + "  mime=$(printf '%s\\n' \"$types\" | grep -E '^image/(png|jpeg|webp)$' | head -n1); "
+            + "  [ -z \"$mime\" ] && mime=$(printf '%s\\n' \"$types\" | grep '^image/' | head -n1); "
+            + "  if wl-paste --type \"$mime\" > \"$raw\" 2>/dev/null && [ -s \"$raw\" ]; then "
+            + "    if command -v magick >/dev/null 2>&1 && magick \"$raw\" -auto-orient -resize '1536x1536>' -quality 88 \"$out\" 2>/dev/null; then "
+            + "      rm -f \"$raw\"; printf 'IMAGE\\n%s\\nimage/jpeg\\nclipboard.jpg' \"$out\"; "
+            + "    else "
+            + "      ext=\"png\"; [ \"$mime\" = \"image/jpeg\" ] && ext=\"jpg\"; "
+            + "      final=\"$dir/img_${ts}.${ext}\"; mv \"$raw\" \"$final\"; "
+            + "      printf 'IMAGE\\n%s\\n%s\\nclipboard.%s' \"$final\" \"$mime\" \"$ext\"; "
+            + "    fi; "
+            + "    exit 0; "
+            + "  fi; "
+            + "fi; "
+            + "printf 'TEXT\\n'; wl-paste --no-newline 2>/dev/null || true"
+        ];
+        clipboardPasteProc.running = true;
+    }
+
+    function openImagePicker() {
+        if (root.hasImageAttachment) {
+            root._showToast("Limit: 1 image per message — remove the current image first.");
+            return;
+        }
+        if (imagePickerProc.running) return;
+        imagePickerProc.command = [
+            "sh",
+            "-c",
+            "picked=$(zenity --file-selection --title='Attach image to Champo' "
+            + "--file-filter='Images | *.png *.jpg *.jpeg *.webp *.bmp' 2>/dev/null); "
+            + "[ -n \"$picked\" ] && [ -f \"$picked\" ] || exit 0; "
+            + "dir=\"$HOME/.local/share/champo/attachments\"; mkdir -p \"$dir\"; "
+            + "ts=$(date +%s%3N); base=$(basename \"$picked\"); out=\"$dir/img_${ts}.jpg\"; "
+            + "if command -v magick >/dev/null 2>&1 && magick \"$picked\" -auto-orient -resize '1536x1536>' -quality 88 \"$out\" 2>/dev/null; then "
+            + "  printf '%s\\nimage/jpeg\\n%s' \"$out\" \"$base\"; "
+            + "else "
+            + "  cp \"$picked\" \"$dir/img_${ts}_${base}\" && printf '%s\\nimage/png\\n%s' \"$dir/img_${ts}_${base}\" \"$base\"; "
+            + "fi"
+        ];
+        imagePickerProc.running = true;
+    }
+
+    Process {
+        id: clipboardPasteProc
+        running: false
+        stdout: StdioCollector {
+            waitForEnd: true
+            onStreamFinished: {
+                var out = String(this.text || "");
+                if (out.indexOf("DIR\n") === 0) {
+                    var dirPath = out.slice(4).trim();
+                    if (dirPath.length > 0) {
+                        root.activeWorkingDir = dirPath;
+                        root._showToast("Working folder set from clipboard: " + root.activeWorkingDirLabel);
+                    }
+                    return;
+                }
+                if (out.indexOf("IMAGE\n") === 0) {
+                    var parts = out.split("\n");
+                    if (parts.length >= 4 && parts[1].length > 0) {
+                        root.addImageAttachment(parts[1].trim(), parts[2].trim(), parts[3].trim());
+                    }
+                    return;
+                }
+                var body = out.indexOf("TEXT\n") === 0 ? out.slice(5) : out;
+                if (!body || body.length === 0) return;
+                var lineCount = body.replace(/\r\n/g, "\n").split("\n").length;
+                if (body.length >= 400 || lineCount >= 8) {
+                    root.addPastedTextChip(body);
+                } else {
+                    promptInput.insert(promptInput.cursorPosition, body);
+                }
+            }
+        }
+    }
+
+    Process {
+        id: imagePickerProc
+        running: false
+        stdout: StdioCollector {
+            waitForEnd: true
+            onStreamFinished: {
+                var out = String(this.text || "").trim();
+                if (!out) return;
+                var parts = out.split("\n");
+                if (parts.length >= 3 && parts[0].length > 0) {
+                    root.addImageAttachment(parts[0].trim(), parts[1].trim(), parts[2].trim());
+                }
+            }
+        }
+    }
 
     property bool dictatedInput: false
 
@@ -45,8 +320,9 @@ ColumnLayout {
 
     function submitPrompt() {
         var txt = promptInput.text.trim();
-        if (!txt || !client.connected) return;
-        if (txt.charAt(0) === "/") {
+        var atts = root.pendingAttachments ? root.pendingAttachments.slice(0) : [];
+        if ((!txt && atts.length === 0) || !client.connected) return;
+        if (txt.charAt(0) === "/" && atts.length === 0) {
             // If autocomplete popup is visible with a highlighted command and user pressed Enter on a prefix
             if (root.slashMenuActive && root.filteredSlashCommands.length > 0) {
                 var chosen = root.filteredSlashCommands[Math.min(root.slashSelectedIdx, root.filteredSlashCommands.length - 1)];
@@ -62,8 +338,9 @@ ColumnLayout {
         var wasVoice = root.dictatedInput || client.listening;
         root.dictatedInput = false;
         promptInput.text = "";
+        root.pendingAttachments = [];
         client.liveTranscript = "";
-        client.sendChat(txt, wasVoice);
+        client.sendChat(txt, wasVoice, atts, root.activeWorkingDir);
     }
 
     property bool settingsOpen: false
@@ -403,13 +680,69 @@ ColumnLayout {
         return true;
     }
 
-    // Slim Claude/Antigravity-style header: mascot + title + 4 borderless ghost icon controls
+    RowLayout {
+        id: rootSplit
+        anchors.fill: parent
+        spacing: 0
+
+        DetachedSidebar {
+            id: detachedSidebar
+            visible: root.effectiveSidebarOpen
+            Layout.preferredWidth: visible ? 284 : 0
+            Layout.fillHeight: true
+            client: root.client
+            theme: root.theme
+            settingsOpen: root.settingsOpen
+            onCollapseRequested: root.toggleSidebar()
+            onSettingsToggled: root.settingsOpen = !root.settingsOpen
+        }
+
+        Item {
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+
+            ColumnLayout {
+                id: mainColumn
+                anchors.fill: parent
+                anchors.leftMargin: root.detached ? 18 : 0
+                anchors.rightMargin: root.detached ? 18 : 0
+                anchors.topMargin: root.detached ? 10 : 0
+                anchors.bottomMargin: root.detached ? 14 : 0
+                spacing: 10
+
+    // Slim Claude/Antigravity-style header: mascot + title + ghost icon controls
     RowLayout {
         Layout.fillWidth: true
         spacing: 6
         z: 20
 
+        // Detached sidebar expand button when sidebar is collapsed
+        Rectangle {
+            visible: root.detached && !root.effectiveSidebarOpen
+            Layout.preferredHeight: 28
+            Layout.preferredWidth: 28
+            radius: 7
+            color: expandSidebarMouse.containsMouse ? theme.alpha(theme.elevated, 0.85) : "transparent"
+
+            Text {
+                anchors.centerIn: parent
+                text: "󰞔"
+                color: expandSidebarMouse.containsMouse ? theme.fg : theme.muted
+                font.family: theme.fontFamily
+                font.pixelSize: Math.max(14, theme.fontSize + 2)
+            }
+
+            MouseArea {
+                id: expandSidebarMouse
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: root.toggleSidebar()
+            }
+        }
+
         ChampoMascot {
+            visible: !root.detached || !root.effectiveSidebarOpen
             implicitWidth: 34
             implicitHeight: 34
             state: client.state
@@ -422,6 +755,7 @@ ColumnLayout {
         }
 
         Column {
+            visible: !root.detached || !root.effectiveSidebarOpen
             spacing: 0
 
             Text {
@@ -448,7 +782,7 @@ ColumnLayout {
                 }
 
                 Text {
-                    text: !client.connected ? "offline" : client.state.toLowerCase()
+                    text: root.displayStateLabel()
                     color: theme.muted
                     font.family: theme.fontFamily
                     font.pixelSize: Math.max(9, theme.fontSize - 3)
@@ -456,10 +790,37 @@ ColumnLayout {
             }
         }
 
+        // Subtle status pill in detached mode when sidebar is open
+        Row {
+            visible: root.detached && root.effectiveSidebarOpen
+            spacing: 6
+
+            Rectangle {
+                width: 6
+                height: 6
+                radius: 3
+                anchors.verticalCenter: parent.verticalCenter
+                color: !client.connected
+                    ? theme.critical
+                    : (client.listening
+                        ? theme.warning
+                        : (client.busy || client.speaking ? theme.accent : "#68b684"))
+            }
+
+            Text {
+                text: root.displayStateLabel()
+                color: theme.muted
+                font.family: theme.fontFamily
+                font.pixelSize: Math.max(10, theme.fontSize - 3)
+                anchors.verticalCenter: parent.verticalCenter
+            }
+        }
+
         Item { Layout.fillWidth: true }
 
-        // 1. History ghost icon button (also houses "+ New chat")
+        // 1. History ghost icon button (docked drawer only; detached uses left sidebar)
         Rectangle {
+            visible: !root.detached
             Layout.preferredHeight: 28
             Layout.preferredWidth: 28
             radius: 7
@@ -619,8 +980,9 @@ ColumnLayout {
             }
         }
 
-        // 3. Settings ghost icon button (houses Quotas & Usage, Voice Enrollment & Shortcuts)
+        // 3. Settings ghost icon button (docked drawer only; detached uses left sidebar)
         Rectangle {
+            visible: !root.detached
             Layout.preferredHeight: 28
             Layout.preferredWidth: 28
             radius: 7
@@ -733,14 +1095,15 @@ ColumnLayout {
 
     // Quiet hairline divider below header
     Rectangle {
+        visible: !root.detached
         Layout.fillWidth: true
         Layout.preferredHeight: 1
         color: theme.alpha(theme.border, 0.25)
     }
 
-    // Modern segmented Settings panel (no X button — toggle via Gear icon)
+    // Modern segmented Settings panel (inline in docked drawer; detached uses centered modal overlay)
     Rectangle {
-        visible: root.settingsOpen
+        visible: !root.detached && root.settingsOpen
         Layout.fillWidth: true
         implicitHeight: visible ? settingsCol.implicitHeight + 20 : 0
         radius: 12
@@ -926,6 +1289,7 @@ ColumnLayout {
 
     SessionHistoryPanel {
         id: sessionHistory
+        visible: !root.detached && open
         Layout.fillWidth: true
         client: root.client
         theme: root.theme
@@ -933,12 +1297,16 @@ ColumnLayout {
 
     ContextTransferBanner {
         Layout.fillWidth: true
+        Layout.maximumWidth: root.detached ? 840 : 100000
+        Layout.alignment: Qt.AlignHCenter
         client: root.client
         theme: root.theme
     }
 
     Tier2ConfirmCard {
         Layout.fillWidth: true
+        Layout.maximumWidth: root.detached ? 840 : 100000
+        Layout.alignment: Qt.AlignHCenter
         client: root.client
         theme: root.theme
     }
@@ -948,6 +1316,9 @@ ColumnLayout {
         Layout.fillHeight: true
         client: root.client
         theme: root.theme
+        centeredLayout: root.detached
+        onInspectPastedRequested: function(att) { pastedModal.openPasted(-1, att, false); }
+        onInspectImageRequested: function(att) { pastedModal.openImage(att); }
     }
 
     // Compact auto-dismissing error or toast banner (click ✕ to dismiss immediately)
@@ -957,6 +1328,8 @@ ColumnLayout {
         readonly property bool isError: client.lastError.length > 0
         visible: bannerText.length > 0
         Layout.fillWidth: true
+        Layout.maximumWidth: root.detached ? 840 : 100000
+        Layout.alignment: Qt.AlignHCenter
         implicitHeight: bannerRow.implicitHeight + 10
         radius: 7
         color: isError ? theme.alpha(theme.critical, 0.16) : theme.alpha(theme.accent, 0.14)
@@ -1007,6 +1380,8 @@ ColumnLayout {
         id: modelPickerPalette
         visible: root.modelPickerOpen
         Layout.fillWidth: true
+        Layout.maximumWidth: root.detached ? 840 : 100000
+        Layout.alignment: Qt.AlignHCenter
         implicitHeight: visible ? Math.min(240, Math.max(64, modelPickerList.contentHeight + 34)) : 0
         radius: 10
         color: theme.alpha(theme.elevated, 0.98)
@@ -1113,6 +1488,8 @@ ColumnLayout {
         id: slashPalette
         visible: root.slashMenuActive && root.filteredSlashCommands.length > 0
         Layout.fillWidth: true
+        Layout.maximumWidth: root.detached ? 840 : 100000
+        Layout.alignment: Qt.AlignHCenter
         implicitHeight: visible ? Math.min(220, slashCol.implicitHeight + 10) : 0
         radius: 10
         color: theme.alpha(theme.elevated, 0.98)
@@ -1193,11 +1570,13 @@ ColumnLayout {
     }
 
     // Unified Claude / Antigravity-style bottom composer card:
-    // multi-line prompt input on top + compact model/route/think/mic/send toolbar underneath.
+    // working-folder context bar + attachment strip + multi-line input + bottom toolbar.
     Rectangle {
         id: composerCard
         Layout.fillWidth: true
-        Layout.preferredHeight: composerCol.implicitHeight + 16
+        Layout.maximumWidth: root.detached ? 840 : 100000
+        Layout.alignment: Qt.AlignHCenter
+        Layout.preferredHeight: composerCol.implicitHeight + (root.detached ? 22 : 16)
         radius: 14
         color: theme.alpha(theme.surface, 0.96)
         border.width: 1
@@ -1208,11 +1587,121 @@ ColumnLayout {
         ColumnLayout {
             id: composerCol
             anchors.fill: parent
-            anchors.leftMargin: 12
-            anchors.rightMargin: 10
-            anchors.topMargin: 9
-            anchors.bottomMargin: 7
-            spacing: 8
+            anchors.leftMargin: root.detached ? 16 : 12
+            anchors.rightMargin: root.detached ? 14 : 10
+            anchors.topMargin: root.detached ? 11 : 9
+            anchors.bottomMargin: root.detached ? 10 : 7
+            spacing: root.detached ? 10 : 8
+
+            // Antigravity-style working folder context bar (click to pick or Ctrl+V a folder)
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 6
+
+                Rectangle {
+                    Layout.preferredHeight: root.detached ? 26 : 22
+                    implicitWidth: Math.min(340, folderRow.implicitWidth + 14)
+                    radius: 6
+                    color: root.activeWorkingDir.length > 0
+                        ? theme.alpha(theme.accent, 0.14)
+                        : (folderBtnMouse.containsMouse ? theme.alpha(theme.elevated, 0.85) : "transparent")
+                    border.width: root.activeWorkingDir.length > 0 ? 1 : 0
+                    border.color: theme.alpha(theme.accent, 0.4)
+
+                    RowLayout {
+                        id: folderRow
+                        anchors.fill: parent
+                        anchors.leftMargin: 7
+                        anchors.rightMargin: 7
+                        spacing: 5
+
+                        Text {
+                            text: "󰉋"
+                            color: root.activeWorkingDir.length > 0 ? theme.accent : theme.muted
+                            font.family: theme.fontFamily
+                            font.pixelSize: Math.max(11, theme.fontSize - 2)
+                        }
+
+                        Text {
+                            text: root.activeWorkingDir.length > 0
+                                ? root.activeWorkingDirLabel
+                                : "Set working folder"
+                            color: root.activeWorkingDir.length > 0 ? theme.fg : theme.muted
+                            font.family: theme.fontFamily
+                            font.pixelSize: Math.max(10, theme.fontSize - 3)
+                            font.weight: root.activeWorkingDir.length > 0 ? Font.Medium : Font.Normal
+                            elide: Text.ElideMiddle
+                            Layout.maximumWidth: 260
+                        }
+                    }
+
+                    MouseArea {
+                        id: folderBtnMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: root.openFolderPicker()
+                    }
+                }
+
+                Rectangle {
+                    visible: root.activeWorkingDir.length > 0
+                    Layout.preferredWidth: 20
+                    Layout.preferredHeight: 20
+                    radius: 5
+                    color: clearDirMouse.containsMouse ? theme.alpha(theme.elevated, 0.9) : "transparent"
+
+                    Text {
+                        anchors.centerIn: parent
+                        text: "✕"
+                        color: clearDirMouse.containsMouse ? theme.fg : theme.muted
+                        font.family: theme.fontFamily
+                        font.pixelSize: Math.max(9, theme.fontSize - 5)
+                    }
+
+                    MouseArea {
+                        id: clearDirMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: root.activeWorkingDir = ""
+                    }
+                }
+
+                Item { Layout.fillWidth: true }
+            }
+
+            // Claude-style pasted long-context chips + 1-image thumbnail card
+            AttachmentStrip {
+                id: composerAttachments
+                Layout.fillWidth: true
+                theme: root.theme
+                attachments: root.pendingAttachments
+                editable: true
+                onRemoveRequested: function(idx) { root.removeAttachment(idx); }
+                onInspectPastedRequested: function(idx, att) { pastedModal.openPasted(idx, att, true); }
+                onInspectImageRequested: function(att) { pastedModal.openImage(att); }
+            }
+
+            // Subtle notice when an image is attached while pinned to a non-vision provider
+            Row {
+                visible: root.hasImageAttachment && client.activeProvider !== "gemini"
+                spacing: 5
+
+                Text {
+                    text: "󰋩"
+                    color: theme.accent
+                    font.family: theme.fontFamily
+                    font.pixelSize: Math.max(10, theme.fontSize - 3)
+                }
+
+                Text {
+                    text: "Vision active — this turn will auto-route to Gemini"
+                    color: theme.muted
+                    font.family: theme.fontFamily
+                    font.pixelSize: Math.max(10, theme.fontSize - 3)
+                }
+            }
 
             // Multi-line scrollable text input
             Item {
@@ -1273,6 +1762,11 @@ ColumnLayout {
                         }
 
                         Keys.onPressed: function(event) {
+                            if (event.matches(StandardKey.Paste) && !root.modelPickerOpen) {
+                                event.accepted = true;
+                                root.handleClipboardPaste();
+                                return;
+                            }
                             if (root.modelPickerOpen) {
                                 if (event.key === Qt.Key_Down) {
                                     event.accepted = true;
@@ -1330,11 +1824,7 @@ ColumnLayout {
                                 root.submitPrompt();
                             } else if (event.key === Qt.Key_Escape) {
                                 event.accepted = true;
-                                if (client.listening) {
-                                    client.cancelTurn();
-                                } else {
-                                    root.closeRequested();
-                                }
+                                root.handleEscapeKey();
                             } else if (!client.listening && event.text && event.text.length > 0) {
                                 root.dictatedInput = false;
                             }
@@ -1347,6 +1837,39 @@ ColumnLayout {
             RowLayout {
                 Layout.fillWidth: true
                 spacing: 6
+
+                // Attach image (+) button (max 1 image per message)
+                Rectangle {
+                    id: attachImgBtn
+                    Layout.preferredWidth: 26
+                    Layout.preferredHeight: 26
+                    radius: 7
+                    color: attachImgMouse.containsMouse
+                        ? theme.alpha(theme.elevated, 0.9)
+                        : theme.alpha(theme.elevated, 0.42)
+                    border.width: root.hasImageAttachment ? 1 : 0
+                    border.color: theme.alpha(theme.accent, 0.5)
+                    opacity: (!client.connected || client.busy) ? 0.45 : (root.hasImageAttachment ? 0.65 : 1.0)
+
+                    Text {
+                        anchors.centerIn: parent
+                        text: root.hasImageAttachment ? "󰋩" : "+"
+                        color: root.hasImageAttachment
+                            ? theme.accent
+                            : (attachImgMouse.containsMouse ? theme.fg : theme.muted)
+                        font.family: theme.fontFamily
+                        font.pixelSize: root.hasImageAttachment ? Math.max(12, theme.fontSize) : (theme.fontSize + 3)
+                    }
+
+                    MouseArea {
+                        id: attachImgMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        enabled: client.connected && !client.busy
+                        cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                        onClicked: root.openImagePicker()
+                    }
+                }
 
                 // Compact Model selector chip (opens upward model picker)
                 Rectangle {
@@ -1579,7 +2102,7 @@ ColumnLayout {
                     readonly property bool isSpeakingOnly: !client.busy && client.speaking
                     readonly property bool showSpeakingWave: isSpeakingOnly && !sendMouse.containsMouse
                     readonly property bool showStop: client.busy || (isSpeakingOnly && sendMouse.containsMouse)
-                    readonly property bool canSend: promptInput.text.trim().length > 0 && client.connected
+                    readonly property bool canSend: (promptInput.text.trim().length > 0 || root.pendingAttachments.length > 0) && client.connected
                     Layout.preferredWidth: 28
                     Layout.preferredHeight: 28
                     radius: 14
@@ -1651,6 +2174,315 @@ ColumnLayout {
                     }
                 }
             }
+        }
+    }
+            }
+        }
+    }
+
+    // ==================== DETACHED SETTINGS OVERLAY MODAL ====================
+    Item {
+        id: detachedSettingsOverlay
+        visible: root.detached && root.settingsOpen
+        anchors.fill: parent
+        z: 80
+
+        Rectangle {
+            anchors.fill: parent
+            color: theme.alpha("#000000", 0.56)
+
+            MouseArea {
+                anchors.fill: parent
+                onClicked: root.settingsOpen = false
+            }
+        }
+
+        Rectangle {
+            anchors.centerIn: parent
+            width: Math.min(parent.width - 40, 540)
+            height: Math.min(parent.height - 48, modalSettingsCol.implicitHeight + 28)
+            radius: 14
+            color: theme.surface
+            border.width: 1
+            border.color: theme.alpha(theme.border, 0.85)
+            clip: true
+
+            MouseArea {
+                anchors.fill: parent
+                onClicked: function(mouse) { mouse.accepted = true; }
+            }
+
+            Flickable {
+                anchors.fill: parent
+                anchors.margins: 14
+                contentWidth: width
+                contentHeight: modalSettingsCol.implicitHeight
+                flickableDirection: Flickable.VerticalFlick
+                boundsBehavior: Flickable.StopAtBounds
+                clip: true
+
+                ColumnLayout {
+                    id: modalSettingsCol
+                    width: parent.width
+                    spacing: 12
+
+                    // Modal header
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 8
+
+                        Text {
+                            text: "󰒓"
+                            color: theme.accent
+                            font.family: theme.fontFamily
+                            font.pixelSize: theme.fontSize + 2
+                        }
+
+                        Text {
+                            text: "Settings"
+                            color: theme.fg
+                            font.family: theme.fontFamily
+                            font.pixelSize: theme.fontSize + 2
+                            font.weight: Font.DemiBold
+                            Layout.fillWidth: true
+                        }
+
+                        Rectangle {
+                            width: 26
+                            height: 26
+                            radius: 6
+                            color: closeSetMouse.containsMouse ? theme.alpha(theme.elevated, 0.9) : "transparent"
+
+                            Text {
+                                anchors.centerIn: parent
+                                text: "✕"
+                                color: closeSetMouse.containsMouse ? theme.fg : theme.muted
+                                font.family: theme.fontFamily
+                                font.pixelSize: Math.max(11, theme.fontSize - 2)
+                            }
+
+                            MouseArea {
+                                id: closeSetMouse
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: root.settingsOpen = false
+                            }
+                        }
+                    }
+
+                    // Appearance: Hybrid theme toggle (Detached obsidian vs Follow system dynamic theme)
+                    Rectangle {
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: 44
+                        radius: 9
+                        color: theme.alpha(theme.bg, 0.55)
+                        border.width: 1
+                        border.color: theme.alpha(theme.border, 0.45)
+
+                        RowLayout {
+                            anchors.fill: parent
+                            anchors.leftMargin: 12
+                            anchors.rightMargin: 12
+                            spacing: 10
+
+                            Column {
+                                Layout.fillWidth: true
+                                spacing: 1
+
+                                Text {
+                                    text: "Follow system theme"
+                                    color: theme.fg
+                                    font.family: theme.fontFamily
+                                    font.pixelSize: Math.max(11, theme.fontSize - 1)
+                                    font.weight: Font.Medium
+                                }
+
+                                Text {
+                                    text: root.followSystemTheme
+                                        ? "Using dynamic Quickshell wallpaper colors"
+                                        : "Using Champo's dedicated obsidian palette"
+                                    color: theme.muted
+                                    font.family: theme.fontFamily
+                                    font.pixelSize: Math.max(9, theme.fontSize - 3)
+                                }
+                            }
+
+                            Rectangle {
+                                Layout.preferredWidth: 38
+                                Layout.preferredHeight: 20
+                                radius: 10
+                                color: root.followSystemTheme ? theme.accent : theme.alpha(theme.elevated, 0.95)
+                                border.width: 1
+                                border.color: root.followSystemTheme ? theme.accent : theme.alpha(theme.border, 0.7)
+
+                                Rectangle {
+                                    width: 14
+                                    height: 14
+                                    radius: 7
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    x: root.followSystemTheme ? parent.width - width - 3 : 3
+                                    color: root.followSystemTheme ? theme.bg : theme.muted
+                                    Behavior on x { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
+                                }
+
+                                MouseArea {
+                                    anchors.fill: parent
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: root.followSystemThemeToggled()
+                                }
+                            }
+                        }
+                    }
+
+                    // Segmented tabs: Quotas & Usage | Voice & Keys
+                    Rectangle {
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: 30
+                        radius: 8
+                        color: theme.alpha(theme.bg, 0.55)
+
+                        RowLayout {
+                            anchors.fill: parent
+                            anchors.margins: 3
+                            spacing: 3
+
+                            Rectangle {
+                                Layout.fillWidth: true
+                                Layout.fillHeight: true
+                                radius: 6
+                                color: root.settingsTab === 0 ? theme.alpha(theme.elevated, 0.98) : "transparent"
+                                border.width: root.settingsTab === 0 ? 1 : 0
+                                border.color: theme.alpha(theme.border, 0.5)
+
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: "󰄪  Quotas & Usage"
+                                    color: root.settingsTab === 0 ? theme.fg : theme.muted
+                                    font.family: theme.fontFamily
+                                    font.pixelSize: Math.max(10, theme.fontSize - 2)
+                                    font.weight: root.settingsTab === 0 ? Font.DemiBold : Font.Normal
+                                }
+
+                                MouseArea {
+                                    anchors.fill: parent
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: root.settingsTab = 0
+                                }
+                            }
+
+                            Rectangle {
+                                Layout.fillWidth: true
+                                Layout.fillHeight: true
+                                radius: 6
+                                color: root.settingsTab === 1 ? theme.alpha(theme.elevated, 0.98) : "transparent"
+                                border.width: root.settingsTab === 1 ? 1 : 0
+                                border.color: theme.alpha(theme.border, 0.5)
+
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: "󰍬  Voice & Keys"
+                                    color: root.settingsTab === 1 ? theme.fg : theme.muted
+                                    font.family: theme.fontFamily
+                                    font.pixelSize: Math.max(10, theme.fontSize - 2)
+                                    font.weight: root.settingsTab === 1 ? Font.DemiBold : Font.Normal
+                                }
+
+                                MouseArea {
+                                    anchors.fill: parent
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: root.settingsTab = 1
+                                }
+                            }
+                        }
+                    }
+
+                    UsageStrip {
+                        visible: root.settingsTab === 0
+                        Layout.fillWidth: true
+                        embedded: true
+                        expanded: true
+                        client: root.client
+                        theme: root.theme
+                    }
+
+                    ColumnLayout {
+                        visible: root.settingsTab === 1
+                        Layout.fillWidth: true
+                        spacing: 10
+
+                        VoiceEnrollCard {
+                            Layout.fillWidth: true
+                            embedded: true
+                            open: root.detached && root.settingsOpen && root.settingsTab === 1
+                            client: root.client
+                            theme: root.theme
+                        }
+
+                        Rectangle {
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: 1
+                            color: theme.alpha(theme.border, 0.28)
+                        }
+
+                        Flow {
+                            Layout.fillWidth: true
+                            spacing: 8
+
+                            Repeater {
+                                model: [
+                                    { key: "Super+Enter", label: "Toggle / Focus" },
+                                    { key: "Super+Space", label: "Voice / Stop" },
+                                    { key: "Ctrl+V",      label: "Paste text / image" },
+                                    { key: "/commands",   label: "Slash menu" },
+                                    { key: "Esc",         label: "Cancel" }
+                                ]
+
+                                delegate: Row {
+                                    required property var modelData
+                                    spacing: 4
+
+                                    Rectangle {
+                                        height: 18
+                                        implicitWidth: mKeyTxt.implicitWidth + 10
+                                        radius: 4
+                                        color: theme.alpha(theme.bg, 0.75)
+                                        border.width: 1
+                                        border.color: theme.alpha(theme.border, 0.5)
+                                        anchors.verticalCenter: parent.verticalCenter
+
+                                        Text {
+                                            id: mKeyTxt
+                                            anchors.centerIn: parent
+                                            text: modelData.key
+                                            color: theme.fg
+                                            font.family: theme.monoFontFamily || "JetBrains Mono"
+                                            font.pixelSize: Math.max(9, theme.fontSize - 4)
+                                        }
+                                    }
+
+                                    Text {
+                                        text: modelData.label
+                                        color: theme.muted
+                                        font.family: theme.fontFamily
+                                        font.pixelSize: Math.max(9, theme.fontSize - 3)
+                                        anchors.verticalCenter: parent.verticalCenter
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ==================== PASTED TEXT / IMAGE PREVIEW MODAL ====================
+    PastedTextModal {
+        id: pastedModal
+        theme: root.theme
+        onSaved: function(idx, updatedText) {
+            root.updatePastedText(idx, updatedText);
         }
     }
 }

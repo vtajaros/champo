@@ -73,7 +73,8 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         provider_scope TEXT,
         created_at_ms INTEGER NOT NULL,
         updated_at_ms INTEGER NOT NULL,
-        is_active INTEGER NOT NULL DEFAULT 0
+        is_active INTEGER NOT NULL DEFAULT 0,
+        is_pinned INTEGER NOT NULL DEFAULT 0
     )
     """,
     """
@@ -178,6 +179,13 @@ class SqliteMemoryStore:
 
             for stmt in _SCHEMA_STATEMENTS:
                 await conn.execute(stmt)
+            # Idempotent migration for existing databases created before is_pinned existed.
+            col_cur = await conn.execute("PRAGMA table_info(sessions)")
+            existing_cols = {str(r["name"]) for r in await col_cur.fetchall()}
+            if "is_pinned" not in existing_cols:
+                await conn.execute(
+                    "ALTER TABLE sessions ADD COLUMN is_pinned INTEGER NOT NULL DEFAULT 0"
+                )
             await conn.commit()
 
             if self._db_path.exists():
@@ -514,11 +522,12 @@ class SqliteMemoryStore:
                 s.created_at_ms,
                 s.updated_at_ms,
                 s.is_active,
+                s.is_pinned,
                 COUNT(m.id) AS message_count
             FROM sessions s
             LEFT JOIN messages m ON m.session_id = s.id
             GROUP BY s.id
-            ORDER BY s.updated_at_ms DESC, s.rowid DESC
+            ORDER BY s.is_pinned DESC, s.updated_at_ms DESC, s.rowid DESC
             LIMIT ?
             """,
             (safe_limit,),
@@ -534,10 +543,32 @@ class SqliteMemoryStore:
                 "created_at_ms": int(row["created_at_ms"]),
                 "updated_at_ms": int(row["updated_at_ms"]),
                 "is_active": bool(row["is_active"]),
+                "is_pinned": bool(row["is_pinned"]),
                 "message_count": int(row["message_count"]),
             }
             for row in rows
         ]
+
+    async def rename_session(self, session_id: str, title: str) -> bool:
+        """Update the display title of a persisted session."""
+        conn = await self._require_conn()
+        clean_title = title.strip()[:120]
+        cursor = await conn.execute(
+            "UPDATE sessions SET title = ? WHERE id = ?",
+            (clean_title, session_id),
+        )
+        await conn.commit()
+        return bool(cursor.rowcount and cursor.rowcount > 0)
+
+    async def pin_session(self, session_id: str, pinned: bool) -> bool:
+        """Pin or unpin a persisted session so pinned chats stay at the top of History."""
+        conn = await self._require_conn()
+        cursor = await conn.execute(
+            "UPDATE sessions SET is_pinned = ? WHERE id = ?",
+            (1 if pinned else 0, session_id),
+        )
+        await conn.commit()
+        return bool(cursor.rowcount and cursor.rowcount > 0)
 
     async def switch_session(self, session_id: str) -> Session:
         """Mark target session active; raises KeyError if session_id does not exist."""

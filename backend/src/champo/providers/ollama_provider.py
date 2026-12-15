@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shutil
+import time
 from collections.abc import AsyncIterator, Sequence
 from typing import Any
 from uuid import uuid4
@@ -64,6 +66,8 @@ class OllamaProvider(BaseAIProvider):
             initial_models.insert(0, default_model)
         self._models: list[str] = initial_models
         self._client: httpx.AsyncClient | None = http_client
+        self._injected_client: bool = http_client is not None
+        self._start_lock = asyncio.Lock()
 
     def _get_client(self) -> httpx.AsyncClient:
         if self._client is None:
@@ -85,6 +89,44 @@ class OllamaProvider(BaseAIProvider):
             resp = await self._get_client().get("/api/tags", timeout=0.5)
             return resp.status_code == 200
         except (httpx.HTTPError, OSError, TimeoutError):
+            return False
+
+    async def ensure_running(self, timeout_sec: float = 8.0) -> bool:
+        """Auto-start local `ollama serve` on demand when targeting localhost."""
+        if self._injected_client:
+            return True
+        if await self.is_reachable():
+            return True
+        if not (
+            "127.0.0.1" in self._base_url
+            or "localhost" in self._base_url
+            or "[::1]" in self._base_url
+        ):
+            return False
+        ollama_bin = shutil.which("ollama")
+        if ollama_bin is None:
+            return False
+
+        async with self._start_lock:
+            if await self.is_reachable():
+                return True
+            try:
+                await asyncio.create_subprocess_exec(
+                    ollama_bin,
+                    "serve",
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+            except OSError:
+                return False
+
+            deadline = time.monotonic() + timeout_sec
+            while time.monotonic() < deadline:
+                if await self.is_reachable():
+                    return True
+                await asyncio.sleep(0.25)
             return False
 
     async def refresh_models(self) -> list[str]:
@@ -123,7 +165,7 @@ class OllamaProvider(BaseAIProvider):
             if msg.role is Role.SYSTEM:
                 payload.append({"role": "system", "content": msg.content})
             elif msg.role is Role.USER:
-                payload.append({"role": "user", "content": msg.content})
+                payload.append({"role": "user", "content": msg.rendered_user_text()})
             elif msg.role is Role.ASSISTANT:
                 entry: dict[str, Any] = {
                     "role": "assistant",
@@ -212,11 +254,21 @@ class OllamaProvider(BaseAIProvider):
         tools: list[ToolDefinition],
         options: GenerationOptions | None = None,
     ) -> AsyncIterator[StreamEvent]:
+        await self.ensure_running()
         client = self._get_client()
+        serialized_msgs = self._serialize_messages(messages, system_prompt)
+        if (
+            "qwen3" in model.lower()
+            and serialized_msgs
+            and serialized_msgs[0].get("role") == "system"
+        ):
+            serialized_msgs[0]["content"] = "/no_think\n" + str(serialized_msgs[0]["content"])
         payload: dict[str, Any] = {
             "model": model,
-            "messages": self._serialize_messages(messages, system_prompt),
+            "messages": serialized_msgs,
             "stream": True,
+            # Disable Qwen3 hidden thinking monologue by default for fast CPU responsiveness.
+            "think": False,
         }
         if tools:
             payload["tools"] = self._serialize_tools(tools)

@@ -7,6 +7,7 @@ import base64
 import copy
 import inspect
 from collections.abc import AsyncIterator, Callable, Mapping
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
@@ -287,9 +288,32 @@ class GeminiProvider(BaseAIProvider):
             _flush_tool_parts()
 
             if msg.role is Role.USER:
-                contents.append(
-                    types.Content(role="user", parts=[types.Part.from_text(text=msg.content)])
-                )
+                user_parts: list[types.Part] = []
+                rendered_text = msg.rendered_user_text()
+                img_atts = msg.image_attachments()
+                if rendered_text:
+                    user_parts.append(types.Part.from_text(text=rendered_text))
+                elif img_atts:
+                    user_parts.append(types.Part.from_text(text="Analyze this image."))
+                for att in img_atts:
+                    raw_path = str(att.get("path") or "").strip()
+                    if not raw_path:
+                        continue
+                    img_path = Path(raw_path)
+                    try:
+                        if img_path.is_file() and img_path.stat().st_size <= 15 * 1024 * 1024:
+                            mime = str(att.get("mime_type") or "image/png").strip() or "image/png"
+                            user_parts.append(
+                                types.Part.from_bytes(
+                                    data=img_path.read_bytes(),
+                                    mime_type=mime,
+                                )
+                            )
+                    except OSError:
+                        continue
+                if not user_parts:
+                    user_parts.append(types.Part.from_text(text=msg.content))
+                contents.append(types.Content(role="user", parts=user_parts))
             elif msg.role is Role.ASSISTANT:
                 parts: list[types.Part] = []
                 gemini_meta = msg.provider_metadata.get("gemini")

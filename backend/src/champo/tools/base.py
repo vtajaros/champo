@@ -60,6 +60,8 @@ class ToolStatusUpdate(BaseModel):
     status: ToolStatus
     summary: str
     toast: bool
+    detail: str = ""
+    output_dir: str | None = None
 
 
 class ConfirmationRequest(BaseModel):

@@ -211,6 +211,7 @@ class ProviderManager:
         user_text: str,
         *,
         has_attachments: bool = False,
+        force_local_only: bool = False,
         provider_override: str | None = None,
         model_override: str | None = None,
         force_auto: bool = False,
@@ -237,6 +238,7 @@ class ProviderManager:
                         available_keys[pid] = False
         groq_provider = self.providers.get("groq")
         gemini_provider = self.providers.get("gemini")
+        ollama_provider = self.providers.get("ollama")
         default_groq = (
             groq_provider.default_model if groq_provider is not None else "openai/gpt-oss-120b"
         )
@@ -244,6 +246,9 @@ class ProviderManager:
             gemini_provider.default_model
             if gemini_provider is not None
             else "gemini-3.5-flash-lite"
+        )
+        default_ollama = (
+            ollama_provider.default_model if ollama_provider is not None else "qwen3:4b"
         )
         balanced_pool: list[tuple[str, str]] = [
             (pid, prov.default_model)
@@ -263,7 +268,9 @@ class ProviderManager:
                 fallback_enabled=self.fallback_enabled,
                 default_groq_model=default_groq,
                 default_gemini_model=default_gemini,
+                default_ollama_model=default_ollama,
                 has_attachments=has_attachments,
+                force_local_only=force_local_only,
                 available_keys=available_keys,
                 balanced_pool=balanced_pool,
             )
@@ -282,7 +289,9 @@ class ProviderManager:
             fallback_enabled=self.fallback_enabled,
             default_groq_model=default_groq,
             default_gemini_model=default_gemini,
+            default_ollama_model=default_ollama,
             has_attachments=has_attachments,
+            force_local_only=force_local_only,
             available_keys=available_keys,
             balance_turn_index=balance_idx,
             balanced_pool=balanced_pool,

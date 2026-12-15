@@ -172,6 +172,8 @@ class ToolRegistry:
             tier: PermissionTier,
             summary: str,
             toast: bool,
+            detail: str = "",
+            output_dir: str | None = None,
         ) -> None:
             if on_status is not None:
                 await on_status(
@@ -182,6 +184,8 @@ class ToolRegistry:
                         status=status,
                         summary=summary,
                         toast=toast,
+                        detail=detail,
+                        output_dir=output_dir,
                     )
                 )
 
@@ -288,10 +292,16 @@ class ToolRegistry:
 
         result = raw_result.model_copy(update={"call_id": call.id, "name": tool.name})
         final_status: ToolStatus = "succeeded" if result.ok else "failed"
+        raw_out_dir = (
+            result.metadata.get("output_dir") if isinstance(result.metadata, dict) else None
+        )
+        out_dir_str = str(raw_out_dir).strip() if raw_out_dir else None
         await _emit(
             final_status,
             tier=tool.tier,
             summary=_summarize(result.content),
             toast=outcome_toast,
+            detail=result.content[:4000] if result.content else "",
+            output_dir=out_dir_str,
         )
         return result

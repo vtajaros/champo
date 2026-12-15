@@ -66,6 +66,39 @@ class SnapshotGetRequest(_BaseClientRequest):
     op: Literal["snapshot.get"]
 
 
+class PastedTextAttachment(BaseModel):
+    """Long pasted text block grouped as a chip in the composer."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    type: Literal["pasted_text"] = "pasted_text"
+    id: str = ""
+    title: str = "Pasted text"
+    content: str
+    char_count: int = 0
+    line_count: int = 0
+
+
+class ImageAttachment(BaseModel):
+    """Local image file attached to a user turn for vision analysis."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    type: Literal["image"] = "image"
+    id: str = ""
+    path: str
+    mime_type: str = "image/png"
+    name: str = "image.png"
+    width: int = 0
+    height: int = 0
+
+
+ChatAttachment = Annotated[
+    PastedTextAttachment | ImageAttachment,
+    Field(discriminator="type"),
+]
+
+
 class ChatSendRequest(_BaseClientRequest):
     """Start a new assistant turn."""
 
@@ -75,6 +108,8 @@ class ChatSendRequest(_BaseClientRequest):
     provider: str | None = None
     model: str | None = None
     speak_reply: bool = False
+    attachments: list[ChatAttachment] = Field(default_factory=list)
+    working_dir: str | None = None
 
 
 class ChatCancelRequest(_BaseClientRequest):
@@ -180,6 +215,22 @@ class SessionDeleteRequest(_BaseClientRequest):
     session_id: str
 
 
+class SessionRenameRequest(_BaseClientRequest):
+    """Rename a persisted conversation session."""
+
+    op: Literal["session.rename"]
+    session_id: str
+    title: str
+
+
+class SessionPinRequest(_BaseClientRequest):
+    """Pin or unpin a persisted conversation session."""
+
+    op: Literal["session.pin"]
+    session_id: str
+    pinned: bool
+
+
 class VoiceSpeechPartialRequest(_BaseClientRequest):
     """Interim base64-encoded WAV snapshot from wake listener for live dictation."""
 
@@ -228,7 +279,9 @@ ClientRequest = Annotated[
     | SfxPlayRequest
     | SessionListRequest
     | SessionLoadRequest
-    | SessionDeleteRequest,
+    | SessionDeleteRequest
+    | SessionRenameRequest
+    | SessionPinRequest,
     Field(discriminator="op"),
 ]
 
@@ -398,7 +451,7 @@ def make_provider_updated(
 
 def make_tool_status(*, turn_id: str, update: ToolStatusUpdate) -> dict[str, Any]:
     """Build a SOCKET_CONTRACT.md §3.7 'tool.status' frame."""
-    return {
+    payload: dict[str, Any] = {
         "type": "tool.status",
         "turn_id": turn_id,
         "call_id": update.call_id,
@@ -408,6 +461,11 @@ def make_tool_status(*, turn_id: str, update: ToolStatusUpdate) -> dict[str, Any
         "summary": update.summary,
         "toast": update.toast,
     }
+    if update.detail:
+        payload["detail"] = update.detail
+    if update.output_dir:
+        payload["output_dir"] = update.output_dir
+    return payload
 
 
 def make_tool_confirm_request(

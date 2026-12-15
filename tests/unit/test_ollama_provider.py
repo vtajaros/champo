@@ -88,7 +88,10 @@ async def test_ollama_stream_text_and_usage() -> None:
 
     assert captured["body"]["model"] == "qwen3:8b"
     assert captured["body"]["stream"] is True
-    assert captured["body"]["messages"][0] == {"role": "system", "content": "Be concise."}
+    assert captured["body"]["messages"][0] == {
+        "role": "system",
+        "content": "/no_think\nBe concise.",
+    }
     assert captured["body"]["messages"][1] == {"role": "user", "content": "Say hello"}
     assert captured["body"]["options"]["temperature"] == pytest.approx(0.3)
 

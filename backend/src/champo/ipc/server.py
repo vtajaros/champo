@@ -31,6 +31,8 @@ from champo.ipc.protocol import (
     SessionDeleteRequest,
     SessionListRequest,
     SessionLoadRequest,
+    SessionPinRequest,
+    SessionRenameRequest,
     SfxPlayRequest,
     SnapshotGetRequest,
     ToolConfirmRequest,
@@ -374,6 +376,8 @@ class ChampoIPCServer(OrchestratorEventSink):
                     provider=request.provider,
                     model=request.model,
                     speak_reply=request.speak_reply,
+                    attachments=[a.model_dump(mode="json") for a in request.attachments],
+                    working_dir=request.working_dir,
                 )
                 self._send_to_client(
                     conn,
@@ -619,6 +623,36 @@ class ChampoIPCServer(OrchestratorEventSink):
                 )
                 snapshot = await self._orchestrator.build_snapshot()
                 self._broadcast(snapshot)
+                return
+
+            if isinstance(request, SessionRenameRequest):
+                await self._orchestrator.rename_session(request.session_id, request.title)
+                self._send_to_client(
+                    conn,
+                    make_response(
+                        request.req_id,
+                        ok=True,
+                        data={
+                            "session_id": request.session_id,
+                            "title": request.title.strip()[:120],
+                        },
+                    ),
+                )
+                return
+
+            if isinstance(request, SessionPinRequest):
+                await self._orchestrator.pin_session(request.session_id, request.pinned)
+                self._send_to_client(
+                    conn,
+                    make_response(
+                        request.req_id,
+                        ok=True,
+                        data={
+                            "session_id": request.session_id,
+                            "pinned": request.pinned,
+                        },
+                    ),
+                )
                 return
 
         except ChampoError as err:

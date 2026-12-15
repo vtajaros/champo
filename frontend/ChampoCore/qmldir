@@ -11,4 +11,8 @@ QuickActionChips 1.0 QuickActionChips.qml
 SessionHistoryPanel 1.0 SessionHistoryPanel.qml
 VoiceEnrollCard 1.0 VoiceEnrollCard.qml
 CodeBlockCard 1.0 CodeBlockCard.qml
+DetachedSidebar 1.0 DetachedSidebar.qml
+AttachmentStrip 1.0 AttachmentStrip.qml
+PastedTextModal 1.0 PastedTextModal.qml
+MarkdownTableCard 1.0 MarkdownTableCard.qml
 ChampoChatView 1.0 ChampoChatView.qml

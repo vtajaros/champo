@@ -291,7 +291,7 @@ async def test_web_search_encodes_query_and_rejects_unsafe_schemes() -> None:
     runner = RecordingRunner()
     tool = WebSearchTool(runner=runner)
 
-    assert tool.tier is PermissionTier.REVERSIBLE
+    assert tool.tier is PermissionTier.DESTRUCTIVE
     assert tool.required_binaries == ("firefox",)
 
     res_q = await tool.execute(
@@ -311,8 +311,9 @@ async def test_web_search_encodes_query_and_rejects_unsafe_schemes() -> None:
         )
     )
     assert res_url.ok is True
-    assert runner.calls[1][0] == ("hyprctl", "dispatch", "hl.dsp.focus({ workspace = 2 })")
-    assert runner.calls[2][0] == (
+    assert runner.calls[1][0] == ("hyprctl", "clients", "-j")
+    assert runner.calls[2][0] == ("hyprctl", "dispatch", "hl.dsp.focus({ workspace = 2 })")
+    assert runner.calls[3][0] == (
         "hyprctl",
         "dispatch",
         'hl.dsp.exec_cmd("firefox --new-window https://github.com/hyprwm/Hyprland")',

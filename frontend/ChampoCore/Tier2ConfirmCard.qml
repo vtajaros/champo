@@ -1,7 +1,8 @@
 import QtQuick
 import QtQuick.Layouts
 
-// Tier-2 destructive/admin confirmation prompt with live fail-closed countdown.
+// Tier-2 destructive/admin confirmation prompt with plain-English summary,
+// readable formatted command/code preview (real newlines, scrollable), and live countdown.
 Rectangle {
     id: root
 
@@ -11,6 +12,29 @@ Rectangle {
     readonly property var request: (client.pendingConfirmations && client.pendingConfirmations.length > 0)
         ? client.pendingConfirmations[0]
         : null
+    readonly property var reqArgs: (request && request.arguments && typeof request.arguments === "object")
+        ? request.arguments
+        : ({})
+    readonly property string actionSummary: String(reqArgs.summary || "").trim()
+    readonly property string targetLocation: {
+        if (reqArgs.path) return "File: " + String(reqArgs.path);
+        if (reqArgs.working_dir) return "Folder: " + String(reqArgs.working_dir);
+        return "";
+    }
+    readonly property string formattedPreview: {
+        if (!request) return "";
+        if (request.tool_name === "run_shell_command" && reqArgs.command) {
+            return String(reqArgs.command);
+        }
+        if (request.tool_name === "write_file" && reqArgs.content !== undefined) {
+            return String(reqArgs.content);
+        }
+        if (request.tool_name === "web_search") {
+            if (reqArgs.url) return "Open URL in Firefox:\n" + String(reqArgs.url);
+            if (reqArgs.query) return "Search in Firefox (" + String(reqArgs.engine || "google") + "):\n" + String(reqArgs.query);
+        }
+        return JSON.stringify(reqArgs, null, 2);
+    }
 
     property int remainingSec: 0
 
@@ -77,33 +101,72 @@ Rectangle {
             }
         }
 
-        Text {
-            Layout.fillWidth: true
-            visible: text.length > 0
-            wrapMode: Text.WordWrap
-            text: request ? String(request.description || "") : ""
-            color: theme.muted
-            font.family: theme.fontFamily
-            font.pixelSize: Math.max(11, theme.fontSize - 1)
-        }
-
+        // Plain-English explanation of what this command/script will do
         Rectangle {
+            visible: root.actionSummary.length > 0
             Layout.fillWidth: true
-            implicitHeight: argsText.implicitHeight + 12
-            radius: 6
-            color: theme.alpha(theme.bg, 0.75)
+            implicitHeight: summaryTxt.implicitHeight + 12
+            radius: 7
+            color: theme.alpha(theme.accent, 0.12)
             border.width: 1
-            border.color: theme.alpha(theme.border, 0.4)
+            border.color: theme.alpha(theme.accent, 0.35)
 
             Text {
-                id: argsText
+                id: summaryTxt
                 anchors.fill: parent
                 anchors.margins: 6
-                wrapMode: Text.WrapAnywhere
+                wrapMode: Text.WordWrap
+                text: root.actionSummary
                 color: theme.fg
-                font.family: "monospace"
-                font.pixelSize: Math.max(10, theme.fontSize - 2)
-                text: request ? JSON.stringify(request.arguments || {}, null, 2) : ""
+                font.family: theme.fontFamily
+                font.pixelSize: Math.max(11, theme.fontSize - 1)
+                font.weight: Font.Medium
+            }
+        }
+
+        // Folder / file path metadata line
+        Text {
+            visible: root.targetLocation.length > 0
+            Layout.fillWidth: true
+            elide: Text.ElideMiddle
+            text: root.targetLocation
+            color: theme.muted
+            font.family: theme.monoFontFamily || "JetBrains Mono"
+            font.pixelSize: Math.max(10, theme.fontSize - 3)
+        }
+
+        // Scrollable, readable command / script preview with real newlines
+        Rectangle {
+            Layout.fillWidth: true
+            Layout.preferredHeight: Math.min(220, Math.max(44, argsText.implicitHeight + 14))
+            radius: 6
+            color: theme.alpha(theme.bg, 0.8)
+            border.width: 1
+            border.color: theme.alpha(theme.border, 0.45)
+            clip: true
+
+            Flickable {
+                anchors.fill: parent
+                anchors.margins: 7
+                contentWidth: width
+                contentHeight: argsText.implicitHeight
+                flickableDirection: Flickable.VerticalFlick
+                boundsBehavior: Flickable.StopAtBounds
+                clip: true
+
+                TextEdit {
+                    id: argsText
+                    width: parent.width
+                    readOnly: true
+                    selectByMouse: true
+                    wrapMode: TextEdit.Wrap
+                    color: theme.fg
+                    selectedTextColor: theme.bg
+                    selectionColor: theme.accent
+                    font.family: theme.monoFontFamily || "JetBrains Mono"
+                    font.pixelSize: Math.max(10, theme.fontSize - 2)
+                    text: root.formattedPreview
+                }
             }
         }
 
@@ -113,13 +176,13 @@ Rectangle {
 
             Rectangle {
                 Layout.fillWidth: true
-                Layout.preferredHeight: 30
+                Layout.preferredHeight: 32
                 radius: 7
                 color: theme.warning
 
                 Text {
                     anchors.centerIn: parent
-                    text: "Approve"
+                    text: request && request.tool_name === "web_search" ? "Yes, Open Browser" : "Approve"
                     color: theme.bg
                     font.family: theme.fontFamily
                     font.pixelSize: Math.max(11, theme.fontSize - 1)
@@ -137,7 +200,7 @@ Rectangle {
 
             Rectangle {
                 Layout.fillWidth: true
-                Layout.preferredHeight: 30
+                Layout.preferredHeight: 32
                 radius: 7
                 color: theme.alpha(theme.surface, 0.95)
                 border.width: 1
@@ -145,7 +208,7 @@ Rectangle {
 
                 Text {
                     anchors.centerIn: parent
-                    text: "Deny"
+                    text: request && request.tool_name === "web_search" ? "No, Cancel" : "Deny"
                     color: theme.fg
                     font.family: theme.fontFamily
                     font.pixelSize: Math.max(11, theme.fontSize - 1)

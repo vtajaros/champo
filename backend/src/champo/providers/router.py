@@ -169,6 +169,17 @@ def _key_available(available_keys: dict[str, bool] | None, provider_id: str) -> 
     return bool(available_keys.get(provider_id, True))
 
 
+_EMAIL_PRIVACY_RE = re.compile(
+    r"\b(?:gmail|e-?mails?|inbox|unread\s+mail|my\s+mail|check\s+mail)\b",
+    re.IGNORECASE,
+)
+
+
+def is_email_privacy_prompt(user_text: str) -> bool:
+    """Return True when a user prompt touches personal email and must stay local-only."""
+    return bool(_EMAIL_PRIVACY_RE.search(user_text or ""))
+
+
 class ProviderRouter:
     """Zero-extra-LLM-call router supporting MANUAL and AUTO routing modes."""
 
@@ -182,13 +193,25 @@ class ProviderRouter:
         fallback_enabled: bool,
         default_groq_model: str,
         default_gemini_model: str,
+        default_ollama_model: str = "qwen3:4b",
         has_attachments: bool = False,
+        force_local_only: bool = False,
         available_keys: dict[str, bool] | None = None,
         balance_turn_index: int | None = None,
         balanced_pool: Sequence[tuple[str, str]] | None = None,
         previous_turn_had_code: bool = False,
     ) -> RouteDecision:
         """Select primary and fallback (provider_id, model) for a single user turn."""
+        # Hard privacy lock: email turns stay strictly on Google Gemini (no third-party fallback).
+        if force_local_only or is_email_privacy_prompt(user_text):
+            return RouteDecision(
+                provider_id="gemini",
+                model=default_gemini_model,
+                fallback_provider_id=None,
+                fallback_model=None,
+                reason="privacy_google_only",
+                fallback_chain=(),
+            )
         ready_pool: list[tuple[str, str]] = (
             [
                 (pid, model)
@@ -204,6 +227,19 @@ class ProviderRouter:
         primary_pool = fast_pool if fast_pool else ready_pool
 
         if routing_mode is RoutingMode.MANUAL:
+            if (
+                has_attachments
+                and active_provider != "gemini"
+                and _key_available(available_keys, "gemini")
+            ):
+                return RouteDecision(
+                    provider_id="gemini",
+                    model=default_gemini_model,
+                    fallback_provider_id=None,
+                    fallback_model=None,
+                    reason="vision_auto_route",
+                    fallback_chain=(),
+                )
             sec_id, sec_model = _secondary_target(
                 active_provider,
                 default_groq_model=default_groq_model,
@@ -230,14 +266,18 @@ class ProviderRouter:
         # AUTO mode: deterministic local heuristics.
         lower_text = user_text.lower()
         is_coding_prompt = is_programming_prompt(user_text)
-        if any(cue in lower_text for cue in _DEEP_REASONING_CUES):
+        if has_attachments:
+            primary_id = "gemini"
+            primary_model = (
+                _GEMINI_DEEP_REASONING_MODEL
+                if any(cue in lower_text for cue in _DEEP_REASONING_CUES)
+                else default_gemini_model
+            )
+            reason = "auto_attachments"
+        elif any(cue in lower_text for cue in _DEEP_REASONING_CUES):
             primary_id = "gemini"
             primary_model = _GEMINI_DEEP_REASONING_MODEL
             reason = "auto_deep_reasoning"
-        elif has_attachments:
-            primary_id = "gemini"
-            primary_model = default_gemini_model
-            reason = "auto_attachments"
         elif is_coding_prompt or previous_turn_had_code:
             if available_keys is not None:
                 allowed_providers = {pid for pid, ok in available_keys.items() if ok}

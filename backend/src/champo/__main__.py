@@ -18,7 +18,6 @@ from champo.ipc.server import ChampoIPCServer
 from champo.providers.gemini_provider import GeminiProvider
 from champo.providers.groq_provider import GroqProvider
 from champo.providers.manager import ProviderManager
-from champo.providers.ollama_provider import OllamaProvider
 from champo.providers.openai_compat_provider import (
     CloudflareProvider,
     NvidiaProvider,
@@ -28,6 +27,7 @@ from champo.security.secrets import SecretStore
 from champo.storage.sqlite_store import SqliteMemoryStore
 from champo.tools.builtin import register_builtin_tools
 from champo.tools.desktop import register_desktop_tools
+from champo.tools.desktop.gmail_tools import GmailInboxNotifier
 from champo.tools.mcp_client import MCPManager
 from champo.tools.memory_tools import register_memory_tools
 from champo.tools.rag_tools import LocalKnowledgeIndex, register_rag_tools
@@ -97,10 +97,6 @@ def _build_runtime_components(
         account_id=cfg.cloudflare_account_id,
         default_model=cfg.default_cloudflare_model,
     )
-    ollama_provider = OllamaProvider(
-        base_url=cfg.ollama_base_url,
-        default_model=cfg.default_ollama_model,
-    )
 
     active_model: str | None = None
     if cfg.default_provider == "groq":
@@ -113,8 +109,6 @@ def _build_runtime_components(
         active_model = cfg.default_nvidia_model
     elif cfg.default_provider == "cloudflare":
         active_model = cfg.default_cloudflare_model
-    elif cfg.default_provider == "ollama":
-        active_model = cfg.default_ollama_model
 
     provider_manager = ProviderManager(
         providers={
@@ -123,7 +117,6 @@ def _build_runtime_components(
             "openrouter": openrouter_provider,
             "nvidia": nvidia_provider,
             "cloudflare": cloudflare_provider,
-            "ollama": ollama_provider,
         },
         secret_store=secret_store,
         active_provider=cfg.default_provider,
@@ -217,12 +210,22 @@ async def run_daemon(config: ChampoConfig | None = None) -> None:
 
     if isinstance(orchestrator.session_store, SqliteMemoryStore):
         await orchestrator.session_store.initialize()
+        # Start on a fresh empty conversation on daemon startup/reboot while keeping
+        # all previous conversations accessible in History.
+        active = await orchestrator.session_store.get_or_create_active()
+        existing_msgs, _ = await orchestrator.session_store.list_messages(active.id, limit=1)
+        if existing_msgs:
+            await orchestrator.session_store.reset_session()
     if orchestrator.voice_controller is not None:
         await orchestrator.voice_controller.recover_ducking()
     await knowledge_index.initialize()
     await mcp_manager.start(orchestrator.tool_registry)
 
     await server.start()
+    gmail_notifier = GmailInboxNotifier(
+        interval_sec=float(os.environ.get("CHAMPO_GMAIL_POLL_INTERVAL_SEC", "300"))
+    )
+    gmail_notifier.start()
     logger.info("CHAMPO daemon listening on %s", server.socket_path)
     # Kokoro TTS loads lazily on first spoken reply and auto-unloads after 5m idle.
     try:
@@ -231,6 +234,7 @@ async def run_daemon(config: ChampoConfig | None = None) -> None:
         for sig in installed_signals:
             loop.remove_signal_handler(sig)
         logger.info("Shutting down CHAMPO daemon...")
+        await gmail_notifier.stop()
         await server.stop()
         await mcp_manager.close()
         await knowledge_index.close()

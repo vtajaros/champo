@@ -106,9 +106,39 @@ class Message(BaseModel):
     attachments: list[dict[str, Any]] = Field(default_factory=list)
     provider_metadata: dict[str, Any] = Field(default_factory=dict)
 
+    def rendered_user_text(self) -> str:
+        """Return user text expanded with any pasted_text attachments for model input."""
+        parts: list[str] = []
+        base = self.content.strip()
+        if base:
+            parts.append(base)
+        for att in self.attachments:
+            if not isinstance(att, dict) or att.get("type") != "pasted_text":
+                continue
+            body = str(att.get("content") or "").strip()
+            if not body:
+                continue
+            title = str(att.get("title") or "Pasted text").strip() or "Pasted text"
+            line_count = att.get("line_count")
+            header = (
+                f"--- {title} ({line_count} lines) ---"
+                if isinstance(line_count, int) and line_count > 0
+                else f"--- {title} ---"
+            )
+            parts.append(f"{header}\n{body}\n--- End {title} ---")
+        return "\n\n".join(parts)
+
+    def image_attachments(self) -> list[dict[str, Any]]:
+        """Return image attachment dicts attached to this message."""
+        return [
+            att
+            for att in self.attachments
+            if isinstance(att, dict) and att.get("type") == "image"
+        ]
+
     def to_public_dict(self) -> dict[str, Any]:
         """Project this message to the public NDJSON v1 contract shape."""
-        return {
+        payload: dict[str, Any] = {
             "id": self.id,
             "seq": self.seq,
             "role": self.role.value,
@@ -117,6 +147,9 @@ class Message(BaseModel):
             "model": self.model,
             "created_at_ms": self.created_at_ms,
         }
+        if self.role is Role.USER and self.attachments:
+            payload["attachments"] = copy.deepcopy(self.attachments)
+        return payload
 
     def without_foreign_metadata(self, provider_id: str) -> Message:
         """Return a deep copy keeping only provider_id metadata on message and tool calls."""
