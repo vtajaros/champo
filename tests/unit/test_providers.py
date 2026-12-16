@@ -365,6 +365,18 @@ async def test_groq_assembles_incremental_streaming_tool_calls_before_turn_compl
             ErrorCode.NETWORK,
             True,
         ),
+        (
+            httpx.RemoteProtocolError(
+                "peer closed connection without sending complete message body"
+            ),
+            ErrorCode.NETWORK,
+            True,
+        ),
+        (
+            httpx.StreamClosed(),
+            ErrorCode.NETWORK,
+            True,
+        ),
     ],
 )
 async def test_groq_normalizes_sdk_exceptions(
@@ -737,6 +749,18 @@ async def test_gemini_thought_signature_round_trip_and_tool_response_mapping() -
         (
             TimeoutError("stream timed out"),
             ErrorCode.TIMEOUT,
+            True,
+        ),
+        (
+            httpx.RemoteProtocolError(
+                "peer closed connection without sending complete message body"
+            ),
+            ErrorCode.NETWORK,
+            True,
+        ),
+        (
+            httpx.StreamClosed(),
+            ErrorCode.NETWORK,
             True,
         ),
     ],

@@ -489,7 +489,7 @@ class GeminiProvider(BaseAIProvider):
                 retryable=True,
             )
 
-        if isinstance(exc, (ConnectionError, OSError, httpx.NetworkError)):
+        if isinstance(exc, (ConnectionError, OSError, httpx.TransportError, httpx.StreamError)):
             return ProviderError(
                 code=ErrorCode.NETWORK,
                 message=str(exc) or "Gemini network error.",

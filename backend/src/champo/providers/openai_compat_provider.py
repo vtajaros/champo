@@ -311,7 +311,7 @@ class OpenAICompatibleProvider(BaseAIProvider):
                 provider=self.provider_id,
                 retryable=True,
             )
-        if isinstance(exc, (ConnectionError, httpx.NetworkError)):
+        if isinstance(exc, (ConnectionError, httpx.TransportError, httpx.StreamError)):
             return ProviderError(
                 code=ErrorCode.NETWORK,
                 message=str(exc) or f"{self.label} network connection error.",

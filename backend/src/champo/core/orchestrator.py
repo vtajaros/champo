@@ -6,6 +6,7 @@ import asyncio
 import base64
 import binascii
 import contextlib
+import logging
 import shutil
 import time
 import uuid
@@ -46,6 +47,8 @@ from champo.tools.registry import ConfirmationGate, ToolRegistry
 from champo.voice.base import STTMode, TranscriptResult
 from champo.voice.manager import VoiceController
 from champo.voice.sfx import SoundEffectsPlayer
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_SYSTEM_PROMPT: str = (
     "You are Champo, a composed, attentive desktop assistant styled after a refined "
@@ -1749,11 +1752,21 @@ class Orchestrator:
                                 else ""
                             )
                             src_label = (fb_err.provider or "Primary").capitalize()
+                            target_label = (
+                                f"{active_provider}/{active_model}"
+                                if active_provider == fb_err.provider
+                                else active_provider
+                            )
+                            reason_phrase = (
+                                "rate-limited"
+                                if fb_err.code is ErrorCode.RATE_LIMIT
+                                else f"interrupted ({fb_err.code.value})"
+                            )
                             await self._emit_error(
                                 code=fb_err.code,
                                 message=(
-                                    f"{src_label} rate-limited — fell back to "
-                                    f"{active_provider}{iso_note}."
+                                    f"{src_label} {reason_phrase} — fell back to "
+                                    f"{target_label}{iso_note}."
                                 ),
                                 recoverable=True,
                                 provider=fb_err.provider,
@@ -1973,6 +1986,19 @@ class Orchestrator:
             return
 
         except ProviderError as err:
+            partial_len = len(self._active_turn.partial_text) if self._active_turn else 0
+            logger.error(
+                "Turn %s failed with ProviderError (provider=%s, model=%s, code=%s, "
+                "status=%s, retryable=%s, partial_chars=%d): %s",
+                turn_id,
+                err.provider or active_provider,
+                active_model,
+                err.code.value,
+                err.status_code,
+                err.retryable,
+                partial_len,
+                err.message,
+            )
             self._confirmation_gate.cancel_all()
             await self._emit_error(
                 code=err.code,
@@ -1999,6 +2025,17 @@ class Orchestrator:
             )
 
         except ChampoError as err:
+            partial_len = len(self._active_turn.partial_text) if self._active_turn else 0
+            logger.error(
+                "Turn %s failed with ChampoError (provider=%s, model=%s, code=%s, "
+                "partial_chars=%d): %s",
+                turn_id,
+                active_provider,
+                active_model,
+                err.code.value,
+                partial_len,
+                err.message,
+            )
             self._confirmation_gate.cancel_all()
             await self._emit_error(
                 code=err.code,
@@ -2025,6 +2062,16 @@ class Orchestrator:
             )
 
         except Exception as exc:
+            partial_len = len(self._active_turn.partial_text) if self._active_turn else 0
+            logger.exception(
+                "Turn %s failed with unexpected %s (provider=%s, model=%s, partial_chars=%d): %s",
+                turn_id,
+                type(exc).__name__,
+                active_provider,
+                active_model,
+                partial_len,
+                exc,
+            )
             self._confirmation_gate.cancel_all()
             await self._emit_error(
                 code=ErrorCode.UNKNOWN,

@@ -228,7 +228,10 @@ class GroqProvider(BaseAIProvider):
                 retryable=True,
             )
 
-        if isinstance(exc, (groq.APIConnectionError, ConnectionError, httpx.NetworkError)):
+        if isinstance(
+            exc,
+            (groq.APIConnectionError, ConnectionError, httpx.TransportError, httpx.StreamError),
+        ):
             return ProviderError(
                 code=ErrorCode.NETWORK,
                 message=str(exc) or "Groq network connection error.",

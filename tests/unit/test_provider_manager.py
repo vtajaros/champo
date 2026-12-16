@@ -915,3 +915,80 @@ def test_manager_usage_snapshot_exposes_live_and_estimated_quotas() -> None:
     assert gem_q["requests_remaining"] == 999
     assert gem_q["status"] == "ready"
     assert isinstance(gem_q["reset_at_ms"], int)
+
+
+@pytest.mark.asyncio
+async def test_manager_privacy_google_only_falls_back_within_gemini_on_mid_stream_drop() -> None:
+    class _MidStreamDropGeminiStub(_StubProvider):
+        async def stream_turn(
+            self,
+            *,
+            messages: list[Message],
+            system_prompt: str,
+            model: str,
+            tools: list[ToolDefinition],
+            options: GenerationOptions | None = None,
+        ) -> AsyncIterator[StreamEvent]:
+            self.calls.append({"model": model, "messages": messages})
+            if model == "gemini-3.5-flash-lite":
+                yield TextDeltaEvent(delta="Evening, Boss. Here is the digest:\n")
+                raise ProviderError(
+                    code=ErrorCode.NETWORK,
+                    message="peer closed connection without sending complete message body",
+                    provider="gemini",
+                    retryable=True,
+                )
+            yield TextDeltaEvent(delta="Complete email digest.")
+            yield TurnCompleteEvent(usage=Usage(prompt_tokens=20, completion_tokens=10))
+
+    gemini_stub = _MidStreamDropGeminiStub(
+        "gemini",
+        "Google Gemini",
+        [
+            ModelSpec(id="gemini-3.5-flash-lite", omit_sampling_params=True),
+            ModelSpec(id="gemini-4-hydrogen", omit_sampling_params=True),
+            ModelSpec(id="gemini-3.8-flash", omit_sampling_params=True),
+        ],
+    )
+    groq_stub = _StubProvider(
+        "groq",
+        "Groq Cloud",
+        [ModelSpec(id="openai/gpt-oss-120b")],
+    )
+    manager = ProviderManager(
+        providers={"groq": groq_stub, "gemini": gemini_stub},
+        secret_store=_make_secret_store({"groq_api_key": "gsk_x", "gemini_api_key": "AIza_x"}),
+        active_provider="groq",
+        routing_mode=RoutingMode.AUTO,
+    )
+
+    decision = await manager.decide_route("summarize my emails for the past week")
+    assert decision.reason == "privacy_google_only"
+    assert decision.provider_id == "gemini"
+    assert decision.model == "gemini-3.5-flash-lite"
+
+    user_msg = _make_message(Role.USER, "summarize my emails for the past week", seq=1)
+    chunks = [
+        env
+        async for env in manager.stream_with_fallback(
+            messages=[user_msg],
+            current_turn_message=user_msg,
+            system_prompt="Sys",
+            tools=[],
+            route=decision,
+            allow_history_on_fallback=True,
+        )
+    ]
+
+    # Must stay strictly on Google Gemini (never call Groq) and prefer flash fallback first.
+    assert groq_stub.calls == []
+    assert [c["model"] for c in gemini_stub.calls] == [
+        "gemini-3.5-flash-lite",
+        "gemini-3.8-flash",
+    ]
+    fallback_chunks = [c for c in chunks if c.fallback_used]
+    assert len(fallback_chunks) == 2
+    assert fallback_chunks[0].model == "gemini-3.8-flash"
+    assert fallback_chunks[0].stream_reset is True
+    assert isinstance(fallback_chunks[0].event, TextDeltaEvent)
+    assert fallback_chunks[0].event.delta == "Complete email digest."

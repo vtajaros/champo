@@ -328,6 +328,7 @@ Item {
 
         if (msg.type === "chat.done") {
             streamFlushTimer.stop();
+            var pendingDelta = root._pendingStreamDelta;
             root._pendingStreamDelta = "";
             var nowMs = Date.now();
             var finalElapsedMs = root.turnStartedMs > 0 ? Math.max(0, nowMs - root.turnStartedMs) : 0;
@@ -350,15 +351,18 @@ Item {
                 var next = root.messages.slice(0);
                 next.push(enriched);
                 root.messages = next;
-            } else if (!Boolean(msg.cancelled) && (root.streamingText.length > 0 || root._pendingStreamDelta.length > 0)) {
-                // Preserve whatever partial text was already streamed instead of wiping it with an error card.
-                var preserved = root.streamingText + root._pendingStreamDelta;
+            } else if (!Boolean(msg.cancelled) && (root.streamingText.length > 0 || pendingDelta.length > 0)) {
+                // Preserve whatever partial text was already streamed and mark why it stopped.
+                var preserved = root.streamingText + pendingDelta;
+                var interruptNote = root._pendingTurnError.length > 0
+                    ? ("\n\n⚠ *Response interrupted: " + root._pendingTurnError + "*")
+                    : "\n\n⚠ *Response interrupted before completion.*";
                 var partialList = root.messages.slice(0);
                 partialList.push({
                     id: "partial-" + Date.now(),
                     seq: 0,
                     role: "assistant",
-                    content: preserved,
+                    content: preserved + interruptNote,
                     provider: msg.provider || root.streamingProvider || null,
                     model: msg.model || root.streamingModel || null,
                     elapsed_ms: finalElapsedMs > 0 ? finalElapsedMs : undefined,

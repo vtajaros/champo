@@ -533,6 +533,16 @@ class ProviderManager:
             ):
                 candidates.append((route.fallback_provider_id, route.fallback_model))
 
+            # Intra-provider fallback for privacy-locked Gemini turns (stays strictly on Google).
+            if route.reason == "privacy_google_only" and route.provider_id == "gemini":
+                other_gemini = [
+                    spec.id for spec in primary.model_specs() if spec.id != route.model
+                ]
+                other_gemini.sort(key=lambda mid: 0 if "flash" in mid else 1)
+                for alt_model in other_gemini:
+                    if all((cid, cm) != ("gemini", alt_model) for cid, cm in candidates):
+                        candidates.append(("gemini", alt_model))
+
             # 3rd-tier local offline fallback: if both cloud providers are busy/rate-limited,
             # fall back to local Ollama whenever it is registered and reachable.
             ollama_prov = self.providers.get("ollama")

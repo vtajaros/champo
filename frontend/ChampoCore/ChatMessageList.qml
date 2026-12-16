@@ -633,11 +633,11 @@ Item {
                             }
                         }
 
-                        // Metadata + hover Copy button footer
+                        // Metadata + Copy button footer
                         RowLayout {
                             width: parent.width
                             spacing: 8
-                            visible: Boolean(msgDelegate.modelData.model) || assistantHover.hovered || msgDelegate.copiedFeedback
+                            visible: Boolean(msgDelegate.modelData.model) || msgDelegate.rawContent.length > 0
 
                             Text {
                                 visible: Boolean(msgDelegate.modelData.model)
@@ -653,7 +653,8 @@ Item {
                             }
 
                             Rectangle {
-                                visible: assistantHover.hovered || copyBtnMouse.containsMouse || msgDelegate.copiedFeedback
+                                visible: msgDelegate.rawContent.length > 0
+                                opacity: (assistantHover.hovered || copyBtnMouse.containsMouse || msgDelegate.copiedFeedback) ? 1.0 : 0.68
                                 Layout.preferredHeight: 20
                                 implicitWidth: copyBtnRow.implicitWidth + 10
                                 radius: 5
