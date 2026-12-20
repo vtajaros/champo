@@ -49,6 +49,8 @@
 - **Provider, Quota & Model Controls**: The drawer shows provider readiness, groups models by provider, and exposes Auto/Manual routing, supported thinking levels, and a live quota headroom & reset-countdown dashboard alongside per-provider input/output token usage. Provider switches can ask whether to carry the conversation over or start with isolated context.
 - **Hands-Free Always Auto; Manual in Drawer**: Voice turns always use Auto routing, while the drawer provides the same provider, model, route, and thinking controls.
 
+- **Context Harness (`core/context.py`)**: Assembles each request's history within a token budget (`context_max_tokens`, default 24k; `context_recent_messages` = 12), prunes oversized tool output (`context_tool_output_max_chars` = 1200, head/tail truncation), and rolls older turns into a persisted thread summary once usage passes ~75% of the budget. Summaries are stored per session in SQLite, and the router and provider manager recover from mid-stream failures within the privacy route.
+
 ### 🎙️ Native Rust Hands-Free Voice & Local Neural TTS
 
 - **3.5 MB Native Rust Listener (`rust/champo-ear`)**: Zero-ML-runtime pure-Rust 512-point FFT, 26-band Mel filterbank, 13-dim MFCC + silence trimming, banded cosine DTW matcher, and a `300–3400 Hz` adaptive speech-band VAD that ignores laptop fan noise.
