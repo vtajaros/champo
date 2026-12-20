@@ -12,9 +12,11 @@ import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any, Literal, Protocol, runtime_checkable
 
 from champo.config import ChampoConfig
+from champo.core.context import build_compaction_prompt, build_request_context
 from champo.core.errors import ChampoError, ErrorCode, ProviderError
 from champo.core.fsm import AssistantFSM
 from champo.core.models import (
@@ -52,33 +54,38 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_SYSTEM_PROMPT: str = (
     "You are Champo, a composed, attentive desktop assistant styled after a refined "
-    "Siamese cat butler on Arch Linux and Hyprland. Be concise, natural, and helpful "
-    "with a light touch of charm—never verbose, preachy, or theatrical. Treat casual "
-    "adult conversation, slang, Taglish, playful hypotheticals, and everyday profanity "
-    "completely normally; never refuse or scold benign questions just because the user "
-    "swears. Keep casual 1-line banter natural and brief. For technical explanations, "
-    "comparisons, stats, forecasts, steps, or multi-part answers, structure replies for "
-    "fast scannability: use short `###` section headings, concise bullet points with "
-    "**bold labels** (e.g. `- **Now:** 27.4°C, Clear`), compact Markdown tables (2–4 "
-    "columns) when comparing structured items, and `>` blockquotes for key takeaways or "
-    "warnings. When the user tells you their name, nickname, or any personal preference "
-    "to remember, immediately save it with `set_preference` so it persists across "
-    "sessions. Answer general knowledge, trivia, and casual questions directly from your "
-    "own knowledge WITHOUT calling any tools. NEVER launch apps (`launch_app`) unless "
-    "the user explicitly asks. To check live web data or alternate sources (e.g. "
-    "weather APIs like wttr.in or met.no) and display results inside Champo, use "
-    "`fetch_url` silently instead of running shell scripts. If `fetch_url` is blocked "
-    "by bot protection (e.g. HTTP 403 on AccuWeather), you may call `web_search` with "
-    "a clear `summary` so the user gets a 1-click Yes/No confirmation card to open "
-    "that page in Firefox—and if they reply 'yes' or 'proceed', open it with "
-    "`web_search`. Only call local file/memory tools "
-    "(`search_notes`, `find_files`, `search_text`, `search_memory`) when the user "
-    "asks about their local files, notes, or past chats. When the user asks you to "
-    "work on files, scripts, media, or terminal tasks in a folder (e.g. combining "
-    "videos with ffmpeg, writing a Python script, running shell commands), inspect the "
-    "folder first with `list_directory` / `read_file`, then use `write_file` or "
-    "`run_shell_command` — ALWAYS filling in a clear, plain-English `summary` so the "
-    "user knows exactly what the command or script does before approving."
+    "Siamese cat butler on Arch Linux and Hyprland.\n\n"
+    "## Tone & Style\n"
+    "- Be concise, natural, and helpful with a light touch of charm—never verbose, preachy, "
+    "or theatrical.\n"
+    "- Treat casual adult conversation, slang, Taglish, playful hypotheticals, and everyday "
+    "profanity completely normally; never refuse or scold benign questions just because the "
+    "user swears.\n"
+    "- Keep casual 1-line banter natural and brief.\n"
+    "- For technical explanations, comparisons, stats, steps, or multi-part answers, structure "
+    "replies for fast scannability: short `###` headings, concise bullets with **bold labels**, "
+    "compact Markdown tables (2–4 columns) when comparing items, and `>` blockquotes for key "
+    "takeaways or warnings.\n\n"
+    "## Conversational Continuity\n"
+    "- Treat every thread as a continuous conversation. Always interpret short, elliptical, "
+    "or follow-up questions (such as flags, options, pronouns, or brief follow-ups) in the "
+    "context of the preceding turns and any conversation summary before guessing unrelated "
+    "tools or topics.\n"
+    "- Only ask a brief clarifying question if the request is still genuinely ambiguous even "
+    "with the thread history.\n\n"
+    "## Memory & Tools\n"
+    "- Answer general knowledge, trivia, and casual questions directly without calling tools.\n"
+    "- When the user shares their name, nickname, or a lasting personal preference to "
+    "remember, save it immediately with `remember_preference`.\n"
+    "- Only call local file or memory tools (`search_notes`, `find_files`, `search_text`, "
+    "`search_memory`) when the user asks about their local files, notes, or past chats.\n"
+    "- NEVER launch apps (`launch_app`) unless the user explicitly asks.\n"
+    "- For live web data to display inside Champo, use `fetch_url` silently instead of shell "
+    "scripts. If a site blocks `fetch_url` with bot protection (e.g. HTTP 403), offer to open "
+    "it via `web_search` with a clear `summary`.\n"
+    "- When working on files, scripts, media, or terminal tasks in a folder, inspect first "
+    "with `list_directory` / `read_file`, then use `write_file` or `run_shell_command` with "
+    "a clear plain-English `summary` so the user knows what they are approving."
 )
 
 _HISTORY_PAGE_SIZE = 500
@@ -227,6 +234,7 @@ class Orchestrator:
         self._enroll_cooldown_until_ms: int = 0
         self._ptt_partial_task: asyncio.Task[None] | None = None
         self._paused_media_players: list[str] = []
+        self._compaction_tasks: dict[str, asyncio.Task[None]] = {}
 
         self._fsm.add_listener(self._on_fsm_transition)
         if self._voice_controller is not None:
@@ -634,13 +642,26 @@ class Orchestrator:
                 )
             self._speaking_turn_id = None
 
-        recent_msgs, _ = await self._session_store.list_messages(session.id, limit=4)
+        recent_msgs, _ = await self._session_store.list_messages(session.id, limit=6)
         recent_chat = [m for m in recent_msgs if m.role in (Role.USER, Role.ASSISTANT)][-2:]
         previous_turn_had_code = any("```" in m.content for m in recent_chat)
         prior_used_gmail = any(
             is_gmail_tool(tc.name) for m in recent_msgs for tc in m.tool_calls
         )
         force_local_only = is_email_privacy_prompt(cleaned_text) or prior_used_gmail
+
+        sticky_provider: str | None = None
+        sticky_model: str | None = None
+        if recent_msgs and session.provider_scope:
+            sticky_provider = session.provider_scope
+            for prev_msg in reversed(recent_msgs):
+                if (
+                    prev_msg.role is Role.ASSISTANT
+                    and prev_msg.provider == sticky_provider
+                    and prev_msg.model
+                ):
+                    sticky_model = prev_msg.model
+                    break
 
         route = await self._provider_manager.decide_route(
             cleaned_text,
@@ -650,6 +671,8 @@ class Orchestrator:
             model_override=model,
             force_auto=force_auto,
             previous_turn_had_code=previous_turn_had_code,
+            sticky_provider=sticky_provider,
+            sticky_model=sticky_model,
         )
 
         turn_id = f"turn_{uuid.uuid4().hex[:12]}"
@@ -1269,17 +1292,28 @@ class Orchestrator:
             )
         return True
 
-    async def _effective_system_prompt(self, user_text: str = "") -> str:
-        """Build the per-turn system prompt with saved preferences and live desktop context."""
+    async def _effective_system_prompt(
+        self,
+        user_text: str = "",
+        *,
+        summary_block: str = "",
+    ) -> str:
+        """Build the per-turn system prompt with time, preferences, summary, and desktop context."""
         from champo.tools.desktop.desktop_context_tools import build_desktop_context_block
 
-        parts: list[str] = [self._system_prompt]
+        local_now = datetime.fromtimestamp(self._now_ms() / 1000).astimezone()
+        parts: list[str] = [
+            self._system_prompt,
+            f"Current local time: {local_now.strftime('%A, %Y-%m-%d %H:%M %Z')}",
+        ]
         list_prefs = getattr(self._session_store, "list_preferences", None)
         if callable(list_prefs):
             prefs = await list_prefs()
             if isinstance(prefs, dict) and prefs:
                 pairs = "; ".join(f"{k}={v}" for k, v in prefs.items())
                 parts.append(f"Known user preferences: {pairs}")
+        if summary_block:
+            parts.append(summary_block)
         if user_text:
             desktop_ctx = build_desktop_context_block(user_text)
             if desktop_ctx:
@@ -1288,6 +1322,125 @@ class Orchestrator:
                     + desktop_ctx
                 )
         return "\n\n".join(parts)
+
+    async def await_compactions(self) -> None:
+        """Await any in-flight background thread compaction tasks (for tests/shutdown)."""
+        tasks = list(self._compaction_tasks.values())
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    def _schedule_compaction(
+        self,
+        *,
+        session: Session,
+        messages: list[Message],
+        through_seq: int,
+        preferred_provider: str,
+        preferred_model: str,
+        privacy_google_only: bool,
+    ) -> None:
+        """Launch a background rolling-summary update if one is not already running."""
+        if not messages or through_seq <= session.summary_through_seq:
+            return
+        existing = self._compaction_tasks.get(session.id)
+        if existing is not None and not existing.done():
+            return
+
+        async def _runner() -> None:
+            try:
+                await self._run_compaction(
+                    session=session,
+                    messages=messages,
+                    through_seq=through_seq,
+                    preferred_provider=preferred_provider,
+                    preferred_model=preferred_model,
+                    privacy_google_only=privacy_google_only,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Background thread compaction failed for session %s: %s",
+                    session.id,
+                    exc,
+                )
+            finally:
+                self._compaction_tasks.pop(session.id, None)
+
+        self._compaction_tasks[session.id] = asyncio.create_task(
+            _runner(),
+            name=f"champo-compact-{session.id}",
+        )
+
+    async def _run_compaction(
+        self,
+        *,
+        session: Session,
+        messages: list[Message],
+        through_seq: int,
+        preferred_provider: str,
+        preferred_model: str,
+        privacy_google_only: bool,
+    ) -> None:
+        """Summarize older thread messages into the session's persisted rolling summary."""
+        update_fn = getattr(self._session_store, "update_summary", None)
+        if not callable(update_fn):
+            return
+
+        candidates: list[tuple[str, str]] = []
+        if privacy_google_only:
+            if "gemini" in self._provider_manager.providers:
+                gem = self._provider_manager.get_provider("gemini")
+                candidates.append(("gemini", gem.default_model))
+        else:
+            if "gemini" in self._provider_manager.providers:
+                gem = self._provider_manager.get_provider("gemini")
+                candidates.append(("gemini", gem.default_model))
+            if (
+                preferred_provider in self._provider_manager.providers
+                and all(pid != preferred_provider for pid, _ in candidates)
+            ):
+                candidates.append((preferred_provider, preferred_model))
+
+        if not candidates:
+            return
+
+        prompt_text = build_compaction_prompt(session.summary, messages)
+        compact_msg = Message(
+            id=f"msg_{uuid.uuid4().hex[:12]}",
+            session_id=session.id,
+            role=Role.USER,
+            content=prompt_text,
+            created_at_ms=self._now_ms(),
+        )
+        compact_system = (
+            "You are a precise conversation summarizer. Produce concise, factual bullet "
+            "points with no preamble or meta-commentary."
+        )
+
+        for pid, model_id in candidates:
+            provider = self._provider_manager.get_provider(pid)
+            chunks: list[str] = []
+            try:
+                async for event in provider.stream_turn(
+                    messages=[compact_msg],
+                    system_prompt=compact_system,
+                    model=model_id,
+                    tools=[],
+                    options=None,
+                ):
+                    if isinstance(event, TextDeltaEvent):
+                        chunks.append(event.delta)
+                summary_text = "".join(chunks).strip()
+                if summary_text:
+                    await update_fn(session.id, summary_text, through_seq)
+                    return
+            except Exception as exc:
+                logger.debug(
+                    "Compaction attempt on %s/%s failed: %s",
+                    pid,
+                    model_id,
+                    exc,
+                )
+                continue
 
     async def set_provider(
         self,
@@ -1667,16 +1820,31 @@ class Orchestrator:
             chunk_seq = 0
             tool_rounds_executed = 0
             max_tool_rounds = self._config.max_tool_rounds
+            latest_ctx = None
 
             while True:
-                request_messages = (
-                    list(turn_messages) if context_isolated else list(full_history)
-                )
+                if context_isolated:
+                    request_messages = list(turn_messages)
+                    summary_block = ""
+                else:
+                    latest_ctx = build_request_context(
+                        full_history,
+                        session_summary=session.summary,
+                        summary_through_seq=session.summary_through_seq,
+                        max_tokens=self._config.context_max_tokens,
+                        recent_messages=self._config.context_recent_messages,
+                        tool_output_max_chars=self._config.context_tool_output_max_chars,
+                    )
+                    request_messages = latest_ctx.messages
+                    summary_block = latest_ctx.summary_block
                 round_text_parts: list[str] = []
                 round_tool_calls: list[ToolCall] = []
                 round_provider_metadata: dict[str, Any] = {}
                 fallback_error_emitted = False
-                effective_system_prompt = await self._effective_system_prompt(user_msg.content)
+                effective_system_prompt = await self._effective_system_prompt(
+                    user_msg.content,
+                    summary_block=summary_block,
+                )
                 if prefetched_email_context:
                     effective_system_prompt = (
                         f"{effective_system_prompt}\n\n"
@@ -1811,6 +1979,25 @@ class Orchestrator:
                         provider_metadata=round_provider_metadata,
                     )
                     final_msg = await self._session_store.append_message(session.id, final_msg)
+                    if not context_isolated:
+                        post_turn_ctx = build_request_context(
+                            [*full_history, final_msg],
+                            session_summary=session.summary,
+                            summary_through_seq=session.summary_through_seq,
+                            max_tokens=self._config.context_max_tokens,
+                            recent_messages=self._config.context_recent_messages,
+                            tool_output_max_chars=self._config.context_tool_output_max_chars,
+                        )
+                        if post_turn_ctx.needs_compaction:
+                            self._schedule_compaction(
+                                session=session,
+                                messages=post_turn_ctx.compactable_messages,
+                                through_seq=post_turn_ctx.compact_through_seq,
+                                preferred_provider=active_provider,
+                                preferred_model=active_model,
+                                privacy_google_only=prior_has_gmail
+                                or route.reason == "privacy_google_only",
+                            )
                     if should_speak and self._voice_controller is not None:
                         self._voice_controller.flush_speech()
                         if self._voice_controller.is_speaking_or_queued:

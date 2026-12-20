@@ -200,6 +200,8 @@ class ProviderRouter:
         balance_turn_index: int | None = None,
         balanced_pool: Sequence[tuple[str, str]] | None = None,
         previous_turn_had_code: bool = False,
+        sticky_provider: str | None = None,
+        sticky_model: str | None = None,
     ) -> RouteDecision:
         """Select primary and fallback (provider_id, model) for a single user turn."""
         # Hard privacy lock: email turns stay strictly on Google Gemini (no third-party fallback).
@@ -278,6 +280,27 @@ class ProviderRouter:
             primary_id = "gemini"
             primary_model = _GEMINI_DEEP_REASONING_MODEL
             reason = "auto_deep_reasoning"
+        elif (
+            sticky_provider is not None
+            and _key_available(available_keys, sticky_provider)
+        ):
+            primary_id = sticky_provider
+            if sticky_model:
+                primary_model = sticky_model
+            else:
+                matched_model = next(
+                    (m for pid, m in ready_pool if pid == sticky_provider),
+                    None,
+                )
+                if matched_model is not None:
+                    primary_model = matched_model
+                elif sticky_provider == "gemini":
+                    primary_model = default_gemini_model
+                elif sticky_provider == "ollama":
+                    primary_model = default_ollama_model
+                else:
+                    primary_model = default_groq_model
+            reason = "auto_thread_sticky"
         elif is_coding_prompt or previous_turn_had_code:
             if available_keys is not None:
                 allowed_providers = {pid for pid, ok in available_keys.items() if ok}

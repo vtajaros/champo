@@ -69,7 +69,7 @@ class ProviderManager:
         active_model: str | None = None,
         routing_mode: RoutingMode = RoutingMode.MANUAL,
         fallback_enabled: bool = True,
-        context_transfer_policy: ContextTransferPolicy = ContextTransferPolicy.ASK,
+        context_transfer_policy: ContextTransferPolicy = ContextTransferPolicy.CARRY_OVER,
         thinking_level: ThinkingLevel | None = None,
         router: ProviderRouter | None = None,
     ) -> None:
@@ -216,6 +216,8 @@ class ProviderManager:
         model_override: str | None = None,
         force_auto: bool = False,
         previous_turn_had_code: bool = False,
+        sticky_provider: str | None = None,
+        sticky_model: str | None = None,
     ) -> RouteDecision:
         """Resolve a RouteDecision using current manager state and live key availability."""
         available_keys = await self._provider_availability()
@@ -277,9 +279,22 @@ class ProviderManager:
 
         effective_mode = RoutingMode.AUTO if force_auto else self.routing_mode
         balance_idx: int | None = None
-        if effective_mode is RoutingMode.AUTO:
+        if effective_mode is RoutingMode.AUTO and sticky_provider is None:
             balance_idx = self._auto_turn_counter
             self._auto_turn_counter += 1
+
+        resolved_sticky_provider = (
+            sticky_provider
+            if (sticky_provider is not None and sticky_provider in self.providers)
+            else None
+        )
+        resolved_sticky_model: str | None = None
+        if resolved_sticky_provider is not None:
+            prov_obj = self.providers[resolved_sticky_provider]
+            if sticky_model is not None and prov_obj.get_model_spec(sticky_model) is not None:
+                resolved_sticky_model = sticky_model
+            else:
+                resolved_sticky_model = prov_obj.default_model
 
         return self.router.decide(
             user_text,
@@ -296,6 +311,8 @@ class ProviderManager:
             balance_turn_index=balance_idx,
             balanced_pool=balanced_pool,
             previous_turn_had_code=previous_turn_had_code,
+            sticky_provider=resolved_sticky_provider,
+            sticky_model=resolved_sticky_model,
         )
 
     def record_usage(self, usage: Usage, *, provider_id: str | None = None) -> None:

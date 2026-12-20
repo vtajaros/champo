@@ -186,6 +186,8 @@ class Session(BaseModel):
 
     id: str
     provider_scope: str | None = None
+    summary: str = ""
+    summary_through_seq: int = 0
     created_at_ms: int
     updated_at_ms: int
 

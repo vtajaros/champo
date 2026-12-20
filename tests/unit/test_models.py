@@ -287,7 +287,7 @@ def test_config_defaults_and_socket_path_resolution(monkeypatch: pytest.MonkeyPa
     assert cfg.default_gemini_model == "gemini-3.5-flash-lite"
     assert cfg.routing_mode is RoutingMode.AUTO
     assert cfg.fallback_enabled is True
-    assert cfg.context_transfer_policy is ContextTransferPolicy.ASK
+    assert cfg.context_transfer_policy is ContextTransferPolicy.CARRY_OVER
     assert cfg.thinking_level is None
     assert cfg.enable_dev_tools is False
     assert cfg.confirm_timeout_sec == 60.0

@@ -31,6 +31,13 @@ class SessionStore(Protocol):
         provider_scope: str | None,
     ) -> Session: ...
 
+    async def update_summary(
+        self,
+        session_id: str,
+        summary: str,
+        summary_through_seq: int,
+    ) -> Session: ...
+
     async def append_message(self, session_id: str, message: Message) -> Message: ...
 
     async def list_messages(
@@ -99,6 +106,28 @@ class InMemorySessionStore:
         updated = session.model_copy(
             update={
                 "provider_scope": provider_scope,
+                "updated_at_ms": self._now_ms(),
+            },
+            deep=True,
+        )
+        self._sessions[session_id] = updated
+        return updated.model_copy(deep=True)
+
+    async def update_summary(
+        self,
+        session_id: str,
+        summary: str,
+        summary_through_seq: int,
+    ) -> Session:
+        """Update the rolling conversation summary and watermark seq for a session."""
+        session = self._sessions.get(session_id)
+        if session is None:
+            raise ChampoError(ErrorCode.NOT_FOUND, f"Session not found: {session_id}")
+
+        updated = session.model_copy(
+            update={
+                "summary": summary,
+                "summary_through_seq": summary_through_seq,
                 "updated_at_ms": self._now_ms(),
             },
             deep=True,

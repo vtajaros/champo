@@ -86,7 +86,10 @@ class ChampoConfig(BaseSettings):
     default_ollama_model: str = "qwen3:4b"
     routing_mode: RoutingMode = RoutingMode.AUTO
     fallback_enabled: bool = True
-    context_transfer_policy: ContextTransferPolicy = ContextTransferPolicy.ASK
+    context_transfer_policy: ContextTransferPolicy = ContextTransferPolicy.CARRY_OVER
+    context_max_tokens: int = 24_000
+    context_recent_messages: int = 12
+    context_tool_output_max_chars: int = 1_200
     thinking_level: ThinkingLevel | None = None
     enable_dev_tools: bool = False
     confirm_timeout_sec: float = 60.0

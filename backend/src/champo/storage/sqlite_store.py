@@ -71,6 +71,8 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         id TEXT PRIMARY KEY,
         title TEXT NOT NULL DEFAULT '',
         provider_scope TEXT,
+        summary TEXT NOT NULL DEFAULT '',
+        summary_through_seq INTEGER NOT NULL DEFAULT 0,
         created_at_ms INTEGER NOT NULL,
         updated_at_ms INTEGER NOT NULL,
         is_active INTEGER NOT NULL DEFAULT 0,
@@ -179,12 +181,20 @@ class SqliteMemoryStore:
 
             for stmt in _SCHEMA_STATEMENTS:
                 await conn.execute(stmt)
-            # Idempotent migration for existing databases created before is_pinned existed.
+            # Idempotent migrations for existing databases.
             col_cur = await conn.execute("PRAGMA table_info(sessions)")
             existing_cols = {str(r["name"]) for r in await col_cur.fetchall()}
             if "is_pinned" not in existing_cols:
                 await conn.execute(
                     "ALTER TABLE sessions ADD COLUMN is_pinned INTEGER NOT NULL DEFAULT 0"
+                )
+            if "summary" not in existing_cols:
+                await conn.execute(
+                    "ALTER TABLE sessions ADD COLUMN summary TEXT NOT NULL DEFAULT ''"
+                )
+            if "summary_through_seq" not in existing_cols:
+                await conn.execute(
+                    "ALTER TABLE sessions ADD COLUMN summary_through_seq INTEGER NOT NULL DEFAULT 0"
                 )
             await conn.commit()
 
@@ -201,11 +211,18 @@ class SqliteMemoryStore:
 
     @staticmethod
     def _row_to_session(row: aiosqlite.Row) -> Session:
+        keys = set(row.keys())
         return Session(
             id=str(row["id"]),
             provider_scope=str(row["provider_scope"])
             if row["provider_scope"] is not None
             else None,
+            summary=str(row["summary"]) if "summary" in keys and row["summary"] is not None else "",
+            summary_through_seq=(
+                int(row["summary_through_seq"])
+                if "summary_through_seq" in keys and row["summary_through_seq"] is not None
+                else 0
+            ),
             created_at_ms=int(row["created_at_ms"]),
             updated_at_ms=int(row["updated_at_ms"]),
         )
@@ -266,7 +283,7 @@ class SqliteMemoryStore:
         conn = await self._require_conn()
         cursor = await conn.execute(
             """
-            SELECT id, provider_scope, created_at_ms, updated_at_ms
+            SELECT id, provider_scope, summary, summary_through_seq, created_at_ms, updated_at_ms
             FROM sessions
             WHERE is_active = 1
             ORDER BY updated_at_ms DESC
@@ -321,7 +338,7 @@ class SqliteMemoryStore:
         conn = await self._require_conn()
         cursor = await conn.execute(
             """
-            SELECT id, provider_scope, created_at_ms, updated_at_ms
+            SELECT id, provider_scope, summary, summary_through_seq, created_at_ms, updated_at_ms
             FROM sessions
             WHERE id = ?
             """,
@@ -353,6 +370,37 @@ class SqliteMemoryStore:
         await conn.commit()
         return existing.model_copy(
             update={"provider_scope": provider_scope, "updated_at_ms": now},
+            deep=True,
+        )
+
+    async def update_summary(
+        self,
+        session_id: str,
+        summary: str,
+        summary_through_seq: int,
+    ) -> Session:
+        """Persist an updated rolling thread summary and its watermark sequence."""
+        conn = await self._require_conn()
+        existing = await self.get_session(session_id)
+        if existing is None:
+            raise ChampoError(ErrorCode.NOT_FOUND, f"Session not found: {session_id}")
+
+        now = self._now_ms()
+        await conn.execute(
+            """
+            UPDATE sessions
+            SET summary = ?, summary_through_seq = ?, updated_at_ms = ?
+            WHERE id = ?
+            """,
+            (summary, summary_through_seq, now, session_id),
+        )
+        await conn.commit()
+        return existing.model_copy(
+            update={
+                "summary": summary,
+                "summary_through_seq": summary_through_seq,
+                "updated_at_ms": now,
+            },
             deep=True,
         )
 
