@@ -292,16 +292,32 @@ impl IpcHub {
                 }
             }
             ClientRequest::ToolConfirm {
-                req_id, confirm_id, ..
+                req_id,
+                confirm_id,
+                approved,
             } => {
+                let resolved = self
+                    .orchestrator
+                    .resolve_confirmation(&confirm_id, approved);
+                if !resolved {
+                    let resp = make_response(
+                        req_id.as_deref(),
+                        false,
+                        None,
+                        Some(&format!(
+                            "Confirmation '{confirm_id}' not found or already resolved."
+                        )),
+                        Some(ErrorCode::NotFound),
+                    );
+                    self.send_to_client(client_id, &resp).await;
+                    return;
+                }
                 let resp = make_response(
                     req_id.as_deref(),
-                    false,
+                    true,
+                    Some(json!({ "confirm_id": confirm_id, "approved": approved })),
                     None,
-                    Some(&format!(
-                        "Confirmation '{confirm_id}' not found or already resolved."
-                    )),
-                    Some(ErrorCode::NotFound),
+                    None,
                 );
                 self.send_to_client(client_id, &resp).await;
                 Ok(())
@@ -816,7 +832,9 @@ mod tests {
             ContextTransferPolicy::Ask,
             None,
         ));
-        let orch = Orchestrator::new(cfg, store.clone(), SecretStore::env_only(), pm);
+        let tool_registry = Arc::new(crate::tools::registry::ToolRegistry::new());
+        crate::tools::builtin::register_builtin_tools(&tool_registry);
+        let orch = Orchestrator::new(cfg, store.clone(), SecretStore::env_only(), pm, tool_registry);
         let hub = IpcHub::new(orch).await;
         let bound = BoundSocket::bind(&sock_path).unwrap();
         let (tx_stop, rx_stop) = tokio::sync::watch::channel(false);

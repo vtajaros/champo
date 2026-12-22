@@ -8,3 +8,4 @@ pub mod orchestrator;
 pub mod providers;
 pub mod secrets;
 pub mod storage;
+pub mod tools;

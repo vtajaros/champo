@@ -7,6 +7,13 @@ use champo_daemon::providers::openai_compat::OpenAiCompatProvider;
 use champo_daemon::providers::AiProvider;
 use champo_daemon::secrets::SecretStore;
 use champo_daemon::storage::SqliteMemoryStore;
+use champo_daemon::tools::builtin::register_builtin_tools;
+use champo_daemon::tools::desktop::gmail::GmailInboxNotifier;
+use champo_daemon::tools::desktop::register_desktop_tools;
+use champo_daemon::tools::mcp::McpManager;
+use champo_daemon::tools::memory::register_memory_tools;
+use champo_daemon::tools::rag::{register_rag_tools, LocalKnowledgeIndex};
+use champo_daemon::tools::registry::ToolRegistry;
 use champo_proto::AssistantState;
 use std::env;
 use std::path::PathBuf;
@@ -17,7 +24,7 @@ use tokio::process::Command;
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::watch;
 use tokio::time::{sleep, timeout};
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 struct CliArgs {
     dev_tools: bool,
@@ -119,6 +126,21 @@ async fn main() -> ExitCode {
         }
     }
 
+    let tool_registry = Arc::new(ToolRegistry::new());
+    register_builtin_tools(&tool_registry);
+    register_desktop_tools(&tool_registry);
+    register_memory_tools(&tool_registry, store.clone());
+
+    match LocalKnowledgeIndex::open(&cfg.knowledge_db_path) {
+        Ok(idx) => {
+            register_rag_tools(&tool_registry, idx, cfg.knowledge_dirs.clone());
+        }
+        Err(err) => warn!(error = %err, "Failed to initialize LocalKnowledgeIndex"),
+    }
+
+    let mcp_manager = McpManager::new(cfg.mcp_servers.clone());
+    mcp_manager.start(&tool_registry).await;
+
     let bound = match BoundSocket::bind(&cfg.socket_path) {
         Ok(b) => b,
         Err(err) => {
@@ -173,8 +195,15 @@ async fn main() -> ExitCode {
         cfg.thinking_level,
     ));
 
-    let orchestrator = Orchestrator::new(cfg, store, secrets, provider_manager);
+    let orchestrator = Orchestrator::new(cfg, store, secrets, provider_manager, tool_registry);
     let hub = IpcHub::new(orchestrator).await;
+
+    let gmail_poll_sec: f64 = env::var("CHAMPO_GMAIL_POLL_INTERVAL_SEC")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(300.0);
+    let mut gmail_notifier = GmailInboxNotifier::new(gmail_poll_sec);
+    gmail_notifier.start();
 
     let socket_activated = bound.socket_activated;
     let (tx_stop, rx_stop) = watch::channel(false);
@@ -196,7 +225,9 @@ async fn main() -> ExitCode {
                 if hub_idle.idle_seconds() < idle_timeout_sec {
                     continue;
                 }
-                if hub_idle.orchestrator.current_state().await != AssistantState::Idle {
+                if hub_idle.orchestrator.current_state().await != AssistantState::Idle
+                    || hub_idle.orchestrator.has_pending_confirmations()
+                {
                     hub_idle.touch_activity();
                     continue;
                 }
@@ -228,5 +259,7 @@ async fn main() -> ExitCode {
     });
 
     serve_ipc(bound, hub, rx_stop).await;
+    gmail_notifier.stop();
+    mcp_manager.close().await;
     ExitCode::SUCCESS
 }

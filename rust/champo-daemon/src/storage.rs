@@ -897,6 +897,37 @@ impl SqliteMemoryStore {
         })
         .await
     }
+
+    pub async fn complete_reminder(
+        &self,
+        reminder_id: &str,
+    ) -> Result<Option<ReminderRecord>, ChampoError> {
+        let rid = reminder_id.to_string();
+        self.run(move |conn| {
+            let existing = conn
+                .query_row(
+                    "SELECT id, text, due_at_ms, status, created_at_ms, completed_at_ms
+                     FROM reminders WHERE id = ?1",
+                    params![rid],
+                    row_to_reminder,
+                )
+                .optional()
+                .map_err(db_err)?;
+            let Some(mut rec) = existing else {
+                return Ok(None);
+            };
+            let now = now_ms();
+            conn.execute(
+                "UPDATE reminders SET status = 'completed', completed_at_ms = ?1 WHERE id = ?2",
+                params![now, rid],
+            )
+            .map_err(db_err)?;
+            rec.status = "completed".to_string();
+            rec.completed_at_ms = Some(now);
+            Ok(Some(rec))
+        })
+        .await
+    }
 }
 
 #[cfg(test)]

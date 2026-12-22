@@ -6,6 +6,9 @@ use crate::providers::router::{is_email_privacy_prompt, is_programming_prompt};
 use crate::providers::{GenerationOptions, StreamEvent};
 use crate::secrets::SecretStore;
 use crate::storage::SqliteMemoryStore;
+use crate::tools::desktop::gmail::is_gmail_tool;
+use crate::tools::registry::{ConfirmationGate, ToolRegistry};
+use crate::tools::{ConfirmationRequest, ToolStatusUpdate};
 use async_trait::async_trait;
 use champo_proto::protocol::{
     make_chat_chunk, make_chat_done, make_error, make_state_changed, make_voice_updated,
@@ -13,7 +16,7 @@ use champo_proto::protocol::{
 };
 use champo_proto::{
     now_ms, ActiveTurnPublic, AssistantState, ChampoError, ContextTransferPolicy, ErrorCode,
-    Message, Role, RoutingMode, Session, SessionListItem, SttMode, ThinkingLevel, Usage,
+    Message, Role, RoutingMode, Session, SessionListItem, SttMode, ThinkingLevel, ToolCall, Usage,
     VoiceStatus,
 };
 use serde_json::{json, Map, Value};
@@ -93,6 +96,8 @@ pub struct Orchestrator {
     pub store: SqliteMemoryStore,
     pub secrets: SecretStore,
     pub providers: Arc<ProviderManager>,
+    pub tool_registry: Arc<ToolRegistry>,
+    pub confirmation_gate: Arc<ConfirmationGate>,
     fsm: Mutex<AssistantFsm>,
     active_turn: Mutex<Option<ActiveTurnHandle>>,
     broadcaster: RwLock<Option<Arc<dyn EventBroadcaster>>>,
@@ -107,6 +112,7 @@ impl Orchestrator {
         store: SqliteMemoryStore,
         secrets: SecretStore,
         providers: Arc<ProviderManager>,
+        tool_registry: Arc<ToolRegistry>,
     ) -> Arc<Self> {
         let tts_enabled = config.tts_enabled;
         let stt_mode = config.stt_mode;
@@ -116,6 +122,8 @@ impl Orchestrator {
             store,
             secrets,
             providers,
+            tool_registry,
+            confirmation_gate: Arc::new(ConfirmationGate::new()),
             fsm: Mutex::new(AssistantFsm::default()),
             active_turn: Mutex::new(None),
             broadcaster: RwLock::new(None),
@@ -133,6 +141,14 @@ impl Orchestrator {
         if let Some(b) = self.broadcaster.read().await.clone() {
             b.broadcast(payload).await;
         }
+    }
+
+    pub fn resolve_confirmation(&self, confirm_id: &str, approved: bool) -> bool {
+        self.confirmation_gate.resolve(confirm_id, approved)
+    }
+
+    pub fn has_pending_confirmations(&self) -> bool {
+        !self.confirmation_gate.list_pending().is_empty()
     }
 
     pub async fn current_state(&self) -> AssistantState {
@@ -219,6 +235,26 @@ impl Orchestrator {
             }
         };
 
+        let pending_payload: Vec<Value> = self
+            .confirmation_gate
+            .list_pending()
+            .into_iter()
+            .map(|req| {
+                json!({
+                    "confirm_id": req.confirm_id,
+                    "turn_id": active_turn_id,
+                    "call_id": req.call_id,
+                    "tool_name": req.tool_name,
+                    "tier": req.tier.as_u8(),
+                    "description": req.description,
+                    "arguments": req.arguments,
+                    "expires_at_ms": req.expires_at_ms,
+                    "remaining_ms": req.remaining_ms,
+                    "auto_open": req.auto_open,
+                })
+            })
+            .collect();
+
         let state = self.current_state().await;
         let active_provider = self.providers.active_provider.read().await.clone();
         let active_model = self.providers.active_model.read().await.clone();
@@ -248,7 +284,7 @@ impl Orchestrator {
             "messages": public_msgs,
             "has_more_messages": has_more,
             "oldest_seq": oldest_seq,
-            "pending_confirmations": [],
+            "pending_confirmations": pending_payload,
             "usage_session": usage_session,
             "voice": voice,
         }))
@@ -335,7 +371,9 @@ impl Orchestrator {
         let target_thinking = match thinking_level {
             Some(explicit) => explicit,
             None => {
-                if target_provider == current_provider && target_model_opt.as_deref() == Some(current_model.as_str()) {
+                if target_provider == current_provider
+                    && target_model_opt.as_deref() == Some(current_model.as_str())
+                {
                     current_thinking
                 } else {
                     None
@@ -351,7 +389,10 @@ impl Orchestrator {
 
         let mut session_reset = false;
         let session = self.store.get_or_create_active().await?;
-        let (msgs, _) = self.store.list_messages(&session.id, HISTORY_PAGE_SIZE, None).await?;
+        let (msgs, _) = self
+            .store
+            .list_messages(&session.id, HISTORY_PAGE_SIZE, None)
+            .await?;
         let has_messages = !msgs.is_empty();
 
         let effective_from = session
@@ -480,7 +521,6 @@ impl Orchestrator {
         let has_images = !saved_user_msg.image_attachments().is_empty();
         let force_local_only = is_email_privacy_prompt(&saved_user_msg.content);
 
-        // Determine thread stickiness & coding continuity from recent history.
         let prev_user = history
             .iter()
             .rev()
@@ -514,7 +554,6 @@ impl Orchestrator {
             )
             .await?;
 
-        // Reserve active turn slot before spawning.
         {
             let mut guard = self.active_turn.lock().await;
             *guard = Some(ActiveTurnHandle {
@@ -577,6 +616,7 @@ impl Orchestrator {
         let Some(h) = handle else {
             return false;
         };
+        self.confirmation_gate.cancel_all();
         if let Some(task) = h.task {
             task.abort();
         }
@@ -609,7 +649,7 @@ impl Orchestrator {
         session: Session,
         user_msg: Message,
         history: Vec<Message>,
-        route: crate::providers::router::RouteDecision,
+        mut route: crate::providers::router::RouteDecision,
         provider_override: Option<String>,
         working_dir: Option<String>,
     ) {
@@ -629,14 +669,15 @@ impl Orchestrator {
             && session.provider_scope.as_deref() != Some(route.provider_id.as_str())
             && policy != ContextTransferPolicy::CarryOver;
 
-        let base_messages = if per_turn_isolated {
+        let mut working_history = if per_turn_isolated {
             vec![user_msg.clone()]
         } else {
             history
         };
+        let mut current_turn_msgs = vec![user_msg.clone()];
 
-        let ctx = build_request_context(
-            &base_messages,
+        let ctx_initial = build_request_context(
+            &working_history,
             &session.summary,
             session.summary_through_seq,
             self.config.context_max_tokens,
@@ -645,9 +686,9 @@ impl Orchestrator {
         );
 
         let mut system_prompt = DEFAULT_SYSTEM_PROMPT.to_string();
-        if !ctx.summary_block.is_empty() {
+        if !ctx_initial.summary_block.is_empty() {
             system_prompt.push_str("\n\n");
-            system_prompt.push_str(&ctx.summary_block);
+            system_prompt.push_str(&ctx_initial.summary_block);
         }
         if let Some(wd) = working_dir.filter(|w| !w.trim().is_empty()) {
             system_prompt.push_str(&format!("\n\n[Active Working Directory]\n{wd}"));
@@ -661,6 +702,9 @@ impl Orchestrator {
             }
         }
 
+        let tool_defs = self
+            .tool_registry
+            .list_definitions(self.config.enable_dev_tools);
         let thinking_level = *self.providers.thinking_level.read().await;
         let gen_opts = GenerationOptions {
             temperature: None,
@@ -668,219 +712,375 @@ impl Orchestrator {
         };
         let allow_history_on_fallback = policy == ContextTransferPolicy::CarryOver;
 
-        let (tx, mut rx) = mpsc::channel::<StreamChunkEnvelope>(64);
-        let providers = Arc::clone(&self.providers);
-        let route_clone = route.clone();
-        let req_msgs = ctx.messages.clone();
-        let turn_msgs = vec![user_msg.clone()];
-        let sys_clone = system_prompt.clone();
-        let stream_task = tokio::spawn(async move {
-            providers
-                .stream_with_fallback(
-                    &route_clone,
-                    &req_msgs,
-                    &turn_msgs,
-                    &sys_clone,
-                    &[], // Phase 3 plugs ToolRegistry schemas in here
-                    Some(&gen_opts),
-                    allow_history_on_fallback,
-                    tx,
-                )
-                .await
-        });
-
-        let mut acc_text = String::new();
         let mut chunk_seq: u64 = 0;
         let mut final_provider = route.provider_id.clone();
         let mut final_model = route.model.clone();
         let mut fallback_used = false;
         let mut context_isolated = per_turn_isolated;
-        let mut final_usage = Usage::default();
-        let mut final_meta = Map::new();
-        let mut reported_fallback = false;
+        let mut total_usage = Usage::default();
+        let mut final_saved_msg: Option<Message> = None;
 
-        while let Some(env) = rx.recv().await {
-            final_provider = env.provider_id.clone();
-            final_model = env.model.clone();
-            if env.fallback_used {
-                fallback_used = true;
-            }
-            if env.context_isolated {
-                context_isolated = true;
-            }
-            if env.stream_reset {
-                acc_text.clear();
-            }
-            if env.fallback_used && !reported_fallback {
-                reported_fallback = true;
-                if let Some(ref ferr) = env.fallback_error {
-                    let err_ev = make_error(
-                        ferr.code,
-                        &format!(
-                            "{} failed ({}); fell back to {} ({}).",
-                            ferr.provider.as_deref().unwrap_or("primary"),
-                            ferr.message,
-                            final_provider,
-                            final_model
-                        ),
-                        true,
-                        ferr.provider.as_deref(),
-                        Some(&turn_id),
-                        None,
-                    );
-                    self.emit(&err_ev).await;
+        let max_rounds = self.config.max_tool_rounds.max(1);
+
+        for round in 0..=max_rounds {
+            let ctx = build_request_context(
+                &working_history,
+                &session.summary,
+                session.summary_through_seq,
+                self.config.context_max_tokens,
+                self.config.context_recent_messages,
+                self.config.context_tool_output_max_chars,
+            );
+            let round_tools = if round < max_rounds {
+                tool_defs.clone()
+            } else {
+                Vec::new()
+            };
+
+            let (tx, mut rx) = mpsc::channel::<StreamChunkEnvelope>(64);
+            let providers = Arc::clone(&self.providers);
+            let route_clone = route.clone();
+            let req_msgs = ctx.messages.clone();
+            let turn_msgs_clone = current_turn_msgs.clone();
+            let sys_clone = system_prompt.clone();
+            let opts_clone = gen_opts.clone();
+            let stream_task = tokio::spawn(async move {
+                providers
+                    .stream_with_fallback(
+                        &route_clone,
+                        &req_msgs,
+                        &turn_msgs_clone,
+                        &sys_clone,
+                        &round_tools,
+                        Some(&opts_clone),
+                        allow_history_on_fallback,
+                        tx,
+                    )
+                    .await
+            });
+
+            let mut acc_text = String::new();
+            let mut round_tool_calls: Vec<ToolCall> = Vec::new();
+            let mut round_meta = Map::new();
+            let mut reported_fallback = false;
+
+            while let Some(env) = rx.recv().await {
+                final_provider = env.provider_id.clone();
+                final_model = env.model.clone();
+                if env.fallback_used {
+                    fallback_used = true;
                 }
-            }
+                if env.context_isolated {
+                    context_isolated = true;
+                }
+                if env.stream_reset {
+                    acc_text.clear();
+                }
+                if env.fallback_used && !reported_fallback {
+                    reported_fallback = true;
+                    if let Some(ref ferr) = env.fallback_error {
+                        let err_ev = make_error(
+                            ferr.code,
+                            &format!(
+                                "{} failed ({}); fell back to {} ({}).",
+                                ferr.provider.as_deref().unwrap_or("primary"),
+                                ferr.message,
+                                final_provider,
+                                final_model
+                            ),
+                            true,
+                            ferr.provider.as_deref(),
+                            Some(&turn_id),
+                            None,
+                        );
+                        self.emit(&err_ev).await;
+                    }
+                }
 
-            match env.event {
-                StreamEvent::TextDelta(delta) => {
-                    acc_text.push_str(&delta);
-                    chunk_seq += 1;
-                    {
-                        let mut guard = self.active_turn.lock().await;
-                        if let Some(ref mut h) = *guard {
-                            if h.pub_state.turn_id == turn_id {
-                                h.pub_state.provider = final_provider.clone();
-                                h.pub_state.model = final_model.clone();
-                                h.pub_state.partial_text.push_str(&delta);
-                                h.pub_state.last_seq = chunk_seq;
+                match env.event {
+                    StreamEvent::TextDelta(delta) => {
+                        acc_text.push_str(&delta);
+                        chunk_seq += 1;
+                        {
+                            let mut guard = self.active_turn.lock().await;
+                            if let Some(ref mut h) = *guard {
+                                if h.pub_state.turn_id == turn_id {
+                                    h.pub_state.provider = final_provider.clone();
+                                    h.pub_state.model = final_model.clone();
+                                    h.pub_state.partial_text.push_str(&delta);
+                                    h.pub_state.last_seq = chunk_seq;
+                                }
                             }
                         }
+                        let ev = make_chat_chunk(
+                            &turn_id,
+                            chunk_seq,
+                            &delta,
+                            &final_provider,
+                            &final_model,
+                        );
+                        self.emit(&ev).await;
                     }
-                    let ev = make_chat_chunk(
-                        &turn_id,
-                        chunk_seq,
-                        &delta,
-                        &final_provider,
-                        &final_model,
-                    );
-                    self.emit(&ev).await;
-                }
-                StreamEvent::ToolCall(_) => {
-                    // Phase 3 wires full bounded tool execution loop + Tier-2 gate
-                }
-                StreamEvent::TurnComplete {
-                    usage,
-                    provider_metadata,
-                    ..
-                } => {
-                    final_usage = usage;
-                    final_meta = provider_metadata;
+                    StreamEvent::ToolCall(tc) => {
+                        round_tool_calls.push(tc);
+                    }
+                    StreamEvent::TurnComplete {
+                        usage,
+                        provider_metadata,
+                        ..
+                    } => {
+                        total_usage.prompt_tokens += usage.prompt_tokens;
+                        total_usage.completion_tokens += usage.completion_tokens;
+                        round_meta = provider_metadata;
+                    }
                 }
             }
-        }
 
-        let stream_res = stream_task.await;
-        match stream_res {
-            Ok(Ok(())) => {
-                let saved_msg = if !acc_text.is_empty() {
-                    let asst = Message {
+            let stream_res = stream_task.await;
+            match stream_res {
+                Ok(Ok(())) => {
+                    if round_tool_calls.is_empty() {
+                        if !acc_text.is_empty() {
+                            let asst = Message {
+                                id: format!("msg_{}", &Uuid::new_v4().simple().to_string()[..12]),
+                                session_id: session.id.clone(),
+                                seq: 0,
+                                role: Role::Assistant,
+                                content: acc_text,
+                                tool_calls: Vec::new(),
+                                tool_result: None,
+                                provider: Some(final_provider.clone()),
+                                model: Some(final_model.clone()),
+                                created_at_ms: now_ms(),
+                                attachments: Vec::new(),
+                                provider_metadata: round_meta,
+                            };
+                            final_saved_msg = self.store.append_message(&session.id, asst).await.ok();
+                        }
+                        break;
+                    }
+
+                    // Persist assistant tool-call message
+                    let asst_tc_msg = Message {
                         id: format!("msg_{}", &Uuid::new_v4().simple().to_string()[..12]),
                         session_id: session.id.clone(),
                         seq: 0,
                         role: Role::Assistant,
                         content: acc_text,
-                        tool_calls: Vec::new(),
+                        tool_calls: round_tool_calls.clone(),
                         tool_result: None,
                         provider: Some(final_provider.clone()),
                         model: Some(final_model.clone()),
                         created_at_ms: now_ms(),
                         attachments: Vec::new(),
-                        provider_metadata: final_meta,
+                        provider_metadata: round_meta,
                     };
-                    self.store.append_message(&session.id, asst).await.ok()
-                } else {
-                    None
-                };
+                    if let Ok(saved) = self.store.append_message(&session.id, asst_tc_msg).await {
+                        working_history.push(saved.clone());
+                        current_turn_msgs.push(saved);
+                    }
 
-                let _ = self
-                    .store
-                    .set_provider_scope(&session.id, Some(final_provider.clone()))
-                    .await;
+                    let _ = self
+                        .transition_state(
+                            AssistantState::Executing,
+                            Some(&turn_id),
+                            "executing_tools",
+                        )
+                        .await;
 
-                self.clear_active_turn(&turn_id).await;
-                let pub_msg = saved_msg.as_ref().map(|m| m.to_public());
-                let done_ev = make_chat_done(
-                    &turn_id,
-                    &session.id,
-                    false,
-                    pub_msg.as_ref(),
-                    &final_provider,
-                    &final_model,
-                    fallback_used,
-                    context_isolated,
-                    final_usage,
-                );
-                self.emit(&done_ev).await;
-                let _ = self
-                    .transition_state(AssistantState::Idle, Some(&turn_id), "turn_complete")
-                    .await;
+                    let mut touched_gmail = false;
+                    for tc in &round_tool_calls {
+                        if is_gmail_tool(&tc.name) {
+                            touched_gmail = true;
+                        }
+                        let tid_status = turn_id.clone();
+                        let orch_status = Arc::clone(&self);
+                        let tid_confirm = turn_id.clone();
+                        let orch_confirm = Arc::clone(&self);
 
-                // Background rolling summary compaction when threshold reached.
-                if ctx.needs_compaction && ctx.compact_through_seq > session.summary_through_seq {
-                    let orch_bg = Arc::clone(&self);
-                    let sid_bg = session.id.clone();
-                    let prior_sum = session.summary.clone();
-                    let compact_msgs = ctx.compactable_messages;
-                    let through_seq = ctx.compact_through_seq;
-                    let pid_bg = final_provider.clone();
-                    let model_bg = final_model.clone();
-                    tokio::spawn(async move {
-                        orch_bg
-                            .run_compaction(
-                                sid_bg,
-                                prior_sum,
-                                compact_msgs,
-                                through_seq,
-                                pid_bg,
-                                model_bg,
+                        let result = self
+                            .tool_registry
+                            .execute_call(
+                                tc,
+                                self.config.enable_dev_tools,
+                                &self.confirmation_gate,
+                                self.config.confirm_timeout_sec,
+                                move |update: ToolStatusUpdate| {
+                                    let tid = tid_status.clone();
+                                    let orch = Arc::clone(&orch_status);
+                                    async move {
+                                        let mut payload = json!({
+                                            "type": "tool.status",
+                                            "turn_id": tid,
+                                            "call_id": update.call_id,
+                                            "tool_name": update.tool_name,
+                                            "tier": update.tier.as_u8(),
+                                            "status": update.status,
+                                            "summary": update.summary,
+                                            "toast": update.toast,
+                                        });
+                                        if let Some(obj) = payload.as_object_mut() {
+                                            if !update.detail.is_empty() {
+                                                obj.insert("detail".into(), json!(update.detail));
+                                            }
+                                            if let Some(od) = update.output_dir {
+                                                obj.insert("output_dir".into(), json!(od));
+                                            }
+                                        }
+                                        orch.emit(&payload).await;
+                                    }
+                                },
+                                move |req: ConfirmationRequest| {
+                                    let tid = tid_confirm.clone();
+                                    let orch = Arc::clone(&orch_confirm);
+                                    async move {
+                                        let payload = json!({
+                                            "type": "tool.confirm_request",
+                                            "confirm_id": req.confirm_id,
+                                            "turn_id": tid,
+                                            "call_id": req.call_id,
+                                            "tool_name": req.tool_name,
+                                            "tier": req.tier.as_u8(),
+                                            "description": req.description,
+                                            "arguments": req.arguments,
+                                            "expires_at_ms": req.expires_at_ms,
+                                            "remaining_ms": req.remaining_ms,
+                                            "auto_open": req.auto_open,
+                                        });
+                                        orch.emit(&payload).await;
+                                    }
+                                },
                             )
                             .await;
-                    });
+
+                        let tool_msg = Message {
+                            id: format!("msg_{}", &Uuid::new_v4().simple().to_string()[..12]),
+                            session_id: session.id.clone(),
+                            seq: 0,
+                            role: Role::Tool,
+                            content: result.content.clone(),
+                            tool_calls: Vec::new(),
+                            tool_result: Some(result),
+                            provider: None,
+                            model: None,
+                            created_at_ms: now_ms(),
+                            attachments: Vec::new(),
+                            provider_metadata: Map::new(),
+                        };
+                        if let Ok(saved) = self.store.append_message(&session.id, tool_msg).await {
+                            working_history.push(saved.clone());
+                            current_turn_msgs.push(saved);
+                        }
+                    }
+
+                    // Enforce Gmail privacy lock if a Gmail tool ran under a non-Gemini route.
+                    if touched_gmail && route.provider_id != "gemini" {
+                        route.provider_id = "gemini".to_string();
+                        route.model = self.config.default_gemini_model.clone();
+                        route.fallback_provider_id = None;
+                        route.fallback_model = None;
+                        route.fallback_chain.clear();
+                        route.reason = "privacy_google_only".to_string();
+                    }
+
+                    let _ = self
+                        .transition_state(
+                            AssistantState::Processing,
+                            Some(&turn_id),
+                            "streaming_response",
+                        )
+                        .await;
                 }
-            }
-            Ok(Err(err)) => {
-                self.clear_active_turn(&turn_id).await;
-                let err_ev = make_error(
-                    err.code,
-                    &err.message,
-                    false,
-                    err.provider.as_deref().or(Some(&final_provider)),
-                    Some(&turn_id),
-                    None,
-                );
-                self.emit(&err_ev).await;
-                let done_ev = make_chat_done(
-                    &turn_id,
-                    &session.id,
-                    false,
-                    None,
-                    &final_provider,
-                    &final_model,
-                    fallback_used,
-                    context_isolated,
-                    final_usage,
-                );
-                self.emit(&done_ev).await;
-                self.recover_error_to_idle(Some(&turn_id), "provider_error")
-                    .await;
-            }
-            Err(join_err) => {
-                if !join_err.is_cancelled() {
+                Ok(Err(err)) => {
                     self.clear_active_turn(&turn_id).await;
                     let err_ev = make_error(
-                        ErrorCode::Unknown,
-                        &format!("Turn task failed: {join_err}"),
+                        err.code,
+                        &err.message,
                         false,
-                        Some(&final_provider),
+                        err.provider.as_deref().or(Some(&final_provider)),
                         Some(&turn_id),
                         None,
                     );
                     self.emit(&err_ev).await;
-                    self.recover_error_to_idle(Some(&turn_id), "internal_error")
+                    let done_ev = make_chat_done(
+                        &turn_id,
+                        &session.id,
+                        false,
+                        None,
+                        &final_provider,
+                        &final_model,
+                        fallback_used,
+                        context_isolated,
+                        total_usage,
+                    );
+                    self.emit(&done_ev).await;
+                    self.recover_error_to_idle(Some(&turn_id), "provider_error")
                         .await;
+                    return;
+                }
+                Err(join_err) => {
+                    if !join_err.is_cancelled() {
+                        self.clear_active_turn(&turn_id).await;
+                        let err_ev = make_error(
+                            ErrorCode::Unknown,
+                            &format!("Turn task failed: {join_err}"),
+                            false,
+                            Some(&final_provider),
+                            Some(&turn_id),
+                            None,
+                        );
+                        self.emit(&err_ev).await;
+                        self.recover_error_to_idle(Some(&turn_id), "internal_error")
+                            .await;
+                    }
+                    return;
                 }
             }
+        }
+
+        let _ = self
+            .store
+            .set_provider_scope(&session.id, Some(final_provider.clone()))
+            .await;
+
+        self.clear_active_turn(&turn_id).await;
+        let pub_msg = final_saved_msg.as_ref().map(|m| m.to_public());
+        let done_ev = make_chat_done(
+            &turn_id,
+            &session.id,
+            false,
+            pub_msg.as_ref(),
+            &final_provider,
+            &final_model,
+            fallback_used,
+            context_isolated,
+            total_usage,
+        );
+        self.emit(&done_ev).await;
+        let _ = self
+            .transition_state(AssistantState::Idle, Some(&turn_id), "turn_complete")
+            .await;
+
+        if ctx_initial.needs_compaction && ctx_initial.compact_through_seq > session.summary_through_seq {
+            let orch_bg = Arc::clone(&self);
+            let sid_bg = session.id.clone();
+            let prior_sum = session.summary.clone();
+            let compact_msgs = ctx_initial.compactable_messages;
+            let through_seq = ctx_initial.compact_through_seq;
+            let pid_bg = final_provider.clone();
+            let model_bg = final_model.clone();
+            tokio::spawn(async move {
+                orch_bg
+                    .run_compaction(
+                        sid_bg,
+                        prior_sum,
+                        compact_msgs,
+                        through_seq,
+                        pid_bg,
+                        model_bg,
+                    )
+                    .await;
+            });
         }
     }
 
