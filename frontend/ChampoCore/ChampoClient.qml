@@ -314,7 +314,7 @@ Item {
                 if (msg.turn_id) {
                     root.activeTurnId = String(msg.turn_id);
                 }
-                if (root.state === "THINKING" && root.turnStartedMs === 0) {
+                if (root.state === "PROCESSING" && root.turnStartedMs === 0) {
                     root._startTurnTimer();
                 }
             }

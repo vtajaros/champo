@@ -150,11 +150,14 @@ impl SoundEffectsPlayer {
             else {
                 return;
             };
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(pcm).await;
-                drop(stdin);
-            }
-            let _ = child.wait().await;
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(3), async move {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(pcm).await;
+                    drop(stdin);
+                }
+                let _ = child.wait().await;
+            })
+            .await;
         });
         true
     }

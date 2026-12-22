@@ -18,6 +18,7 @@ const FRAME_MS: u64 = 32;
 
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 static WAKE_SIGNAL_RECEIVED: AtomicBool = AtomicBool::new(false);
+static RELOAD_SIGNAL_RECEIVED: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn handle_shutdown_signal(_sig: libc::c_int) {
     SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
@@ -25,6 +26,10 @@ extern "C" fn handle_shutdown_signal(_sig: libc::c_int) {
 
 extern "C" fn handle_wake_signal(_sig: libc::c_int) {
     WAKE_SIGNAL_RECEIVED.store(true, Ordering::SeqCst);
+}
+
+extern "C" fn handle_reload_signal(_sig: libc::c_int) {
+    RELOAD_SIGNAL_RECEIVED.store(true, Ordering::SeqCst);
 }
 
 fn install_signal_handlers() {
@@ -41,6 +46,12 @@ fn install_signal_handlers() {
         sa_usr1.sa_flags = libc::SA_RESTART;
         libc::sigemptyset(&mut sa_usr1.sa_mask);
         libc::sigaction(libc::SIGUSR1, &sa_usr1, std::ptr::null_mut());
+
+        let mut sa_hup: libc::sigaction = std::mem::zeroed();
+        sa_hup.sa_sigaction = handle_reload_signal as *const () as usize;
+        sa_hup.sa_flags = libc::SA_RESTART;
+        libc::sigemptyset(&mut sa_hup.sa_mask);
+        libc::sigaction(libc::SIGHUP, &sa_hup, std::ptr::null_mut());
     }
 }
 
@@ -127,9 +138,10 @@ where
                 let raw = iter
                     .next()
                     .ok_or_else(|| "--max-utterance-ms requires a value".to_string())?;
-                cfg.max_utterance_ms = raw
+                let parsed = raw
                     .parse::<u64>()
                     .map_err(|_| format!("invalid --max-utterance-ms: {raw}"))?;
+                cfg.max_utterance_ms = parsed.clamp(1_000, 22_000);
             }
             "--followup-timeout-ms" => {
                 let raw = iter
@@ -435,6 +447,9 @@ fn run(cfg: EarConfig) -> Result<(), String> {
 
             if WAKE_SIGNAL_RECEIVED.swap(false, Ordering::SeqCst) {
                 wake_signal_bridge.store(true, Ordering::SeqCst);
+            }
+            if RELOAD_SIGNAL_RECEIVED.swap(false, Ordering::SeqCst) {
+                voiceprint.reload_if_changed(true);
             }
 
             decode_s16le_frame(&raw_buf, &mut pcm_frame);

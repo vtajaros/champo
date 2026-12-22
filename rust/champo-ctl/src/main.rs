@@ -97,6 +97,7 @@ fn run(cli: CliArgs) -> Result<(), String> {
     let reader_stream = stream
         .try_clone()
         .map_err(|e| format!("failed to clone unix stream: {e}"))?;
+    let _ = reader_stream.set_read_timeout(Some(std::time::Duration::from_secs(120)));
 
     let mut client = NdjsonClient::new(BufReader::new(reader_stream), stream);
 
@@ -107,16 +108,27 @@ fn run(cli: CliArgs) -> Result<(), String> {
             Ok(())
         }
         Command::Ask(text) => {
-            let _ = client.send_hello(Some(&["chat.chunk", "chat.done", "error"]))?;
+            let _ = client.send_hello(Some(&[
+                "chat.chunk",
+                "chat.done",
+                "error",
+                "tool.confirm_request",
+            ]))?;
             let mut stdout = io::stdout().lock();
             client.ask(&text, &mut stdout)
         }
         Command::Repl => {
             use std::io::{BufRead, Write};
-            let _ = client.send_hello(Some(&["chat.chunk", "chat.done", "error", "tool.status"]))?;
+            let _ = client.send_hello(Some(&[
+                "chat.chunk",
+                "chat.done",
+                "error",
+                "tool.status",
+                "tool.confirm_request",
+            ]))?;
             let stdin = io::stdin();
             let mut stdout = io::stdout().lock();
-            writeln!(stdout, "CHAMPO REPL (commands: /reset, /status, /quit)").ok();
+            writeln!(stdout, "CHAMPO REPL (commands: /reset, /cancel, /status, /quit)").ok();
             let mut line = String::new();
             loop {
                 write!(stdout, "you> ").ok();
@@ -139,9 +151,12 @@ fn run(cli: CliArgs) -> Result<(), String> {
                         let resp = client.call_op("chat.reset", None)?;
                         writeln!(stdout, "{resp}").ok();
                     }
+                    "/cancel" => {
+                        let resp = client.call_op("chat.cancel", None)?;
+                        writeln!(stdout, "{resp}").ok();
+                    }
                     "/status" => {
-                        let _ = client.call_op("snapshot.get", None)?;
-                        let snap = client.read_until_type("snapshot")?;
+                        let snap = client.get_snapshot()?;
                         writeln!(stdout, "{snap}").ok();
                     }
                     prompt => {

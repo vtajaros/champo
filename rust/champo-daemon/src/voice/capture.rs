@@ -134,10 +134,13 @@ impl PipeWireRecorder {
 
         let resolved_target = if self.target == "auto_internal" {
             resolve_internal_mic_source().await
-        } else if !self.target.trim().is_empty() {
-            Some(self.target.clone())
         } else {
-            None
+            let trimmed = self.target.trim();
+            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("default") {
+                Some(trimmed.to_string())
+            } else {
+                None
+            }
         };
 
         let mut cmd = Command::new(pw_record);
@@ -212,8 +215,19 @@ impl PipeWireRecorder {
             .take()
             .ok_or_else(|| ChampoError::invalid_request("No active microphone capture."))?;
 
-        let _ = active.child.kill().await;
-        let _ = active.child.wait().await;
+        if let Some(pid) = active.child.id() {
+            // Graceful SIGTERM so pw-record flushes trailing audio before SIGKILL fallback.
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGTERM);
+            }
+        }
+        if timeout(Duration::from_millis(300), active.child.wait())
+            .await
+            .is_err()
+        {
+            let _ = active.child.kill().await;
+            let _ = active.child.wait().await;
+        }
         let _ = timeout(Duration::from_millis(500), &mut active.reader_task).await;
 
         let pcm = active.buffer.lock().await;

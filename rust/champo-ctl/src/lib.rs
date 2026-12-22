@@ -116,6 +116,41 @@ impl<R: BufRead, W: Write> NdjsonClient<R, W> {
         self.read_until_response(&req_id)
     }
 
+    /// Sends `snapshot.get` and captures the `"snapshot"` event that arrives before
+    /// (or alongside) the correlated `"response"` frame.
+    pub fn get_snapshot(&mut self) -> Result<Value, String> {
+        let req_id = self.next_req_id();
+        let payload = json!({
+            "op": "snapshot.get",
+            "req_id": req_id,
+        });
+        self.send_raw(&payload)?;
+        let mut snapshot: Option<Value> = None;
+        loop {
+            let frame = self.read_frame()?;
+            let frame_type = frame.get("type").and_then(Value::as_str).unwrap_or("");
+            if frame_type == "snapshot" {
+                snapshot = Some(frame);
+                continue;
+            }
+            if frame_type == "response"
+                && frame.get("req_id").and_then(Value::as_str) == Some(req_id.as_str())
+            {
+                if frame.get("ok").and_then(Value::as_bool) != Some(true) {
+                    let msg = frame
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("snapshot.get failed");
+                    return Err(msg.to_string());
+                }
+                return match snapshot {
+                    Some(s) => Ok(s),
+                    None => self.read_until_type("snapshot"),
+                };
+            }
+        }
+    }
+
     /// Sends `chat.send` and streams `chat.chunk` deltas to `out` until `chat.done`.
     pub fn ask(&mut self, text: &str, out: &mut impl Write) -> Result<(), String> {
         let mut extra = Map::new();
@@ -162,6 +197,41 @@ impl<R: BufRead, W: Write> NdjsonClient<R, W> {
                         }
                     }
                 }
+                "tool.confirm_request" if frame_turn == Some(turn_id.as_str()) => {
+                    if let Some(confirm_id) = frame.get("confirm_id").and_then(Value::as_str) {
+                        let tool_name = frame
+                            .get("tool_name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("tool");
+                        let desc = frame
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let args = frame.get("arguments").cloned().unwrap_or(Value::Null);
+                        let approved = if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                            let _ = writeln!(
+                                out,
+                                "\n[confirm] Tool '{tool_name}' ({desc}) args={args}"
+                            );
+                            let _ = write!(out, "Approve? [y/N]: ");
+                            let _ = out.flush();
+                            let mut ans = String::new();
+                            let _ = std::io::stdin().read_line(&mut ans);
+                            matches!(ans.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+                        } else {
+                            let _ = writeln!(
+                                out,
+                                "\n[confirm] Non-interactive session; auto-denying Tier-2 tool '{tool_name}'."
+                            );
+                            false
+                        };
+                        let mut confirm_fields = Map::new();
+                        confirm_fields
+                            .insert("confirm_id".to_string(), Value::String(confirm_id.to_string()));
+                        confirm_fields.insert("approved".to_string(), Value::Bool(approved));
+                        let _ = self.call_op("tool.confirm", Some(confirm_fields));
+                    }
+                }
                 "chat.done" if frame_turn == Some(turn_id.as_str()) => {
                     if !wrote_any {
                         if let Some(content) = frame
@@ -182,6 +252,9 @@ impl<R: BufRead, W: Write> NdjsonClient<R, W> {
                             .map_err(|e| format!("stdout write failed: {e}"))?;
                         out.flush()
                             .map_err(|e| format!("stdout flush failed: {e}"))?;
+                    }
+                    if frame.get("cancelled").and_then(Value::as_bool) == Some(true) {
+                        return Err("turn cancelled".to_string());
                     }
                     return Ok(());
                 }
@@ -232,6 +305,20 @@ mod tests {
             resolve_socket_path(None, None, 1001),
             PathBuf::from("/run/user/1001/champo.sock")
         );
+    }
+
+    #[test]
+    fn get_snapshot_captures_snapshot_preceding_response() {
+        let server_frames = concat!(
+            "{\"type\":\"snapshot\",\"state\":\"IDLE\",\"session_id\":\"sess_1\"}\n",
+            "{\"type\":\"response\",\"req_id\":\"ctl-1\",\"ok\":true,\"data\":{}}\n",
+        );
+        let reader = Cursor::new(server_frames.as_bytes());
+        let mut writer = Vec::<u8>::new();
+        let mut client = NdjsonClient::new(reader, &mut writer);
+        let snap = client.get_snapshot().expect("snapshot should not deadlock");
+        assert_eq!(snap["type"], "snapshot");
+        assert_eq!(snap["session_id"], "sess_1");
     }
 
     #[test]

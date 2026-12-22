@@ -179,6 +179,7 @@ impl SentenceBuffer {
 
     pub fn push(&mut self, delta: &str) -> Vec<String> {
         self.buf.push_str(delta);
+        let mut emitted = Vec::new();
         // Track triple-backtick code fences so code blocks are skipped silently.
         while let Some(idx) = self.buf.find("```") {
             if self.in_code_fence {
@@ -190,29 +191,49 @@ impl SentenceBuffer {
                 self.in_code_fence = true;
                 let cleaned = clean_for_speech(&prefix);
                 if !cleaned.is_empty() {
-                    return vec![cleaned];
+                    emitted.push(cleaned);
+                }
+            }
+        }
+        if self.in_code_fence {
+            // Preserve up to 2 trailing backticks in case a closing ``` is split across tokens.
+            let trailing_bt = self.buf.bytes().rev().take_while(|&b| b == b'`').count().min(2);
+            self.buf.clear();
+            for _ in 0..trailing_bt {
+                self.buf.push('`');
+            }
+            return emitted;
+        }
+        emitted.extend(self.extract_ready_sentences());
+        emitted
+    }
+
+    pub fn flush(&mut self) -> Vec<String> {
+        let mut emitted = Vec::new();
+        while let Some(idx) = self.buf.find("```") {
+            if self.in_code_fence {
+                self.buf.drain(..idx + 3);
+                self.in_code_fence = false;
+            } else {
+                let prefix = self.buf[..idx].to_string();
+                self.buf.drain(..idx + 3);
+                self.in_code_fence = true;
+                let cleaned = clean_for_speech(&prefix);
+                if !cleaned.is_empty() {
+                    emitted.push(cleaned);
                 }
             }
         }
         if self.in_code_fence {
             self.buf.clear();
-            return Vec::new();
-        }
-        self.extract_ready_sentences()
-    }
-
-    pub fn flush(&mut self) -> Vec<String> {
-        if self.in_code_fence {
-            self.buf.clear();
             self.in_code_fence = false;
-            return Vec::new();
+            return emitted;
         }
         let cleaned = clean_for_speech(&std::mem::take(&mut self.buf));
-        if cleaned.is_empty() {
-            Vec::new()
-        } else {
-            vec![cleaned]
+        if !cleaned.is_empty() {
+            emitted.push(cleaned);
         }
+        emitted
     }
 
     fn extract_ready_sentences(&mut self) -> Vec<String> {
@@ -265,4 +286,29 @@ fn find_sentence_boundary(s: &str) -> Option<usize> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sentence_buffer_handles_post_fence_text_and_split_closing_fence() {
+        let mut sb = SentenceBuffer::new();
+        let mut all = sb.push("Before code. ```rust\nfn main() {}\n``` After code.");
+        all.extend(sb.flush());
+        let joined = all.join(" ");
+        assert!(joined.contains("Before code."), "got: {joined}");
+        assert!(joined.contains("After code."), "got: {joined}");
+        assert!(!joined.contains("fn main"), "got: {joined}");
+
+        // Split closing fence across tokens (` + ``)
+        let mut sb2 = SentenceBuffer::new();
+        let mut all2 = sb2.push("Intro. ```\ncode`");
+        all2.extend(sb2.push("`` Done speaking."));
+        all2.extend(sb2.flush());
+        let joined2 = all2.join(" ");
+        assert!(joined2.contains("Intro."), "got: {joined2}");
+        assert!(joined2.contains("Done speaking."), "got: {joined2}");
+    }
 }

@@ -125,19 +125,55 @@ impl SttManager {
             .filter(|p| p.is_file())
             .ok_or_else(|| ChampoError::not_found("Local whisper model not configured."))?;
 
-        let tmp = std::env::temp_dir().join(format!(
+        let base_dir = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(std::env::temp_dir);
+        let tmp = base_dir.join(format!(
             "champo_stt_{}.wav",
             uuid::Uuid::new_v4().simple()
         ));
-        fs::write(&tmp, wav_bytes)
-            .map_err(|e| ChampoError::unknown(format!("Failed writing temp wav: {e}")))?;
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)
+                .map_err(|e| ChampoError::unknown(format!("Failed creating temp wav: {e}")))?;
+            f.write_all(wav_bytes)
+                .map_err(|e| ChampoError::unknown(format!("Failed writing temp wav: {e}")))?;
+        }
+        struct TempFileGuard(PathBuf);
+        impl Drop for TempFileGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+        let _tmp_guard = TempFileGuard(tmp.clone());
 
         let t0 = Instant::now();
         let bin_s = bin.to_string_lossy().into_owned();
         let model_s = model.to_string_lossy().into_owned();
         let tmp_s = tmp.to_string_lossy().into_owned();
-        let res = run_exec(&[&bin_s, "-m", &model_s, "-f", &tmp_s, "--no-timestamps", "-nt"], None, 30.0).await;
-        let _ = fs::remove_file(&tmp);
+        let res = run_exec(
+            &[
+                &bin_s,
+                "-m",
+                &model_s,
+                "-l",
+                "auto",
+                "-f",
+                &tmp_s,
+                "--no-timestamps",
+                "-nt",
+            ],
+            None,
+            30.0,
+        )
+        .await;
+        drop(_tmp_guard);
 
         let cmd_out = res.map_err(|e| ChampoError::new(ErrorCode::Timeout, e))?;
         if cmd_out.returncode != 0 {

@@ -27,8 +27,9 @@ pub struct VoiceController {
     pub ducking_enabled: RwLock<bool>,
     pub duck_factor: f64,
     speaking: AtomicBool,
-    tts_tx: Mutex<Option<mpsc::Sender<String>>>,
+    tts_tx: Mutex<Option<mpsc::UnboundedSender<String>>>,
     tts_task: Mutex<Option<JoinHandle<()>>>,
+    on_stop_speaking: Mutex<Option<Arc<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync>>>,
 }
 
 impl VoiceController {
@@ -55,6 +56,7 @@ impl VoiceController {
             speaking: AtomicBool::new(false),
             tts_tx: Mutex::new(None),
             tts_task: Mutex::new(None),
+            on_stop_speaking: Mutex::new(None),
         })
     }
 
@@ -88,7 +90,7 @@ impl VoiceController {
         self: &Arc<Self>,
         on_speaking: FState,
         on_level: FLevel,
-    ) -> Option<mpsc::Sender<String>>
+    ) -> Option<mpsc::UnboundedSender<String>>
     where
         FState: Fn(bool, String) -> FutS + Send + Sync + 'static,
         FutS: std::future::Future<Output = ()> + Send,
@@ -100,11 +102,18 @@ impl VoiceController {
         }
         self.stop_tts().await;
 
-        let (tx, mut rx) = mpsc::channel::<String>(64);
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
         *self.tts_tx.lock().await = Some(tx.clone());
 
         let vc = Arc::clone(self);
         let on_speaking = Arc::new(on_speaking);
+        let on_speaking_stop_cb = Arc::clone(&on_speaking);
+        *self.on_stop_speaking.lock().await = Some(Arc::new(move || {
+            let cb = Arc::clone(&on_speaking_stop_cb);
+            Box::pin(async move {
+                cb(false, String::new()).await;
+            })
+        }));
         let on_level = Arc::new(on_level);
 
         let handle = tokio::spawn(async move {
@@ -163,6 +172,7 @@ impl VoiceController {
 
             if started_speaking {
                 vc.speaking.store(false, Ordering::SeqCst);
+                let _ = vc.on_stop_speaking.lock().await.take();
                 if duck {
                     vc.ducker.restore().await;
                 }
@@ -176,12 +186,17 @@ impl VoiceController {
 
     pub async fn stop_tts(&self) {
         self.tts_tx.lock().await.take();
-        self.tts.stop().await;
         if let Some(h) = self.tts_task.lock().await.take() {
             h.abort();
+            let _ = h.await;
         }
-        if self.speaking.swap(false, Ordering::SeqCst) {
-            self.ducker.restore().await;
+        self.tts.stop().await;
+        let was_speaking = self.speaking.swap(false, Ordering::SeqCst);
+        self.ducker.restore().await;
+        if let Some(cb) = self.on_stop_speaking.lock().await.take() {
+            if was_speaking {
+                cb().await;
+            }
         }
     }
 

@@ -222,13 +222,18 @@ fn parse_npy_f32(npy: &[u8]) -> Result<Vec<f32>, String> {
     Ok(out)
 }
 
+fn ort_dylib_path() -> PathBuf {
+    std::env::var("ORT_DYLIB_PATH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/usr/lib/libonnxruntime.so"))
+}
+
 fn get_ort_env() -> Result<&'static Environment, String> {
     static ENV: OnceLock<Result<Environment, String>> = OnceLock::new();
     let res = ENV.get_or_init(|| {
-        let dylib = std::env::var("ORT_DYLIB_PATH")
-            .unwrap_or_else(|_| "/usr/lib/libonnxruntime.so".to_string());
+        let dylib = ort_dylib_path();
         let builder = ort::init_from(&dylib)
-            .map_err(|e| format!("failed to load {dylib}: {e}"))?;
+            .map_err(|e| format!("failed to load {}: {e}", dylib.display()))?;
         builder
             .with_name("champo-kokoro")
             .build()
@@ -321,7 +326,7 @@ impl TtsEngine {
         discover_kokoro_files(&self.kokoro_dir).is_some()
             && which("espeak-ng").is_some()
             && which("pw-play").is_some()
-            && Path::new("/usr/lib/libonnxruntime.so").exists()
+            && ort_dylib_path().exists()
     }
 
     pub fn piper_available(&self) -> bool {
@@ -336,7 +341,11 @@ impl TtsEngine {
     }
 
     async fn phonemize_espeak(text: &str) -> Result<String, ChampoError> {
-        let res = run_exec(&["espeak-ng", "-q", "--ipa=3", "-v", "en-us", text], None, 5.0)
+        let res = run_exec(
+            &["espeak-ng", "-q", "--ipa=3", "-v", "en-us", "--stdin"],
+            Some(text.as_bytes()),
+            5.0,
+        )
             .await
             .map_err(|e| ChampoError::unknown(format!("espeak-ng failed: {e}")))?;
         if res.returncode != 0 {
@@ -368,17 +377,20 @@ impl TtsEngine {
         let dur = self.idle_unload;
         *guard = Some(tokio::spawn(async move {
             tokio::time::sleep(dur).await;
-            let mut k = kokoro_arc.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(loaded) = k.as_ref() {
-                if loaded.last_used.elapsed() >= dur {
-                    *k = None;
-                    // SAFETY: glibc malloc_trim(0) safely returns freed heap pages to OS.
-                    unsafe {
-                        libc::malloc_trim(0);
+            let _ = tokio::task::spawn_blocking(move || {
+                let mut k = kokoro_arc.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(loaded) = k.as_ref() {
+                    if loaded.last_used.elapsed() >= dur {
+                        *k = None;
+                        // SAFETY: glibc malloc_trim(0) safely returns freed heap pages to OS.
+                        unsafe {
+                            libc::malloc_trim(0);
+                        }
+                        info!("Unloaded idle Kokoro ONNX session to free RAM.");
                     }
-                    info!("Unloaded idle Kokoro ONNX session to free RAM.");
                 }
-            }
+            })
+            .await;
         }));
     }
 

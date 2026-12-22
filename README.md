@@ -169,7 +169,7 @@ Open the Champo drawer (`Super+Shift+C`), click **`󰒓` Settings**, and record 
 |---|---|---|
 | `cargo run --release -p champo-daemon` | `rust/` | Run native Rust backend daemon in foreground |
 | `cargo run --release -p champo-ctl -- repl` | `rust/` | Headless interactive IPC CLI REPL |
-| `cargo test` | `rust/` | Run full Rust unit & Unix socket integration suite (28 tests) |
+| `cargo test` | `rust/` | Run full Rust unit & Unix socket integration suite (36 tests) |
 | `cargo build --release` | `rust/` | Build optimized native Rust binaries (`champo-daemon`, `champo-ear`, `champo-ctl`) |
 | `cargo run --release --example bench_daemon` | `rust/` | Run repeatable cold-start, RSS, IPC, FTS5 & Kokoro TTS benchmarks |
 
