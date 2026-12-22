@@ -363,6 +363,52 @@ impl SqliteMemoryStore {
         .await
     }
 
+    pub async fn set_provider_scope(
+        &self,
+        session_id: &str,
+        provider_scope: Option<String>,
+    ) -> Result<(), ChampoError> {
+        let sid = session_id.to_string();
+        self.run(move |conn| {
+            let now = now_ms();
+            let changed = conn
+                .execute(
+                    "UPDATE sessions SET provider_scope = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                    params![provider_scope, now, sid],
+                )
+                .map_err(db_err)?;
+            if changed == 0 {
+                return Err(ChampoError::not_found(format!("Session not found: {sid}")));
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn update_summary(
+        &self,
+        session_id: &str,
+        summary: &str,
+        summary_through_seq: i64,
+    ) -> Result<(), ChampoError> {
+        let sid = session_id.to_string();
+        let sum = summary.to_string();
+        self.run(move |conn| {
+            let now = now_ms();
+            let changed = conn
+                .execute(
+                    "UPDATE sessions SET summary = ?1, summary_through_seq = ?2, updated_at_ms = ?3 WHERE id = ?4",
+                    params![sum, summary_through_seq, now, sid],
+                )
+                .map_err(db_err)?;
+            if changed == 0 {
+                return Err(ChampoError::not_found(format!("Session not found: {sid}")));
+            }
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn append_message(
         &self,
         session_id: &str,

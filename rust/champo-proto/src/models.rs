@@ -259,6 +259,54 @@ pub struct Message {
 }
 
 impl Message {
+    /// Return user text expanded with any `pasted_text` attachments for model input.
+    pub fn rendered_user_text(&self) -> String {
+        let mut parts = Vec::new();
+        let base = self.content.trim();
+        if !base.is_empty() {
+            parts.push(base.to_string());
+        }
+        for att in &self.attachments {
+            let Some(obj) = att.as_object() else {
+                continue;
+            };
+            if obj.get("type").and_then(Value::as_str) != Some("pasted_text") {
+                continue;
+            }
+            let body = obj
+                .get("content")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if body.is_empty() {
+                continue;
+            }
+            let title = obj
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Pasted text");
+            let line_count = obj.get("line_count").and_then(Value::as_u64).unwrap_or(0);
+            let header = if line_count > 0 {
+                format!("--- {title} ({line_count} lines) ---")
+            } else {
+                format!("--- {title} ---")
+            };
+            parts.push(format!("{header}\n{body}\n--- End {title} ---"));
+        }
+        parts.join("\n\n")
+    }
+
+    /// Return image attachment objects attached to this message.
+    pub fn image_attachments(&self) -> Vec<&Map<String, Value>> {
+        self.attachments
+            .iter()
+            .filter_map(Value::as_object)
+            .filter(|obj| obj.get("type").and_then(Value::as_str) == Some("image"))
+            .collect()
+    }
+
     /// Project this message to the public NDJSON v1 contract shape (strips provider_metadata).
     pub fn to_public(&self) -> MessagePublic {
         let attachments = if self.role == Role::User && !self.attachments.is_empty() {

@@ -1,5 +1,10 @@
 use champo_daemon::config::{default_dotenv_paths, load_dotenv_files, ChampoConfig};
-use champo_daemon::ipc::{serve_ipc, BoundSocket, DaemonRuntime};
+use champo_daemon::ipc::{serve_ipc, BoundSocket, IpcHub};
+use champo_daemon::orchestrator::Orchestrator;
+use champo_daemon::providers::gemini::GeminiProvider;
+use champo_daemon::providers::manager::ProviderManager;
+use champo_daemon::providers::openai_compat::OpenAiCompatProvider;
+use champo_daemon::providers::AiProvider;
 use champo_daemon::secrets::SecretStore;
 use champo_daemon::storage::SqliteMemoryStore;
 use champo_proto::AssistantState;
@@ -105,7 +110,7 @@ async fn main() -> ExitCode {
     };
 
     // Start on a fresh empty conversation on daemon startup/reboot while keeping
-    // all previous conversations accessible in History (mirrors Python __main__.py).
+    // all previous conversations accessible in History.
     if let Ok(active) = store.get_or_create_active().await {
         if let Ok((msgs, _)) = store.list_messages(&active.id, 1, None).await {
             if !msgs.is_empty() {
@@ -132,8 +137,46 @@ async fn main() -> ExitCode {
         })
         .unwrap_or(if bound.socket_activated { 900.0 } else { 0.0 });
 
+    let secrets = SecretStore::new();
+    let providers_list: Vec<Arc<dyn AiProvider>> = vec![
+        Arc::new(OpenAiCompatProvider::groq(
+            secrets.clone(),
+            cfg.default_groq_model.clone(),
+        )),
+        Arc::new(GeminiProvider::new(
+            secrets.clone(),
+            cfg.default_gemini_model.clone(),
+        )),
+        Arc::new(OpenAiCompatProvider::openrouter(
+            secrets.clone(),
+            cfg.default_openrouter_model.clone(),
+        )),
+        Arc::new(OpenAiCompatProvider::nvidia(
+            secrets.clone(),
+            cfg.default_nvidia_model.clone(),
+        )),
+        Arc::new(OpenAiCompatProvider::cloudflare(
+            secrets.clone(),
+            cfg.cloudflare_account_id.clone(),
+            cfg.default_cloudflare_model.clone(),
+        )),
+    ];
+
+    let active_model = cfg.active_default_model().to_string();
+    let provider_manager = Arc::new(ProviderManager::new(
+        providers_list,
+        cfg.default_provider.clone(),
+        active_model,
+        cfg.routing_mode,
+        cfg.fallback_enabled,
+        cfg.context_transfer_policy,
+        cfg.thinking_level,
+    ));
+
+    let orchestrator = Orchestrator::new(cfg, store, secrets, provider_manager);
+    let hub = IpcHub::new(orchestrator).await;
+
     let socket_activated = bound.socket_activated;
-    let runtime = DaemonRuntime::new(cfg, store, SecretStore::new());
     let (tx_stop, rx_stop) = watch::channel(false);
 
     if socket_activated {
@@ -141,7 +184,7 @@ async fn main() -> ExitCode {
     }
 
     if idle_timeout_sec > 0.0 {
-        let rt_idle = Arc::clone(&runtime);
+        let hub_idle = Arc::clone(&hub);
         let tx_idle = tx_stop.clone();
         let check_interval = Duration::from_secs_f64((idle_timeout_sec / 4.0).clamp(1.0, 30.0));
         tokio::spawn(async move {
@@ -150,15 +193,15 @@ async fn main() -> ExitCode {
                 if *tx_idle.borrow() {
                     break;
                 }
-                if rt_idle.idle_seconds() < idle_timeout_sec {
+                if hub_idle.idle_seconds() < idle_timeout_sec {
                     continue;
                 }
-                if rt_idle.current_state().await != AssistantState::Idle {
-                    rt_idle.touch_activity();
+                if hub_idle.orchestrator.current_state().await != AssistantState::Idle {
+                    hub_idle.touch_activity();
                     continue;
                 }
                 info!(
-                    idle_sec = rt_idle.idle_seconds() as u64,
+                    idle_sec = hub_idle.idle_seconds() as u64,
                     "Idle timeout reached; sleeping until next wake"
                 );
                 let _ = tx_idle.send(true);
@@ -184,6 +227,6 @@ async fn main() -> ExitCode {
         let _ = tx_sig.send(true);
     });
 
-    serve_ipc(bound, runtime, rx_stop).await;
+    serve_ipc(bound, hub, rx_stop).await;
     ExitCode::SUCCESS
 }

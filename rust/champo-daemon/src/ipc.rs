@@ -1,17 +1,12 @@
-use crate::config::ChampoConfig;
-use crate::fsm::AssistantFsm;
-use crate::secrets::SecretStore;
-use crate::storage::SqliteMemoryStore;
+use crate::orchestrator::{EventBroadcaster, Orchestrator};
+use async_trait::async_trait;
 use champo_proto::protocol::{
-    encode_ndjson, make_response, make_voice_updated, parse_client_request, ClientRequest,
-    MAX_NDJSON_LINE_BYTES, PROTOCOL_VERSION,
+    encode_ndjson, make_response, parse_client_request, ClientRequest, MAX_NDJSON_LINE_BYTES,
+    PROTOCOL_VERSION,
 };
-use champo_proto::{
-    now_ms, AssistantState, ChampoError, ContextTransferPolicy, ErrorCode, RoutingMode, SttMode,
-    ThinkingLevel, VoiceStatus,
-};
+use champo_proto::{now_ms, ChampoError, ErrorCode};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::io::ErrorKind;
@@ -23,7 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{mpsc, Mutex, RwLock};
+use tokio::sync::{mpsc, RwLock};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
@@ -35,54 +30,24 @@ struct ClientEntry {
     subscriptions: Option<HashSet<String>>,
 }
 
-/// Runtime state shared across all connected IPC clients.
-pub struct DaemonRuntime {
-    pub config: ChampoConfig,
-    pub store: SqliteMemoryStore,
-    pub secrets: SecretStore,
-    pub fsm: Mutex<AssistantFsm>,
-    pub active_provider: RwLock<String>,
-    pub active_model: RwLock<String>,
-    pub routing_mode: RwLock<RoutingMode>,
-    pub fallback_enabled: RwLock<bool>,
-    pub context_transfer_policy: RwLock<ContextTransferPolicy>,
-    pub thinking_level: RwLock<Option<ThinkingLevel>>,
-    pub tts_enabled: RwLock<bool>,
-    pub stt_mode: RwLock<SttMode>,
-    pub ducking_enabled: RwLock<bool>,
+/// Multi-client NDJSON v1 Unix socket hub wrapping an `Orchestrator`.
+pub struct IpcHub {
+    pub orchestrator: Arc<Orchestrator>,
     clients: RwLock<HashMap<String, ClientEntry>>,
     last_activity_ms: AtomicU64,
 }
 
-impl DaemonRuntime {
-    pub fn new(config: ChampoConfig, store: SqliteMemoryStore, secrets: SecretStore) -> Arc<Self> {
-        let active_provider = config.default_provider.clone();
-        let active_model = config.active_default_model().to_string();
-        let routing_mode = config.routing_mode;
-        let fallback_enabled = config.fallback_enabled;
-        let context_transfer_policy = config.context_transfer_policy;
-        let thinking_level = config.thinking_level;
-        let tts_enabled = config.tts_enabled;
-        let stt_mode = config.stt_mode;
-        let ducking_enabled = config.ducking_enabled;
-
-        Arc::new(Self {
-            config,
-            store,
-            secrets,
-            fsm: Mutex::new(AssistantFsm::default()),
-            active_provider: RwLock::new(active_provider),
-            active_model: RwLock::new(active_model),
-            routing_mode: RwLock::new(routing_mode),
-            fallback_enabled: RwLock::new(fallback_enabled),
-            context_transfer_policy: RwLock::new(context_transfer_policy),
-            thinking_level: RwLock::new(thinking_level),
-            tts_enabled: RwLock::new(tts_enabled),
-            stt_mode: RwLock::new(stt_mode),
-            ducking_enabled: RwLock::new(ducking_enabled),
+impl IpcHub {
+    pub async fn new(orchestrator: Arc<Orchestrator>) -> Arc<Self> {
+        let hub = Arc::new(Self {
+            orchestrator: Arc::clone(&orchestrator),
             clients: RwLock::new(HashMap::new()),
             last_activity_ms: AtomicU64::new(now_ms().max(0) as u64),
-        })
+        });
+        orchestrator
+            .set_broadcaster(Arc::clone(&hub) as Arc<dyn EventBroadcaster>)
+            .await;
+        hub
     }
 
     pub fn touch_activity(&self) {
@@ -94,140 +59,6 @@ impl DaemonRuntime {
         let last = self.last_activity_ms.load(Ordering::Relaxed);
         let now = now_ms().max(0) as u64;
         now.saturating_sub(last) as f64 / 1000.0
-    }
-
-    pub async fn current_state(&self) -> AssistantState {
-        self.fsm.lock().await.state()
-    }
-
-    pub async fn voice_status(&self) -> VoiceStatus {
-        let mut stt_engines = BTreeMap::new();
-        stt_engines.insert("local".to_string(), false);
-        stt_engines.insert("groq".to_string(), self.secrets.has_key("groq").await);
-        VoiceStatus {
-            tts_enabled: *self.tts_enabled.read().await,
-            stt_mode: *self.stt_mode.read().await,
-            ducking_enabled: *self.ducking_enabled.read().await,
-            listening: self.current_state().await == AssistantState::Listening,
-            speaking: self.current_state().await == AssistantState::Speaking,
-            stt_engines,
-            tts_available: false, // Phase 4 wires native Kokoro + Piper
-        }
-    }
-
-    pub async fn provider_catalog_snapshot(&self) -> Vec<Value> {
-        let keys = self
-            .secrets
-            .status_map(&["groq", "gemini", "openrouter", "nvidia", "cloudflare"])
-            .await;
-
-        vec![
-            json!({
-                "id": "groq",
-                "label": "Groq",
-                "has_key": keys.get("groq").copied().unwrap_or(false),
-                "default_model": self.config.default_groq_model,
-                "models": [
-                    {"id": "openai/gpt-oss-120b", "supported_thinking_levels": []},
-                    {"id": "openai/gpt-oss-20b", "supported_thinking_levels": []},
-                    {"id": "qwen/qwen3-32b", "supported_thinking_levels": []},
-                    {"id": "meta-llama/llama-4-scout-17b-16e-instruct", "supported_thinking_levels": []}
-                ]
-            }),
-            json!({
-                "id": "gemini",
-                "label": "Google Gemini",
-                "has_key": keys.get("gemini").copied().unwrap_or(false),
-                "default_model": self.config.default_gemini_model,
-                "models": [
-                    {"id": "gemini-3.5-flash-lite", "supported_thinking_levels": ["minimal", "low", "medium", "high"]},
-                    {"id": "gemini-3.8-flash", "supported_thinking_levels": ["low", "medium", "high"]},
-                    {"id": "gemini-4-hydrogen", "supported_thinking_levels": ["low", "medium", "high"]}
-                ]
-            }),
-            json!({
-                "id": "openrouter",
-                "label": "OpenRouter",
-                "has_key": keys.get("openrouter").copied().unwrap_or(false),
-                "default_model": self.config.default_openrouter_model,
-                "models": [
-                    {"id": self.config.default_openrouter_model, "supported_thinking_levels": []}
-                ]
-            }),
-            json!({
-                "id": "nvidia",
-                "label": "NVIDIA NIM",
-                "has_key": keys.get("nvidia").copied().unwrap_or(false),
-                "default_model": self.config.default_nvidia_model,
-                "models": [
-                    {"id": self.config.default_nvidia_model, "supported_thinking_levels": []}
-                ]
-            }),
-            json!({
-                "id": "cloudflare",
-                "label": "Cloudflare Workers AI",
-                "has_key": keys.get("cloudflare").copied().unwrap_or(false) && self.config.cloudflare_account_id.is_some(),
-                "default_model": self.config.default_cloudflare_model,
-                "models": [
-                    {"id": self.config.default_cloudflare_model, "supported_thinking_levels": []}
-                ]
-            }),
-        ]
-    }
-
-    pub async fn build_snapshot(&self, message_limit: usize) -> Result<Value, ChampoError> {
-        let now = now_ms();
-        let session = self.store.get_or_create_active().await?;
-        let (messages, has_more) = self
-            .store
-            .list_messages(&session.id, message_limit, None)
-            .await?;
-        let oldest_seq = messages.first().map(|m| m.seq);
-        let public_msgs: Vec<_> = messages.iter().map(|m| m.to_public()).collect();
-
-        let state = self.current_state().await;
-        let active_provider = self.active_provider.read().await.clone();
-        let active_model = self.active_model.read().await.clone();
-        let routing_mode = *self.routing_mode.read().await;
-        let fallback_enabled = *self.fallback_enabled.read().await;
-        let context_transfer_policy = *self.context_transfer_policy.read().await;
-        let thinking_level = *self.thinking_level.read().await;
-        let providers = self.provider_catalog_snapshot().await;
-        let voice = self.voice_status().await;
-
-        Ok(json!({
-            "type": "snapshot",
-            "protocol_version": PROTOCOL_VERSION,
-            "server_time_ms": now,
-            "state": state.as_wire(),
-            "session_id": session.id,
-            "active_turn_id": Value::Null,
-            "active_turn": Value::Null,
-            "active_provider": active_provider,
-            "active_model": active_model,
-            "routing_mode": routing_mode.as_str(),
-            "fallback_enabled": fallback_enabled,
-            "context_transfer_policy": context_transfer_policy.as_str(),
-            "thinking_level": thinking_level.map(|t| t.as_str()),
-            "providers": providers,
-            "messages": public_msgs,
-            "has_more_messages": has_more,
-            "oldest_seq": oldest_seq,
-            "pending_confirmations": [],
-            "usage_session": {
-                "requests": 0,
-                "prompt_tokens": 0,
-                "completion_tokens": 0,
-                "by_provider": {
-                    "groq": {"requests": 0, "prompt_tokens": 0, "completion_tokens": 0},
-                    "gemini": {"requests": 0, "prompt_tokens": 0, "completion_tokens": 0},
-                    "openrouter": {"requests": 0, "prompt_tokens": 0, "completion_tokens": 0},
-                    "nvidia": {"requests": 0, "prompt_tokens": 0, "completion_tokens": 0},
-                    "cloudflare": {"requests": 0, "prompt_tokens": 0, "completion_tokens": 0}
-                }
-            },
-            "voice": voice,
-        }))
     }
 
     async fn send_to_client(&self, client_id: &str, payload: &Value) {
@@ -319,7 +150,7 @@ impl DaemonRuntime {
                 Ok(())
             }
             ClientRequest::SnapshotGet { req_id } => {
-                match self.build_snapshot(50).await {
+                match self.orchestrator.build_snapshot(50).await {
                     Ok(snap) => {
                         self.send_to_client(client_id, &snap).await;
                         let resp = make_response(req_id.as_deref(), true, None, None, None);
@@ -329,36 +160,136 @@ impl DaemonRuntime {
                     Err(err) => Err(err),
                 }
             }
-            ClientRequest::ChatReset { req_id } => {
-                let session = self.store.reset_session(None).await;
-                match session {
-                    Ok(s) => {
+            ClientRequest::ChatSend {
+                req_id,
+                text,
+                session_id,
+                provider,
+                model,
+                attachments,
+                working_dir,
+                ..
+            } => {
+                let att_values: Vec<Value> = attachments
+                    .into_iter()
+                    .filter_map(|a| serde_json::to_value(a).ok())
+                    .collect();
+                match self
+                    .orchestrator
+                    .start_turn(text, session_id, provider, model, att_values, working_dir)
+                    .await
+                {
+                    Ok((turn_id, sid)) => {
                         let resp = make_response(
                             req_id.as_deref(),
                             true,
-                            Some(json!({ "session_id": s.id })),
+                            Some(json!({ "turn_id": turn_id, "session_id": sid })),
                             None,
                             None,
                         );
                         self.send_to_client(client_id, &resp).await;
-                        if let Ok(snap) = self.build_snapshot(50).await {
-                            self.broadcast(&snap).await;
-                        }
                         Ok(())
                     }
                     Err(err) => Err(err),
                 }
             }
-            ClientRequest::ChatCancel { req_id, .. } => {
+            ClientRequest::ChatCancel { req_id, turn_id } => {
+                let cancelled = self.orchestrator.cancel_turn(turn_id.as_deref()).await;
                 let resp = make_response(
                     req_id.as_deref(),
                     true,
-                    Some(json!({ "cancelled": false })),
+                    Some(json!({ "cancelled": cancelled })),
                     None,
                     None,
                 );
                 self.send_to_client(client_id, &resp).await;
                 Ok(())
+            }
+            ClientRequest::ChatReset { req_id } => match self.orchestrator.reset_session().await {
+                Ok(s) => {
+                    let resp = make_response(
+                        req_id.as_deref(),
+                        true,
+                        Some(json!({ "session_id": s.id })),
+                        None,
+                        None,
+                    );
+                    self.send_to_client(client_id, &resp).await;
+                    if let Ok(snap) = self.orchestrator.build_snapshot(50).await {
+                        self.broadcast(&snap).await;
+                    }
+                    Ok(())
+                }
+                Err(err) => Err(err),
+            },
+            ClientRequest::ProviderSet {
+                req_id,
+                provider,
+                model,
+                routing_mode,
+                fallback_enabled,
+                context_transfer_policy,
+                thinking_level,
+                transfer_decision,
+            } => {
+                match self
+                    .orchestrator
+                    .set_provider(
+                        provider,
+                        model,
+                        routing_mode,
+                        fallback_enabled,
+                        context_transfer_policy,
+                        thinking_level,
+                        transfer_decision,
+                    )
+                    .await
+                {
+                    Ok(outcome) => {
+                        if let Some(pending) = outcome.pending_transfer {
+                            let req_ev = json!({
+                                "type": "context.transfer_required",
+                                "req_id": req_id,
+                                "session_id": pending.session_id,
+                                "from_provider": pending.from_provider,
+                                "to_provider": pending.to_provider,
+                                "to_model": pending.to_model,
+                                "message_count": pending.message_count,
+                            });
+                            self.send_to_client(client_id, &req_ev).await;
+                            let resp = make_response(
+                                req_id.as_deref(),
+                                true,
+                                Some(json!({ "pending_transfer": true })),
+                                None,
+                                None,
+                            );
+                            self.send_to_client(client_id, &resp).await;
+                            return;
+                        }
+
+                        let resp = make_response(
+                            req_id.as_deref(),
+                            true,
+                            Some(json!({
+                                "applied": true,
+                                "session_reset": outcome.session_reset
+                            })),
+                            None,
+                            None,
+                        );
+                        self.send_to_client(client_id, &resp).await;
+                        if outcome.session_reset {
+                            if let Ok(snap) = self.orchestrator.build_snapshot(50).await {
+                                self.broadcast(&snap).await;
+                            }
+                        } else if let Some(ev) = outcome.provider_updated_event {
+                            self.broadcast(&ev).await;
+                        }
+                        Ok(())
+                    }
+                    Err(err) => Err(err),
+                }
             }
             ClientRequest::ToolConfirm {
                 req_id, confirm_id, ..
@@ -375,73 +306,16 @@ impl DaemonRuntime {
                 self.send_to_client(client_id, &resp).await;
                 Ok(())
             }
-            ClientRequest::ProviderSet {
-                req_id,
-                provider,
-                model,
-                routing_mode,
-                fallback_enabled,
-                context_transfer_policy,
-                thinking_level,
-                ..
-            } => {
-                if let Some(p) = provider {
-                    *self.active_provider.write().await = p;
-                }
-                if let Some(m) = model {
-                    *self.active_model.write().await = m;
-                }
-                if let Some(rm) = routing_mode {
-                    *self.routing_mode.write().await = rm;
-                }
-                if let Some(fb) = fallback_enabled {
-                    *self.fallback_enabled.write().await = fb;
-                }
-                if let Some(ctp) = context_transfer_policy {
-                    *self.context_transfer_policy.write().await = ctp;
-                }
-                if let Some(tl) = thinking_level {
-                    *self.thinking_level.write().await = tl;
-                }
-                let resp = make_response(
-                    req_id.as_deref(),
-                    true,
-                    Some(json!({ "applied": true, "session_reset": false })),
-                    None,
-                    None,
-                );
-                self.send_to_client(client_id, &resp).await;
-
-                let providers = self.provider_catalog_snapshot().await;
-                let update = json!({
-                    "type": "provider.updated",
-                    "active_provider": self.active_provider.read().await.clone(),
-                    "active_model": self.active_model.read().await.clone(),
-                    "routing_mode": self.routing_mode.read().await.as_str(),
-                    "fallback_enabled": *self.fallback_enabled.read().await,
-                    "context_transfer_policy": self.context_transfer_policy.read().await.as_str(),
-                    "thinking_level": self.thinking_level.read().await.map(|t| t.as_str()),
-                    "providers": providers,
-                });
-                self.broadcast(&update).await;
-                Ok(())
-            }
             ClientRequest::VoiceSet {
                 req_id,
                 tts_enabled,
                 stt_mode,
                 ducking_enabled,
             } => {
-                if let Some(v) = tts_enabled {
-                    *self.tts_enabled.write().await = v;
-                }
-                if let Some(v) = stt_mode {
-                    *self.stt_mode.write().await = v;
-                }
-                if let Some(v) = ducking_enabled {
-                    *self.ducking_enabled.write().await = v;
-                }
-                let status = self.voice_status().await;
+                let status = self
+                    .orchestrator
+                    .set_voice(tts_enabled, stt_mode, ducking_enabled)
+                    .await;
                 let resp = make_response(
                     req_id.as_deref(),
                     true,
@@ -450,11 +324,10 @@ impl DaemonRuntime {
                     None,
                 );
                 self.send_to_client(client_id, &resp).await;
-                self.broadcast(&make_voice_updated(&status)).await;
                 Ok(())
             }
             ClientRequest::SessionList { req_id, limit } => {
-                match self.store.list_sessions(limit).await {
+                match self.orchestrator.list_sessions(limit).await {
                     Ok(sessions) => {
                         let resp = make_response(
                             req_id.as_deref(),
@@ -470,7 +343,7 @@ impl DaemonRuntime {
                 }
             }
             ClientRequest::SessionLoad { req_id, session_id } => {
-                match self.store.switch_session(&session_id).await {
+                match self.orchestrator.load_session(&session_id).await {
                     Ok(session) => {
                         let resp = make_response(
                             req_id.as_deref(),
@@ -480,7 +353,7 @@ impl DaemonRuntime {
                             None,
                         );
                         self.send_to_client(client_id, &resp).await;
-                        if let Ok(snap) = self.build_snapshot(50).await {
+                        if let Ok(snap) = self.orchestrator.build_snapshot(50).await {
                             self.broadcast(&snap).await;
                         }
                         Ok(())
@@ -489,8 +362,8 @@ impl DaemonRuntime {
                 }
             }
             ClientRequest::SessionDelete { req_id, session_id } => {
-                match self.store.delete_session(&session_id).await {
-                    Ok(true) => match self.store.get_or_create_active().await {
+                match self.orchestrator.delete_session(&session_id).await {
+                    Ok(true) => match self.orchestrator.store.get_or_create_active().await {
                         Ok(active) => {
                             let resp = make_response(
                                 req_id.as_deref(),
@@ -504,7 +377,7 @@ impl DaemonRuntime {
                                 None,
                             );
                             self.send_to_client(client_id, &resp).await;
-                            if let Ok(snap) = self.build_snapshot(50).await {
+                            if let Ok(snap) = self.orchestrator.build_snapshot(50).await {
                                 self.broadcast(&snap).await;
                             }
                             Ok(())
@@ -521,7 +394,7 @@ impl DaemonRuntime {
                 req_id,
                 session_id,
                 title,
-            } => match self.store.rename_session(&session_id, &title).await {
+            } => match self.orchestrator.rename_session(&session_id, &title).await {
                 Ok(true) => {
                     let clean: String = title.trim().chars().take(120).collect();
                     let resp = make_response(
@@ -543,7 +416,7 @@ impl DaemonRuntime {
                 req_id,
                 session_id,
                 pinned,
-            } => match self.store.pin_session(&session_id, pinned).await {
+            } => match self.orchestrator.pin_session(&session_id, pinned).await {
                 Ok(true) => {
                     let resp = make_response(
                         req_id.as_deref(),
@@ -560,9 +433,8 @@ impl DaemonRuntime {
                 ))),
                 Err(err) => Err(err),
             },
-            // Phase 2-4 operations (providers, tools, voice)
-            ClientRequest::ChatSend { .. }
-            | ClientRequest::VoicePttStart { .. }
+            // Phase 4 voice operations
+            ClientRequest::VoicePttStart { .. }
             | ClientRequest::VoicePttStop { .. }
             | ClientRequest::VoiceWake { .. }
             | ClientRequest::VoiceSpeechEnd { .. }
@@ -572,7 +444,7 @@ impl DaemonRuntime {
             | ClientRequest::VoiceEnrollClear { .. }
             | ClientRequest::SfxPlay { .. } => Err(ChampoError::new(
                 ErrorCode::Unknown,
-                "Operation pending Phase 2-4 port.",
+                "Voice operation pending Phase 4 port.",
             )),
         };
 
@@ -586,6 +458,13 @@ impl DaemonRuntime {
             );
             self.send_to_client(client_id, &resp).await;
         }
+    }
+}
+
+#[async_trait]
+impl EventBroadcaster for IpcHub {
+    async fn broadcast(&self, payload: &Value) {
+        IpcHub::broadcast(self, payload).await;
     }
 }
 
@@ -607,7 +486,6 @@ fn adopt_systemd_socket() -> Option<StdUnixListener> {
     Some(listener)
 }
 
-/// Probe an existing socket path; unlink if stale, fail if another live daemon owns it.
 fn cleanup_stale_socket(socket_path: &Path) -> Result<(), String> {
     if !socket_path.exists() && socket_path.symlink_metadata().is_err() {
         return Ok(());
@@ -675,7 +553,7 @@ impl BoundSocket {
 
 pub async fn serve_ipc(
     bound: BoundSocket,
-    runtime: Arc<DaemonRuntime>,
+    hub: Arc<IpcHub>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
     info!(
@@ -694,8 +572,8 @@ pub async fn serve_ipc(
             accepted = bound.listener.accept() => {
                 match accepted {
                     Ok((stream, _addr)) => {
-                        let rt = Arc::clone(&runtime);
-                        tokio::spawn(handle_client(stream, rt));
+                        let hub_clone = Arc::clone(&hub);
+                        tokio::spawn(handle_client(stream, hub_clone));
                     }
                     Err(err) => {
                         warn!(error = %err, "Failed to accept IPC client");
@@ -705,18 +583,19 @@ pub async fn serve_ipc(
         }
     }
 
-    runtime.clients.write().await.clear();
+    let _ = hub.orchestrator.cancel_turn(None).await;
+    hub.clients.write().await.clear();
     if !bound.socket_activated {
         let _ = fs::remove_file(&bound.socket_path);
     }
 }
 
-async fn handle_client(stream: UnixStream, runtime: Arc<DaemonRuntime>) {
+async fn handle_client(stream: UnixStream, hub: Arc<IpcHub>) {
     let client_id = format!("cli_{}", &Uuid::new_v4().simple().to_string()[..8]);
     let (read_half, mut write_half) = stream.into_split();
     let (tx, mut rx) = mpsc::channel::<Arc<Vec<u8>>>(CLIENT_QUEUE_CAPACITY);
 
-    runtime.clients.write().await.insert(
+    hub.clients.write().await.insert(
         client_id.clone(),
         ClientEntry {
             tx,
@@ -724,22 +603,21 @@ async fn handle_client(stream: UnixStream, runtime: Arc<DaemonRuntime>) {
             subscriptions: None,
         },
     );
-    runtime.touch_activity();
+    hub.touch_activity();
 
     let writer_cid = client_id.clone();
-    let writer_rt = Arc::clone(&runtime);
+    let writer_hub = Arc::clone(&hub);
     let writer_task = tokio::spawn(async move {
         while let Some(frame) = rx.recv().await {
             if write_half.write_all(&frame).await.is_err() {
                 break;
             }
         }
-        writer_rt.clients.write().await.remove(&writer_cid);
+        writer_hub.clients.write().await.remove(&writer_cid);
     });
 
-    // Connection handshake: immediately push authoritative snapshot.
-    match runtime.build_snapshot(50).await {
-        Ok(snap) => runtime.send_to_client(&client_id, &snap).await,
+    match hub.orchestrator.build_snapshot(50).await {
+        Ok(snap) => hub.send_to_client(&client_id, &snap).await,
         Err(err) => warn!(client_id, error = %err, "Failed to build initial snapshot"),
     }
 
@@ -758,7 +636,7 @@ async fn handle_client(stream: UnixStream, runtime: Arc<DaemonRuntime>) {
                     Some("Request line exceeds maximum length (1 MiB)."),
                     Some(ErrorCode::InvalidRequest),
                 );
-                runtime.send_to_client(&client_id, &resp).await;
+                hub.send_to_client(&client_id, &resp).await;
                 continue;
             }
             Err(err) => {
@@ -769,7 +647,7 @@ async fn handle_client(stream: UnixStream, runtime: Arc<DaemonRuntime>) {
         if n == 0 {
             break;
         }
-        runtime.touch_activity();
+        hub.touch_activity();
 
         let Ok(line_str) = std::str::from_utf8(&raw_buf) else {
             let resp = make_response(
@@ -779,7 +657,7 @@ async fn handle_client(stream: UnixStream, runtime: Arc<DaemonRuntime>) {
                 Some("Request must be valid UTF-8."),
                 Some(ErrorCode::InvalidRequest),
             );
-            runtime.send_to_client(&client_id, &resp).await;
+            hub.send_to_client(&client_id, &resp).await;
             continue;
         };
         let trimmed = line_str.trim();
@@ -788,7 +666,7 @@ async fn handle_client(stream: UnixStream, runtime: Arc<DaemonRuntime>) {
         }
 
         match parse_client_request(trimmed) {
-            Ok(req) => runtime.dispatch(&client_id, req).await,
+            Ok(req) => hub.dispatch(&client_id, req).await,
             Err(err) => {
                 let resp = make_response(
                     err.req_id.as_deref(),
@@ -797,17 +675,15 @@ async fn handle_client(stream: UnixStream, runtime: Arc<DaemonRuntime>) {
                     Some(&err.message),
                     Some(err.code),
                 );
-                runtime.send_to_client(&client_id, &resp).await;
+                hub.send_to_client(&client_id, &resp).await;
             }
         }
     }
 
-    runtime.clients.write().await.remove(&client_id);
+    hub.clients.write().await.remove(&client_id);
     writer_task.abort();
 }
 
-/// Read up to `max_bytes` until `\n`. Returns `Ok(None)` if line exceeds `max_bytes`
-/// (and discards the remainder of the oversized line cleanly).
 async fn read_line_bounded<R: AsyncBufReadExt + Unpin>(
     reader: &mut R,
     out: &mut Vec<u8>,
@@ -844,11 +720,74 @@ async fn read_line_bounded<R: AsyncBufReadExt + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::ChampoConfig;
+    use crate::providers::manager::ProviderManager;
+    use crate::providers::{
+        AiProvider, FinishReason, GenerationOptions, ModelSpec, ProviderCapabilities, StreamEvent,
+        ToolDefinition,
+    };
+    use crate::secrets::SecretStore;
+    use crate::storage::SqliteMemoryStore;
+    use champo_proto::{ContextTransferPolicy, Message, RoutingMode, Usage};
+    use serde_json::Map;
     use tempfile::tempdir;
-    use tokio::io::AsyncWriteExt;
+
+    struct FakeProvider {
+        id: &'static str,
+        model: &'static str,
+        chunks: Vec<&'static str>,
+    }
+
+    #[async_trait]
+    impl AiProvider for FakeProvider {
+        fn provider_id(&self) -> &'static str {
+            self.id
+        }
+        fn label(&self) -> &'static str {
+            self.id
+        }
+        fn default_model(&self) -> &str {
+            self.model
+        }
+        fn capabilities(&self) -> ProviderCapabilities {
+            ProviderCapabilities {
+                streaming: true,
+                tool_calling: true,
+                vision: true,
+                max_context_tokens: 128_000,
+            }
+        }
+        fn model_specs(&self) -> Vec<ModelSpec> {
+            vec![ModelSpec::simple(self.model)]
+        }
+        async fn stream_turn(
+            &self,
+            _messages: &[Message],
+            _system_prompt: &str,
+            _model: &str,
+            _tools: &[ToolDefinition],
+            _options: Option<&GenerationOptions>,
+            tx: mpsc::Sender<StreamEvent>,
+        ) -> Result<(), ChampoError> {
+            for c in &self.chunks {
+                let _ = tx.send(StreamEvent::TextDelta((*c).to_string())).await;
+            }
+            let _ = tx
+                .send(StreamEvent::TurnComplete {
+                    finish_reason: FinishReason::Stop,
+                    usage: Usage {
+                        prompt_tokens: 10,
+                        completion_tokens: 5,
+                    },
+                    provider_metadata: Map::new(),
+                })
+                .await;
+            Ok(())
+        }
+    }
 
     #[tokio::test]
-    async fn socket_handshake_ping_and_sessions_end_to_end() {
+    async fn end_to_end_chat_send_streams_chunks_and_commits_to_sqlite() {
         let dir = tempdir().unwrap();
         let sock_path = dir.path().join("champo.sock");
         let db_path = dir.path().join("champo.db");
@@ -858,11 +797,30 @@ mod tests {
         cfg.db_path = db_path.clone();
 
         let store = SqliteMemoryStore::open(&db_path).unwrap();
-        let runtime = DaemonRuntime::new(cfg, store, SecretStore::env_only());
+        let fake_groq: Arc<dyn AiProvider> = Arc::new(FakeProvider {
+            id: "groq",
+            model: "openai/gpt-oss-120b",
+            chunks: vec!["Good morning, ", "sir."],
+        });
+        let fake_gemini: Arc<dyn AiProvider> = Arc::new(FakeProvider {
+            id: "gemini",
+            model: "gemini-3.5-flash-lite",
+            chunks: vec!["Gemini reply"],
+        });
+        let pm = Arc::new(ProviderManager::new(
+            vec![fake_groq, fake_gemini],
+            "groq".into(),
+            "openai/gpt-oss-120b".into(),
+            RoutingMode::Manual,
+            true,
+            ContextTransferPolicy::Ask,
+            None,
+        ));
+        let orch = Orchestrator::new(cfg, store.clone(), SecretStore::env_only(), pm);
+        let hub = IpcHub::new(orch).await;
         let bound = BoundSocket::bind(&sock_path).unwrap();
         let (tx_stop, rx_stop) = tokio::sync::watch::channel(false);
-
-        let srv = tokio::spawn(serve_ipc(bound, Arc::clone(&runtime), rx_stop));
+        let srv = tokio::spawn(serve_ipc(bound, Arc::clone(&hub), rx_stop));
 
         let stream = UnixStream::connect(&sock_path).await.unwrap();
         let (r, mut w) = stream.into_split();
@@ -873,30 +831,47 @@ mod tests {
         reader.read_line(&mut line).await.unwrap();
         let snap: Value = serde_json::from_str(line.trim()).unwrap();
         assert_eq!(snap["type"], "snapshot");
-        assert_eq!(snap["state"], "IDLE");
-        assert_eq!(snap["protocol_version"], 1);
 
-        // 2. Ping
-        w.write_all(b"{\"op\":\"ping\",\"req_id\":\"t-1\"}\n")
+        // 2. chat.send
+        w.write_all(b"{\"op\":\"chat.send\",\"req_id\":\"c-1\",\"text\":\"Hello\"}\n")
+            .await
+            .unwrap();
+
+        let mut chunks = String::new();
+        let mut saw_done = false;
+        let mut saw_idle = false;
+        for _ in 0..20 {
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            let msg: Value = serde_json::from_str(line.trim()).unwrap();
+            match msg["type"].as_str().unwrap_or("") {
+                "chat.chunk" => chunks.push_str(msg["delta"].as_str().unwrap_or("")),
+                "chat.done" => {
+                    assert_eq!(msg["cancelled"], false);
+                    assert_eq!(msg["message"]["content"], "Good morning, sir.");
+                    assert_eq!(msg["usage"]["prompt_tokens"], 10);
+                    saw_done = true;
+                }
+                "state.changed" if saw_done && msg["state"] == "IDLE" => {
+                    saw_idle = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(chunks, "Good morning, sir.");
+        assert!(saw_done && saw_idle);
+
+        // 3. provider.set under Ask policy should emit context.transfer_required
+        w.write_all(b"{\"op\":\"provider.set\",\"req_id\":\"p-1\",\"provider\":\"gemini\"}\n")
             .await
             .unwrap();
         line.clear();
         reader.read_line(&mut line).await.unwrap();
-        let pong: Value = serde_json::from_str(line.trim()).unwrap();
-        assert_eq!(pong["type"], "response");
-        assert_eq!(pong["req_id"], "t-1");
-        assert_eq!(pong["ok"], true);
-        assert_eq!(pong["data"]["pong"], true);
-
-        // 3. Session list
-        w.write_all(b"{\"op\":\"session.list\",\"req_id\":\"t-2\"}\n")
-            .await
-            .unwrap();
-        line.clear();
-        reader.read_line(&mut line).await.unwrap();
-        let sl: Value = serde_json::from_str(line.trim()).unwrap();
-        assert_eq!(sl["ok"], true);
-        assert_eq!(sl["data"]["sessions"].as_array().unwrap().len(), 1);
+        let tr: Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(tr["type"], "context.transfer_required");
+        assert_eq!(tr["from_provider"], "groq");
+        assert_eq!(tr["to_provider"], "gemini");
 
         let _ = tx_stop.send(true);
         srv.await.unwrap();

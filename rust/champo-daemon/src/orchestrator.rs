@@ -1,0 +1,947 @@
+use crate::config::ChampoConfig;
+use crate::context::{build_compaction_prompt, build_request_context};
+use crate::fsm::AssistantFsm;
+use crate::providers::manager::{ContextTransferAction, ProviderManager, StreamChunkEnvelope};
+use crate::providers::router::{is_email_privacy_prompt, is_programming_prompt};
+use crate::providers::{GenerationOptions, StreamEvent};
+use crate::secrets::SecretStore;
+use crate::storage::SqliteMemoryStore;
+use async_trait::async_trait;
+use champo_proto::protocol::{
+    make_chat_chunk, make_chat_done, make_error, make_state_changed, make_voice_updated,
+    TransferDecision, PROTOCOL_VERSION,
+};
+use champo_proto::{
+    now_ms, ActiveTurnPublic, AssistantState, ChampoError, ContextTransferPolicy, ErrorCode,
+    Message, Role, RoutingMode, Session, SessionListItem, SttMode, ThinkingLevel, Usage,
+    VoiceStatus,
+};
+use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use tokio::sync::{mpsc, Mutex, RwLock};
+use tokio::task::JoinHandle;
+use tracing::{info, warn};
+use uuid::Uuid;
+
+pub const DEFAULT_SYSTEM_PROMPT: &str = "\
+You are Champo, a composed, attentive desktop assistant styled after a refined \
+Siamese cat butler on Arch Linux and Hyprland.\n\n\
+## Tone & Style\n\
+- Be concise, natural, and helpful with a light touch of charm—never verbose, preachy, \
+or theatrical.\n\
+- Treat casual adult conversation, slang, Taglish, playful hypotheticals, and everyday \
+profanity completely normally; never refuse or scold benign questions just because the \
+user swears.\n\
+- Keep casual 1-line banter natural and brief.\n\
+- For technical explanations, comparisons, stats, steps, or multi-part answers, structure \
+replies for fast scannability: short `###` headings, concise bullets with **bold labels**, \
+compact Markdown tables (2–4 columns) when comparing items, and `>` blockquotes for key \
+takeaways or warnings.\n\n\
+## Conversational Continuity\n\
+- Treat every thread as a continuous conversation. Always interpret short, elliptical, \
+or follow-up questions (such as flags, options, pronouns, or brief follow-ups) in the \
+context of the preceding turns and any conversation summary before guessing unrelated \
+tools or topics.\n\
+- Only ask a brief clarifying question if the request is still genuinely ambiguous even \
+with the thread history.\n\n\
+## Memory & Tools\n\
+- Answer general knowledge, trivia, and casual questions directly without calling tools.\n\
+- When the user shares their name, nickname, or a lasting personal preference to \
+remember, save it immediately with `remember_preference`.\n\
+- Only call local file or memory tools (`search_notes`, `find_files`, `search_text`, \
+`search_memory`) when the user asks about their local files, notes, or past chats.\n\
+- NEVER launch apps (`launch_app`) unless the user explicitly asks.\n\
+- For live web data to display inside Champo, use `fetch_url` silently instead of shell \
+scripts. If a site blocks `fetch_url` with bot protection (e.g. HTTP 403), offer to open \
+it via `web_search` with a clear `summary`.\n\
+- When working on files, scripts, media, or terminal tasks in a folder, inspect first \
+with `list_directory` / `read_file`, then use `write_file` or `run_shell_command` with \
+a clear plain-English `summary` so the user knows what they are approving.";
+
+const HISTORY_PAGE_SIZE: usize = 500;
+
+#[async_trait]
+pub trait EventBroadcaster: Send + Sync {
+    async fn broadcast(&self, payload: &Value);
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingTransferInfo {
+    pub session_id: String,
+    pub from_provider: String,
+    pub to_provider: String,
+    pub to_model: String,
+    pub message_count: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProviderSetOutcome {
+    pub session_reset: bool,
+    pub pending_transfer: Option<PendingTransferInfo>,
+    pub provider_updated_event: Option<Value>,
+}
+
+struct ActiveTurnHandle {
+    pub_state: ActiveTurnPublic,
+    session_id: String,
+    task: Option<JoinHandle<()>>,
+}
+
+pub struct Orchestrator {
+    pub config: ChampoConfig,
+    pub store: SqliteMemoryStore,
+    pub secrets: SecretStore,
+    pub providers: Arc<ProviderManager>,
+    fsm: Mutex<AssistantFsm>,
+    active_turn: Mutex<Option<ActiveTurnHandle>>,
+    broadcaster: RwLock<Option<Arc<dyn EventBroadcaster>>>,
+    pub tts_enabled: RwLock<bool>,
+    pub stt_mode: RwLock<SttMode>,
+    pub ducking_enabled: RwLock<bool>,
+}
+
+impl Orchestrator {
+    pub fn new(
+        config: ChampoConfig,
+        store: SqliteMemoryStore,
+        secrets: SecretStore,
+        providers: Arc<ProviderManager>,
+    ) -> Arc<Self> {
+        let tts_enabled = config.tts_enabled;
+        let stt_mode = config.stt_mode;
+        let ducking_enabled = config.ducking_enabled;
+        Arc::new(Self {
+            config,
+            store,
+            secrets,
+            providers,
+            fsm: Mutex::new(AssistantFsm::default()),
+            active_turn: Mutex::new(None),
+            broadcaster: RwLock::new(None),
+            tts_enabled: RwLock::new(tts_enabled),
+            stt_mode: RwLock::new(stt_mode),
+            ducking_enabled: RwLock::new(ducking_enabled),
+        })
+    }
+
+    pub async fn set_broadcaster(&self, sink: Arc<dyn EventBroadcaster>) {
+        *self.broadcaster.write().await = Some(sink);
+    }
+
+    async fn emit(&self, payload: &Value) {
+        if let Some(b) = self.broadcaster.read().await.clone() {
+            b.broadcast(payload).await;
+        }
+    }
+
+    pub async fn current_state(&self) -> AssistantState {
+        self.fsm.lock().await.state()
+    }
+
+    pub async fn transition_state(
+        &self,
+        to: AssistantState,
+        turn_id: Option<&str>,
+        reason: &str,
+    ) -> Result<(), ChampoError> {
+        let changed = {
+            let mut fsm = self.fsm.lock().await;
+            fsm.transition(to)?
+        };
+        if let Some(prev) = changed {
+            let ev = make_state_changed(to, prev, turn_id, reason);
+            self.emit(&ev).await;
+        }
+        Ok(())
+    }
+
+    async fn recover_error_to_idle(&self, turn_id: Option<&str>, reason: &str) {
+        let _ = self
+            .transition_state(AssistantState::Error, turn_id, reason)
+            .await;
+        let _ = self
+            .transition_state(AssistantState::Idle, turn_id, "error_recovered")
+            .await;
+    }
+
+    pub async fn voice_status(&self) -> VoiceStatus {
+        let mut stt_engines = BTreeMap::new();
+        stt_engines.insert("local".to_string(), false);
+        stt_engines.insert("groq".to_string(), self.secrets.has_key("groq").await);
+        let state = self.current_state().await;
+        VoiceStatus {
+            tts_enabled: *self.tts_enabled.read().await,
+            stt_mode: *self.stt_mode.read().await,
+            ducking_enabled: *self.ducking_enabled.read().await,
+            listening: state == AssistantState::Listening,
+            speaking: state == AssistantState::Speaking,
+            stt_engines,
+            tts_available: false, // Wired in Phase 4
+        }
+    }
+
+    pub async fn set_voice(
+        &self,
+        tts_enabled: Option<bool>,
+        stt_mode: Option<SttMode>,
+        ducking_enabled: Option<bool>,
+    ) -> VoiceStatus {
+        if let Some(v) = tts_enabled {
+            *self.tts_enabled.write().await = v;
+        }
+        if let Some(v) = stt_mode {
+            *self.stt_mode.write().await = v;
+        }
+        if let Some(v) = ducking_enabled {
+            *self.ducking_enabled.write().await = v;
+        }
+        let status = self.voice_status().await;
+        self.emit(&make_voice_updated(&status)).await;
+        status
+    }
+
+    pub async fn build_snapshot(&self, message_limit: usize) -> Result<Value, ChampoError> {
+        let now = now_ms();
+        let session = self.store.get_or_create_active().await?;
+        let (messages, has_more) = self
+            .store
+            .list_messages(&session.id, message_limit, None)
+            .await?;
+        let oldest_seq = messages.first().map(|m| m.seq);
+        let public_msgs: Vec<_> = messages.iter().map(|m| m.to_public()).collect();
+
+        let (active_turn_id, active_turn_pub) = {
+            let guard = self.active_turn.lock().await;
+            match guard.as_ref() {
+                Some(h) => (Some(h.pub_state.turn_id.clone()), Some(h.pub_state.clone())),
+                None => (None, None),
+            }
+        };
+
+        let state = self.current_state().await;
+        let active_provider = self.providers.active_provider.read().await.clone();
+        let active_model = self.providers.active_model.read().await.clone();
+        let routing_mode = *self.providers.routing_mode.read().await;
+        let fallback_enabled = *self.providers.fallback_enabled.read().await;
+        let context_transfer_policy = *self.providers.context_transfer_policy.read().await;
+        let thinking_level = *self.providers.thinking_level.read().await;
+        let providers = self.providers.provider_catalog_snapshot().await;
+        let usage_session = self.providers.usage_snapshot().await;
+        let voice = self.voice_status().await;
+
+        Ok(json!({
+            "type": "snapshot",
+            "protocol_version": PROTOCOL_VERSION,
+            "server_time_ms": now,
+            "state": state.as_wire(),
+            "session_id": session.id,
+            "active_turn_id": active_turn_id,
+            "active_turn": active_turn_pub,
+            "active_provider": active_provider,
+            "active_model": active_model,
+            "routing_mode": routing_mode.as_str(),
+            "fallback_enabled": fallback_enabled,
+            "context_transfer_policy": context_transfer_policy.as_str(),
+            "thinking_level": thinking_level.map(|t| t.as_str()),
+            "providers": providers,
+            "messages": public_msgs,
+            "has_more_messages": has_more,
+            "oldest_seq": oldest_seq,
+            "pending_confirmations": [],
+            "usage_session": usage_session,
+            "voice": voice,
+        }))
+    }
+
+    pub async fn reset_session(&self) -> Result<Session, ChampoError> {
+        if self.active_turn.lock().await.is_some() {
+            return Err(ChampoError::busy(
+                "Cannot reset conversation while a turn is active.",
+            ));
+        }
+        self.store.reset_session(None).await
+    }
+
+    pub async fn list_sessions(&self, limit: usize) -> Result<Vec<SessionListItem>, ChampoError> {
+        self.store.list_sessions(limit).await
+    }
+
+    pub async fn load_session(&self, session_id: &str) -> Result<Session, ChampoError> {
+        if self.active_turn.lock().await.is_some() {
+            return Err(ChampoError::busy(
+                "Cannot switch sessions while a turn is active.",
+            ));
+        }
+        self.store.switch_session(session_id).await
+    }
+
+    pub async fn delete_session(&self, session_id: &str) -> Result<bool, ChampoError> {
+        if self.active_turn.lock().await.is_some() {
+            return Err(ChampoError::busy(
+                "Cannot delete sessions while a turn is active.",
+            ));
+        }
+        self.store.delete_session(session_id).await
+    }
+
+    pub async fn rename_session(&self, session_id: &str, title: &str) -> Result<bool, ChampoError> {
+        self.store.rename_session(session_id, title).await
+    }
+
+    pub async fn pin_session(&self, session_id: &str, pinned: bool) -> Result<bool, ChampoError> {
+        self.store.pin_session(session_id, pinned).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn set_provider(
+        &self,
+        provider: Option<String>,
+        model: Option<String>,
+        routing_mode: Option<RoutingMode>,
+        fallback_enabled: Option<bool>,
+        context_transfer_policy: Option<ContextTransferPolicy>,
+        thinking_level: Option<Option<ThinkingLevel>>,
+        transfer_decision: Option<TransferDecision>,
+    ) -> Result<ProviderSetOutcome, ChampoError> {
+        if self.active_turn.lock().await.is_some() {
+            return Err(ChampoError::busy(
+                "Cannot change provider settings while a turn is active.",
+            ));
+        }
+
+        if let Some(ctp) = context_transfer_policy {
+            *self.providers.context_transfer_policy.write().await = ctp;
+        }
+        if let Some(rm) = routing_mode {
+            *self.providers.routing_mode.write().await = rm;
+        }
+        if let Some(fb) = fallback_enabled {
+            *self.providers.fallback_enabled.write().await = fb;
+        }
+
+        let current_provider = self.providers.active_provider.read().await.clone();
+        let current_model = self.providers.active_model.read().await.clone();
+        let current_thinking = *self.providers.thinking_level.read().await;
+
+        let target_provider = provider.unwrap_or_else(|| current_provider.clone());
+        let target_model_opt = if model.is_some() {
+            model
+        } else if target_provider == current_provider {
+            Some(current_model.clone())
+        } else {
+            None
+        };
+        let target_thinking = match thinking_level {
+            Some(explicit) => explicit,
+            None => {
+                if target_provider == current_provider && target_model_opt.as_deref() == Some(current_model.as_str()) {
+                    current_thinking
+                } else {
+                    None
+                }
+            }
+        };
+
+        let (valid_provider, valid_model, valid_thinking) = self.providers.validate_selection(
+            &target_provider,
+            target_model_opt.as_deref(),
+            target_thinking,
+        )?;
+
+        let mut session_reset = false;
+        let session = self.store.get_or_create_active().await?;
+        let (msgs, _) = self.store.list_messages(&session.id, HISTORY_PAGE_SIZE, None).await?;
+        let has_messages = !msgs.is_empty();
+
+        let effective_from = session
+            .provider_scope
+            .as_deref()
+            .unwrap_or(current_provider.as_str());
+
+        let action = self
+            .providers
+            .check_context_transfer(
+                Some(effective_from),
+                &valid_provider,
+                has_messages,
+                transfer_decision,
+            )
+            .await;
+
+        if action == ContextTransferAction::AskUser {
+            return Ok(ProviderSetOutcome {
+                session_reset: false,
+                pending_transfer: Some(PendingTransferInfo {
+                    session_id: session.id,
+                    from_provider: effective_from.to_string(),
+                    to_provider: valid_provider,
+                    to_model: valid_model,
+                    message_count: msgs.len(),
+                }),
+                provider_updated_event: None,
+            });
+        }
+
+        *self.providers.active_provider.write().await = valid_provider.clone();
+        *self.providers.active_model.write().await = valid_model.clone();
+        *self.providers.thinking_level.write().await = valid_thinking;
+
+        if action == ContextTransferAction::ProceedIsolated {
+            self.store
+                .reset_session(Some(valid_provider.clone()))
+                .await?;
+            session_reset = true;
+        } else {
+            let _ = self
+                .store
+                .set_provider_scope(&session.id, Some(valid_provider.clone()))
+                .await;
+        }
+
+        let provider_updated_event = if session_reset {
+            None
+        } else {
+            let catalog = self.providers.provider_catalog_snapshot().await;
+            Some(json!({
+                "type": "provider.updated",
+                "active_provider": valid_provider,
+                "active_model": valid_model,
+                "routing_mode": self.providers.routing_mode.read().await.as_str(),
+                "fallback_enabled": *self.providers.fallback_enabled.read().await,
+                "context_transfer_policy": self.providers.context_transfer_policy.read().await.as_str(),
+                "thinking_level": valid_thinking.map(|t| t.as_str()),
+                "providers": catalog,
+            }))
+        };
+
+        Ok(ProviderSetOutcome {
+            session_reset,
+            pending_transfer: None,
+            provider_updated_event,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_turn(
+        self: &Arc<Self>,
+        text: String,
+        session_id: Option<String>,
+        provider_override: Option<String>,
+        model_override: Option<String>,
+        attachments: Vec<Value>,
+        working_dir: Option<String>,
+    ) -> Result<(String, String), ChampoError> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() && attachments.is_empty() {
+            return Err(ChampoError::invalid_request(
+                "Message text cannot be empty when no attachments are provided.",
+            ));
+        }
+
+        {
+            let guard = self.active_turn.lock().await;
+            if guard.is_some() {
+                return Err(ChampoError::busy("Another turn is already in progress."));
+            }
+        }
+
+        let session = match session_id {
+            Some(sid) => self
+                .store
+                .get_session(&sid)
+                .await?
+                .ok_or_else(|| ChampoError::not_found(format!("Session not found: {sid}")))?,
+            None => self.store.get_or_create_active().await?,
+        };
+
+        let turn_id = format!("turn_{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let user_msg = Message {
+            id: format!("msg_{}", &Uuid::new_v4().simple().to_string()[..12]),
+            session_id: session.id.clone(),
+            seq: 0,
+            role: Role::User,
+            content: text.clone(),
+            tool_calls: Vec::new(),
+            tool_result: None,
+            provider: None,
+            model: None,
+            created_at_ms: now_ms(),
+            attachments,
+            provider_metadata: Map::new(),
+        };
+        let saved_user_msg = self.store.append_message(&session.id, user_msg).await?;
+
+        let (history, _) = self
+            .store
+            .list_messages(&session.id, HISTORY_PAGE_SIZE, None)
+            .await?;
+
+        let has_images = !saved_user_msg.image_attachments().is_empty();
+        let force_local_only = is_email_privacy_prompt(&saved_user_msg.content);
+
+        // Determine thread stickiness & coding continuity from recent history.
+        let prev_user = history
+            .iter()
+            .rev()
+            .skip(1)
+            .find(|m| m.role == Role::User);
+        let prev_assistant = history.iter().rev().find(|m| m.role == Role::Assistant);
+        let previous_turn_had_code = prev_user
+            .map(|m| is_programming_prompt(&m.content))
+            .unwrap_or(false)
+            || prev_assistant
+                .map(|m| m.content.contains("```"))
+                .unwrap_or(false);
+        let sticky_provider = prev_assistant
+            .and_then(|m| m.provider.as_deref())
+            .filter(|_| !force_local_only && !has_images);
+        let sticky_model = prev_assistant
+            .and_then(|m| m.model.as_deref())
+            .filter(|_| sticky_provider.is_some());
+
+        let route = self
+            .providers
+            .decide_route(
+                &saved_user_msg.rendered_user_text(),
+                has_images,
+                force_local_only,
+                provider_override.as_deref(),
+                model_override.as_deref(),
+                previous_turn_had_code,
+                sticky_provider,
+                sticky_model,
+            )
+            .await?;
+
+        // Reserve active turn slot before spawning.
+        {
+            let mut guard = self.active_turn.lock().await;
+            *guard = Some(ActiveTurnHandle {
+                pub_state: ActiveTurnPublic {
+                    turn_id: turn_id.clone(),
+                    provider: route.provider_id.clone(),
+                    model: route.model.clone(),
+                    partial_text: String::new(),
+                    last_seq: 0,
+                },
+                session_id: session.id.clone(),
+                task: None,
+            });
+        }
+
+        let orch = Arc::clone(self);
+        let tid_spawn = turn_id.clone();
+        let sess_clone = session.clone();
+        let sid_return = session.id.clone();
+        let task = tokio::spawn(async move {
+            orch.run_turn(
+                tid_spawn,
+                sess_clone,
+                saved_user_msg,
+                history,
+                route,
+                provider_override,
+                working_dir,
+            )
+            .await;
+        });
+
+        {
+            let mut guard = self.active_turn.lock().await;
+            if let Some(ref mut h) = *guard {
+                if h.pub_state.turn_id == turn_id {
+                    h.task = Some(task);
+                }
+            }
+        }
+
+        Ok((turn_id, sid_return))
+    }
+
+    pub async fn cancel_turn(&self, target_turn_id: Option<&str>) -> bool {
+        let handle = {
+            let mut guard = self.active_turn.lock().await;
+            let matches = match (guard.as_ref(), target_turn_id) {
+                (Some(h), Some(tid)) => h.pub_state.turn_id == tid,
+                (Some(_), None) => true,
+                (None, _) => false,
+            };
+            if matches {
+                guard.take()
+            } else {
+                None
+            }
+        };
+
+        let Some(h) = handle else {
+            return false;
+        };
+        if let Some(task) = h.task {
+            task.abort();
+        }
+        let done_ev = make_chat_done(
+            &h.pub_state.turn_id,
+            &h.session_id,
+            true,
+            None,
+            &h.pub_state.provider,
+            &h.pub_state.model,
+            false,
+            false,
+            Usage::default(),
+        );
+        self.emit(&done_ev).await;
+        let _ = self
+            .transition_state(
+                AssistantState::Idle,
+                Some(&h.pub_state.turn_id),
+                "turn_cancelled",
+            )
+            .await;
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_turn(
+        self: Arc<Self>,
+        turn_id: String,
+        session: Session,
+        user_msg: Message,
+        history: Vec<Message>,
+        route: crate::providers::router::RouteDecision,
+        provider_override: Option<String>,
+        working_dir: Option<String>,
+    ) {
+        if let Err(err) = self
+            .transition_state(
+                AssistantState::Processing,
+                Some(&turn_id),
+                "streaming_response",
+            )
+            .await
+        {
+            warn!(error = %err, "FSM failed to enter PROCESSING");
+        }
+
+        let policy = *self.providers.context_transfer_policy.read().await;
+        let per_turn_isolated = provider_override.is_some()
+            && session.provider_scope.as_deref() != Some(route.provider_id.as_str())
+            && policy != ContextTransferPolicy::CarryOver;
+
+        let base_messages = if per_turn_isolated {
+            vec![user_msg.clone()]
+        } else {
+            history
+        };
+
+        let ctx = build_request_context(
+            &base_messages,
+            &session.summary,
+            session.summary_through_seq,
+            self.config.context_max_tokens,
+            self.config.context_recent_messages,
+            self.config.context_tool_output_max_chars,
+        );
+
+        let mut system_prompt = DEFAULT_SYSTEM_PROMPT.to_string();
+        if !ctx.summary_block.is_empty() {
+            system_prompt.push_str("\n\n");
+            system_prompt.push_str(&ctx.summary_block);
+        }
+        if let Some(wd) = working_dir.filter(|w| !w.trim().is_empty()) {
+            system_prompt.push_str(&format!("\n\n[Active Working Directory]\n{wd}"));
+        }
+        if let Ok(prefs) = self.store.list_preferences().await {
+            if !prefs.is_empty() {
+                system_prompt.push_str("\n\n[Saved User Preferences]\n");
+                for (k, v) in prefs {
+                    system_prompt.push_str(&format!("- {k}: {v}\n"));
+                }
+            }
+        }
+
+        let thinking_level = *self.providers.thinking_level.read().await;
+        let gen_opts = GenerationOptions {
+            temperature: None,
+            thinking_level,
+        };
+        let allow_history_on_fallback = policy == ContextTransferPolicy::CarryOver;
+
+        let (tx, mut rx) = mpsc::channel::<StreamChunkEnvelope>(64);
+        let providers = Arc::clone(&self.providers);
+        let route_clone = route.clone();
+        let req_msgs = ctx.messages.clone();
+        let turn_msgs = vec![user_msg.clone()];
+        let sys_clone = system_prompt.clone();
+        let stream_task = tokio::spawn(async move {
+            providers
+                .stream_with_fallback(
+                    &route_clone,
+                    &req_msgs,
+                    &turn_msgs,
+                    &sys_clone,
+                    &[], // Phase 3 plugs ToolRegistry schemas in here
+                    Some(&gen_opts),
+                    allow_history_on_fallback,
+                    tx,
+                )
+                .await
+        });
+
+        let mut acc_text = String::new();
+        let mut chunk_seq: u64 = 0;
+        let mut final_provider = route.provider_id.clone();
+        let mut final_model = route.model.clone();
+        let mut fallback_used = false;
+        let mut context_isolated = per_turn_isolated;
+        let mut final_usage = Usage::default();
+        let mut final_meta = Map::new();
+        let mut reported_fallback = false;
+
+        while let Some(env) = rx.recv().await {
+            final_provider = env.provider_id.clone();
+            final_model = env.model.clone();
+            if env.fallback_used {
+                fallback_used = true;
+            }
+            if env.context_isolated {
+                context_isolated = true;
+            }
+            if env.stream_reset {
+                acc_text.clear();
+            }
+            if env.fallback_used && !reported_fallback {
+                reported_fallback = true;
+                if let Some(ref ferr) = env.fallback_error {
+                    let err_ev = make_error(
+                        ferr.code,
+                        &format!(
+                            "{} failed ({}); fell back to {} ({}).",
+                            ferr.provider.as_deref().unwrap_or("primary"),
+                            ferr.message,
+                            final_provider,
+                            final_model
+                        ),
+                        true,
+                        ferr.provider.as_deref(),
+                        Some(&turn_id),
+                        None,
+                    );
+                    self.emit(&err_ev).await;
+                }
+            }
+
+            match env.event {
+                StreamEvent::TextDelta(delta) => {
+                    acc_text.push_str(&delta);
+                    chunk_seq += 1;
+                    {
+                        let mut guard = self.active_turn.lock().await;
+                        if let Some(ref mut h) = *guard {
+                            if h.pub_state.turn_id == turn_id {
+                                h.pub_state.provider = final_provider.clone();
+                                h.pub_state.model = final_model.clone();
+                                h.pub_state.partial_text.push_str(&delta);
+                                h.pub_state.last_seq = chunk_seq;
+                            }
+                        }
+                    }
+                    let ev = make_chat_chunk(
+                        &turn_id,
+                        chunk_seq,
+                        &delta,
+                        &final_provider,
+                        &final_model,
+                    );
+                    self.emit(&ev).await;
+                }
+                StreamEvent::ToolCall(_) => {
+                    // Phase 3 wires full bounded tool execution loop + Tier-2 gate
+                }
+                StreamEvent::TurnComplete {
+                    usage,
+                    provider_metadata,
+                    ..
+                } => {
+                    final_usage = usage;
+                    final_meta = provider_metadata;
+                }
+            }
+        }
+
+        let stream_res = stream_task.await;
+        match stream_res {
+            Ok(Ok(())) => {
+                let saved_msg = if !acc_text.is_empty() {
+                    let asst = Message {
+                        id: format!("msg_{}", &Uuid::new_v4().simple().to_string()[..12]),
+                        session_id: session.id.clone(),
+                        seq: 0,
+                        role: Role::Assistant,
+                        content: acc_text,
+                        tool_calls: Vec::new(),
+                        tool_result: None,
+                        provider: Some(final_provider.clone()),
+                        model: Some(final_model.clone()),
+                        created_at_ms: now_ms(),
+                        attachments: Vec::new(),
+                        provider_metadata: final_meta,
+                    };
+                    self.store.append_message(&session.id, asst).await.ok()
+                } else {
+                    None
+                };
+
+                let _ = self
+                    .store
+                    .set_provider_scope(&session.id, Some(final_provider.clone()))
+                    .await;
+
+                self.clear_active_turn(&turn_id).await;
+                let pub_msg = saved_msg.as_ref().map(|m| m.to_public());
+                let done_ev = make_chat_done(
+                    &turn_id,
+                    &session.id,
+                    false,
+                    pub_msg.as_ref(),
+                    &final_provider,
+                    &final_model,
+                    fallback_used,
+                    context_isolated,
+                    final_usage,
+                );
+                self.emit(&done_ev).await;
+                let _ = self
+                    .transition_state(AssistantState::Idle, Some(&turn_id), "turn_complete")
+                    .await;
+
+                // Background rolling summary compaction when threshold reached.
+                if ctx.needs_compaction && ctx.compact_through_seq > session.summary_through_seq {
+                    let orch_bg = Arc::clone(&self);
+                    let sid_bg = session.id.clone();
+                    let prior_sum = session.summary.clone();
+                    let compact_msgs = ctx.compactable_messages;
+                    let through_seq = ctx.compact_through_seq;
+                    let pid_bg = final_provider.clone();
+                    let model_bg = final_model.clone();
+                    tokio::spawn(async move {
+                        orch_bg
+                            .run_compaction(
+                                sid_bg,
+                                prior_sum,
+                                compact_msgs,
+                                through_seq,
+                                pid_bg,
+                                model_bg,
+                            )
+                            .await;
+                    });
+                }
+            }
+            Ok(Err(err)) => {
+                self.clear_active_turn(&turn_id).await;
+                let err_ev = make_error(
+                    err.code,
+                    &err.message,
+                    false,
+                    err.provider.as_deref().or(Some(&final_provider)),
+                    Some(&turn_id),
+                    None,
+                );
+                self.emit(&err_ev).await;
+                let done_ev = make_chat_done(
+                    &turn_id,
+                    &session.id,
+                    false,
+                    None,
+                    &final_provider,
+                    &final_model,
+                    fallback_used,
+                    context_isolated,
+                    final_usage,
+                );
+                self.emit(&done_ev).await;
+                self.recover_error_to_idle(Some(&turn_id), "provider_error")
+                    .await;
+            }
+            Err(join_err) => {
+                if !join_err.is_cancelled() {
+                    self.clear_active_turn(&turn_id).await;
+                    let err_ev = make_error(
+                        ErrorCode::Unknown,
+                        &format!("Turn task failed: {join_err}"),
+                        false,
+                        Some(&final_provider),
+                        Some(&turn_id),
+                        None,
+                    );
+                    self.emit(&err_ev).await;
+                    self.recover_error_to_idle(Some(&turn_id), "internal_error")
+                        .await;
+                }
+            }
+        }
+    }
+
+    async fn clear_active_turn(&self, turn_id: &str) {
+        let mut guard = self.active_turn.lock().await;
+        if guard
+            .as_ref()
+            .is_some_and(|h| h.pub_state.turn_id == turn_id)
+        {
+            *guard = None;
+        }
+    }
+
+    async fn run_compaction(
+        self: Arc<Self>,
+        session_id: String,
+        existing_summary: String,
+        compactable: Vec<Message>,
+        through_seq: i64,
+        provider_id: String,
+        model: String,
+    ) {
+        let Ok(provider) = self.providers.get_provider(&provider_id) else {
+            return;
+        };
+        let prompt = build_compaction_prompt(&existing_summary, &compactable);
+        let msg = Message {
+            id: format!("compact_{}", &Uuid::new_v4().simple().to_string()[..8]),
+            session_id: session_id.clone(),
+            seq: 1,
+            role: Role::User,
+            content: prompt,
+            tool_calls: Vec::new(),
+            tool_result: None,
+            provider: None,
+            model: None,
+            created_at_ms: now_ms(),
+            attachments: Vec::new(),
+            provider_metadata: Map::new(),
+        };
+        let (tx, mut rx) = mpsc::channel::<StreamEvent>(32);
+        let prov = Arc::clone(&provider);
+        let m_owned = model.clone();
+        let prod = tokio::spawn(async move {
+            prov.stream_turn(&[msg], "", &m_owned, &[], None, tx).await
+        });
+        let mut summary_out = String::new();
+        while let Some(ev) = rx.recv().await {
+            if let StreamEvent::TextDelta(d) = ev {
+                summary_out.push_str(&d);
+            }
+        }
+        if matches!(prod.await, Ok(Ok(()))) && !summary_out.trim().is_empty() {
+            if self
+                .store
+                .update_summary(&session_id, summary_out.trim(), through_seq)
+                .await
+                .is_ok()
+            {
+                info!(session_id, through_seq, "Updated rolling conversation summary");
+            }
+        }
+    }
+}
