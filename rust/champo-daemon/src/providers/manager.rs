@@ -255,13 +255,44 @@ impl ProviderManager {
                 .or_else(|| tok_limit.map(|l| (l - (ctr.prompt_tokens + ctr.completion_tokens) as i64).max(0)));
             let reset_at_ms = rl
                 .and_then(|r| r.reset_at_ms)
+                .filter(|&t| t > now)
                 .or(cooled_until)
                 .unwrap_or_else(|| next_daily_reset_ms(base.reset_utc_hour, Some(now)));
+            let source = if rl.is_some() { "headers" } else { "baseline" };
+            let remaining_pct: Option<f64> = if base.unlimited {
+                Some(100.0)
+            } else {
+                let req_pct = match (req_rem, req_limit) {
+                    (Some(rem), Some(lim)) if lim > 0 => Some((rem as f64 / lim as f64) * 100.0),
+                    _ => None,
+                };
+                let tok_pct = match (tok_rem, tok_limit) {
+                    (Some(rem), Some(lim)) if lim > 0 => Some((rem as f64 / lim as f64) * 100.0),
+                    _ => None,
+                };
+                match (req_pct, tok_pct) {
+                    (Some(a), Some(b)) => Some(a.min(b).clamp(0.0, 100.0)),
+                    (Some(a), None) | (None, Some(a)) => Some(a.clamp(0.0, 100.0)),
+                    (None, None) => None,
+                }
+            };
+            let status = if base.unlimited {
+                "unlimited"
+            } else if cooled_until.is_some() || remaining_pct.is_some_and(|p| p <= 0.0) {
+                "limited"
+            } else if remaining_pct.is_some_and(|p| p < 20.0) {
+                "low"
+            } else {
+                "ready"
+            };
 
             quota_json.insert(
                 pid.clone(),
                 json!({
                     "label": base.label,
+                    "source": source,
+                    "status": status,
+                    "remaining_pct": remaining_pct,
                     "requests_limit": req_limit,
                     "requests_used": ctr.requests,
                     "requests_remaining": req_rem,
@@ -270,6 +301,7 @@ impl ProviderManager {
                     "tokens_remaining": tok_rem,
                     "reset_at_ms": reset_at_ms,
                     "rate_limited": cooled_until.is_some(),
+                    "rate_limited_until_ms": cooled_until,
                     "unlimited": base.unlimited,
                 }),
             );
@@ -298,14 +330,11 @@ impl ProviderManager {
     ) -> Result<RouteDecision, ChampoError> {
         let mut available_keys = self.provider_availability().await;
         let now = now_ms();
-        let active_cooldowns: Vec<String> = self
-            .rate_limited_until_ms
-            .read()
-            .await
-            .iter()
-            .filter(|(_, &until)| until > now)
-            .map(|(pid, _)| pid.clone())
-            .collect();
+        let active_cooldowns: Vec<String> = {
+            let mut map = self.rate_limited_until_ms.write().await;
+            map.retain(|_, &mut until| until > now);
+            map.keys().cloned().collect()
+        };
         if !active_cooldowns.is_empty() {
             let has_non_cooled = available_keys
                 .iter()
@@ -410,8 +439,11 @@ impl ProviderManager {
         let now = now_ms();
         let mut until = now + default_cooldown_ms;
         if let Some(rl) = provider.last_rate_limit().await {
-            if let Some(reset_ms) = rl.reset_at_ms {
-                if reset_ms > now {
+            // Only trust freshly observed rate-limit headers (avoid stale 200 OK snapshots).
+            if now.saturating_sub(rl.observed_at_ms) <= 5_000 {
+                if let Some(ra) = rl.retry_after_sec.filter(|&s| s.is_finite() && s > 0.0) {
+                    until = now + (ra * 1000.0) as i64;
+                } else if let Some(reset_ms) = rl.reset_at_ms.filter(|&t| t > now) {
                     until = reset_ms;
                 }
             }
@@ -468,7 +500,7 @@ impl ProviderManager {
         let sys = system_prompt.to_string();
         let model = route.model.clone();
         let tools_owned = tools.to_vec();
-        let producer = tokio::spawn(async move {
+        let mut producer = AbortOnDrop(Some(tokio::spawn(async move {
             p_clone
                 .stream_turn(
                     &projected_primary,
@@ -479,7 +511,7 @@ impl ProviderManager {
                     inner_tx,
                 )
                 .await
-        });
+        })));
 
         let mut emitted_text = false;
         let mut emitted_tool = false;
@@ -510,12 +542,12 @@ impl ProviderManager {
                 .await
                 .is_err()
             {
-                producer.abort();
                 return Ok(());
             }
         }
 
         let primary_res = producer
+            .take()
             .await
             .map_err(|e| ChampoError::unknown(format!("Provider task join error: {e}")))?;
         let primary_err = match primary_res {
@@ -596,7 +628,7 @@ impl ProviderManager {
             let sys = system_prompt.to_string();
             let model_owned = fb_model.clone();
             let tools_owned = tools.to_vec();
-            let fb_producer = tokio::spawn(async move {
+            let mut fb_producer = AbortOnDrop(Some(tokio::spawn(async move {
                 p_clone
                     .stream_turn(
                         &fb_messages,
@@ -607,7 +639,7 @@ impl ProviderManager {
                         fb_tx,
                     )
                     .await
-            });
+            })));
 
             let mut fb_emitted_text = false;
             let mut fb_emitted_tool = false;
@@ -639,12 +671,12 @@ impl ProviderManager {
                     .await
                     .is_err()
                 {
-                    fb_producer.abort();
                     return Ok(());
                 }
             }
 
             let fb_res = fb_producer
+                .take()
                 .await
                 .map_err(|e| ChampoError::unknown(format!("Fallback task join error: {e}")))?;
             match fb_res {
@@ -671,5 +703,21 @@ impl ProviderManager {
         }
 
         Err(last_err)
+    }
+}
+
+struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
+
+impl<T> AbortOnDrop<T> {
+    fn take(&mut self) -> tokio::task::JoinHandle<T> {
+        self.0.take().expect("AbortOnDrop handle already taken")
+    }
+}
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
     }
 }

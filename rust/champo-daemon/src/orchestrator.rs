@@ -148,7 +148,8 @@ impl Orchestrator {
     }
 
     async fn emit(&self, payload: &Value) {
-        if let Some(b) = self.broadcaster.read().await.clone() {
+        let sink = self.broadcaster.read().await.clone();
+        if let Some(b) = sink {
             b.broadcast(payload).await;
         }
     }
@@ -288,8 +289,24 @@ impl Orchestrator {
                 "Voice controller unavailable.",
             ));
         };
-        let wav = vc.recorder.stop().await?;
-        let res = vc.transcribe_wav(&wav).await?;
+        let wav = match vc.recorder.stop().await {
+            Ok(w) => w,
+            Err(e) => {
+                let _ = self
+                    .transition_state(AssistantState::Idle, None, "ptt_error")
+                    .await;
+                return Err(e);
+            }
+        };
+        let res = match vc.transcribe_wav(&wav).await {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = self
+                    .transition_state(AssistantState::Idle, None, "stt_error")
+                    .await;
+                return Err(e);
+            }
+        };
         self.emit(&json!({
             "type": "voice.transcript",
             "text": res.text,
@@ -305,9 +322,18 @@ impl Orchestrator {
                 .await;
             return Ok(json!({ "transcript": "", "started_turn": false }));
         }
-        let (turn_id, session_id) = self
+        let (turn_id, session_id) = match self
             .start_turn(res.text.clone(), None, None, None, true, Vec::new(), None)
-            .await?;
+            .await
+        {
+            Ok(pair) => pair,
+            Err(e) => {
+                let _ = self
+                    .transition_state(AssistantState::Idle, None, "turn_start_error")
+                    .await;
+                return Err(e);
+            }
+        };
         Ok(json!({
             "transcript": res.text,
             "started_turn": true,
@@ -350,10 +376,27 @@ impl Orchestrator {
                 "Voice controller unavailable.",
             ));
         };
-        let wav = BASE64_STANDARD
+        let wav = match BASE64_STANDARD
             .decode(audio_wav_b64.trim())
-            .map_err(|_| ChampoError::invalid_request("Invalid base64 audio_wav_b64 payload."))?;
-        let res = vc.transcribe_wav(&wav).await?;
+            .map_err(|_| ChampoError::invalid_request("Invalid base64 audio_wav_b64 payload."))
+        {
+            Ok(w) => w,
+            Err(e) => {
+                let _ = self
+                    .transition_state(AssistantState::Idle, None, "stt_error")
+                    .await;
+                return Err(e);
+            }
+        };
+        let res = match vc.transcribe_wav(&wav).await {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = self
+                    .transition_state(AssistantState::Idle, None, "stt_error")
+                    .await;
+                return Err(e);
+            }
+        };
         self.emit(&json!({
             "type": "voice.transcript",
             "text": res.text,
@@ -368,9 +411,18 @@ impl Orchestrator {
                 .await;
             return Ok(json!({ "transcript": "", "started_turn": false }));
         }
-        let (turn_id, session_id) = self
+        let (turn_id, session_id) = match self
             .start_turn(res.text.clone(), None, None, None, true, Vec::new(), None)
-            .await?;
+            .await
+        {
+            Ok(pair) => pair,
+            Err(e) => {
+                let _ = self
+                    .transition_state(AssistantState::Idle, None, "turn_start_error")
+                    .await;
+                return Err(e);
+            }
+        };
         Ok(json!({
             "transcript": res.text,
             "started_turn": true,
@@ -555,20 +607,13 @@ impl Orchestrator {
             ));
         }
 
-        if let Some(ctp) = context_transfer_policy {
-            *self.providers.context_transfer_policy.write().await = ctp;
-        }
-        if let Some(rm) = routing_mode {
-            *self.providers.routing_mode.write().await = rm;
-        }
-        if let Some(fb) = fallback_enabled {
-            *self.providers.fallback_enabled.write().await = fb;
-        }
-
         let current_provider = self.providers.active_provider.read().await.clone();
         let current_model = self.providers.active_model.read().await.clone();
         let current_thinking = *self.providers.thinking_level.read().await;
+        let effective_policy = context_transfer_policy
+            .unwrap_or(*self.providers.context_transfer_policy.read().await);
 
+        let switching_provider = provider.is_some();
         let target_provider = provider.unwrap_or_else(|| current_provider.clone());
         let target_model_opt = if model.is_some() {
             model
@@ -609,15 +654,20 @@ impl Orchestrator {
             .as_deref()
             .unwrap_or(current_provider.as_str());
 
-        let action = self
-            .providers
-            .check_context_transfer(
-                Some(effective_from),
-                &valid_provider,
-                has_messages,
-                transfer_decision,
-            )
-            .await;
+        let action = if !switching_provider || !has_messages || effective_from == valid_provider {
+            ContextTransferAction::ProceedCarry
+        } else if let Some(dec) = transfer_decision {
+            match dec {
+                TransferDecision::CarryOver => ContextTransferAction::ProceedCarry,
+                TransferDecision::Isolated => ContextTransferAction::ProceedIsolated,
+            }
+        } else {
+            match effective_policy {
+                ContextTransferPolicy::CarryOver => ContextTransferAction::ProceedCarry,
+                ContextTransferPolicy::Isolated => ContextTransferAction::ProceedIsolated,
+                ContextTransferPolicy::Ask => ContextTransferAction::AskUser,
+            }
+        };
 
         if action == ContextTransferAction::AskUser {
             return Ok(ProviderSetOutcome {
@@ -633,6 +683,15 @@ impl Orchestrator {
             });
         }
 
+        if let Some(ctp) = context_transfer_policy {
+            *self.providers.context_transfer_policy.write().await = ctp;
+        }
+        if let Some(rm) = routing_mode {
+            *self.providers.routing_mode.write().await = rm;
+        }
+        if let Some(fb) = fallback_enabled {
+            *self.providers.fallback_enabled.write().await = fb;
+        }
         *self.providers.active_provider.write().await = valid_provider.clone();
         *self.providers.active_model.write().await = valid_model.clone();
         *self.providers.thinking_level.write().await = valid_thinking;
@@ -690,93 +749,157 @@ impl Orchestrator {
             ));
         }
 
+        let image_count = attachments
+            .iter()
+            .filter(|a| a.get("kind").and_then(Value::as_str) == Some("image"))
+            .count();
+        if image_count > 1 {
+            return Err(ChampoError::invalid_request(
+                "At most 1 image attachment per message is supported.",
+            ));
+        }
+
+        // Validate explicit overrides up front before mutating any state.
+        if let Some(ref p_ovr) = provider_override {
+            self.providers
+                .validate_selection(p_ovr, model_override.as_deref(), None)?;
+        }
+
+        let turn_id = format!("turn_{}", &Uuid::new_v4().simple().to_string()[..12]);
+        // Atomically reserve active_turn to prevent concurrent chat.send TOCTOU races.
         {
-            let guard = self.active_turn.lock().await;
+            let mut guard = self.active_turn.lock().await;
             if guard.is_some() {
                 return Err(ChampoError::busy("Another turn is already in progress."));
             }
-        }
-
-        let session = match session_id {
-            Some(sid) => self
-                .store
-                .get_session(&sid)
-                .await?
-                .ok_or_else(|| ChampoError::not_found(format!("Session not found: {sid}")))?,
-            None => self.store.get_or_create_active().await?,
-        };
-
-        let turn_id = format!("turn_{}", &Uuid::new_v4().simple().to_string()[..12]);
-        let user_msg = Message {
-            id: format!("msg_{}", &Uuid::new_v4().simple().to_string()[..12]),
-            session_id: session.id.clone(),
-            seq: 0,
-            role: Role::User,
-            content: text.clone(),
-            tool_calls: Vec::new(),
-            tool_result: None,
-            provider: None,
-            model: None,
-            created_at_ms: now_ms(),
-            attachments,
-            provider_metadata: Map::new(),
-        };
-        let saved_user_msg = self.store.append_message(&session.id, user_msg).await?;
-
-        let (history, _) = self
-            .store
-            .list_messages(&session.id, HISTORY_PAGE_SIZE, None)
-            .await?;
-
-        let has_images = !saved_user_msg.image_attachments().is_empty();
-        let force_local_only = is_email_privacy_prompt(&saved_user_msg.content);
-
-        let prev_user = history
-            .iter()
-            .rev()
-            .skip(1)
-            .find(|m| m.role == Role::User);
-        let prev_assistant = history.iter().rev().find(|m| m.role == Role::Assistant);
-        let previous_turn_had_code = prev_user
-            .map(|m| is_programming_prompt(&m.content))
-            .unwrap_or(false)
-            || prev_assistant
-                .map(|m| m.content.contains("```"))
-                .unwrap_or(false);
-        let sticky_provider = prev_assistant
-            .and_then(|m| m.provider.as_deref())
-            .filter(|_| !force_local_only && !has_images);
-        let sticky_model = prev_assistant
-            .and_then(|m| m.model.as_deref())
-            .filter(|_| sticky_provider.is_some());
-
-        let route = self
-            .providers
-            .decide_route(
-                &saved_user_msg.rendered_user_text(),
-                has_images,
-                force_local_only,
-                provider_override.as_deref(),
-                model_override.as_deref(),
-                previous_turn_had_code,
-                sticky_provider,
-                sticky_model,
-            )
-            .await?;
-
-        {
-            let mut guard = self.active_turn.lock().await;
             *guard = Some(ActiveTurnHandle {
                 pub_state: ActiveTurnPublic {
                     turn_id: turn_id.clone(),
-                    provider: route.provider_id.clone(),
-                    model: route.model.clone(),
+                    provider: String::new(),
+                    model: String::new(),
                     partial_text: String::new(),
                     last_seq: 0,
                 },
-                session_id: session.id.clone(),
+                session_id: String::new(),
                 task: None,
             });
+        }
+
+        // Barge-in: stop active TTS or listening so FSM can enter PROCESSING cleanly.
+        if let Some(ref vc) = self.voice {
+            if vc.is_speaking() {
+                vc.stop_tts().await;
+            }
+            vc.recorder.cancel().await;
+        }
+        let cur_state = self.current_state().await;
+        if cur_state == AssistantState::Speaking
+            || cur_state == AssistantState::Listening
+            || cur_state == AssistantState::Error
+        {
+            let _ = self
+                .transition_state(AssistantState::Idle, None, "new_turn_barge_in")
+                .await;
+        }
+
+        let setup_res: Result<(Session, Message, Vec<Message>, crate::providers::router::RouteDecision, bool), ChampoError> = async {
+            let session = match session_id {
+                Some(sid) => self
+                    .store
+                    .get_session(&sid)
+                    .await?
+                    .ok_or_else(|| ChampoError::not_found(format!("Session not found: {sid}")))?,
+                None => self.store.get_or_create_active().await?,
+            };
+
+            let (prior_history, _) = self
+                .store
+                .list_messages(&session.id, HISTORY_PAGE_SIZE, None)
+                .await?;
+
+            let user_msg = Message {
+                id: format!("msg_{}", &Uuid::new_v4().simple().to_string()[..12]),
+                session_id: session.id.clone(),
+                seq: 0,
+                role: Role::User,
+                content: text.clone(),
+                tool_calls: Vec::new(),
+                tool_result: None,
+                provider: None,
+                model: None,
+                created_at_ms: now_ms(),
+                attachments,
+                provider_metadata: Map::new(),
+            };
+
+            let has_images = !user_msg.image_attachments().is_empty();
+            let prior_used_gmail = prior_history.iter().any(|m| {
+                m.tool_calls.iter().any(|tc| is_gmail_tool(&tc.name))
+                    || m.tool_result
+                        .as_ref()
+                        .is_some_and(|tr| is_gmail_tool(&tr.name))
+            });
+            let force_local_only =
+                prior_used_gmail || is_email_privacy_prompt(&user_msg.content);
+
+            let prev_user = prior_history.iter().rev().find(|m| m.role == Role::User);
+            let prev_assistant = prior_history.iter().rev().find(|m| m.role == Role::Assistant);
+            let previous_turn_had_code = prev_user
+                .map(|m| is_programming_prompt(&m.content))
+                .unwrap_or(false)
+                || prev_assistant
+                    .map(|m| m.content.contains("```"))
+                    .unwrap_or(false);
+            let sticky_provider = prev_assistant
+                .and_then(|m| m.provider.as_deref())
+                .filter(|_| !force_local_only && !has_images);
+            let sticky_model = prev_assistant
+                .and_then(|m| m.model.as_deref())
+                .filter(|_| sticky_provider.is_some());
+
+            // Validate & resolve route BEFORE persisting user_msg to SQLite.
+            let route = self
+                .providers
+                .decide_route(
+                    &user_msg.rendered_user_text(),
+                    has_images,
+                    force_local_only,
+                    provider_override.as_deref(),
+                    model_override.as_deref(),
+                    previous_turn_had_code,
+                    sticky_provider,
+                    sticky_model,
+                )
+                .await?;
+
+            let saved_user_msg = self.store.append_message(&session.id, user_msg).await?;
+            let mut history = prior_history;
+            history.push(saved_user_msg.clone());
+            Ok((session, saved_user_msg, history, route, force_local_only))
+        }
+        .await;
+
+        let (session, saved_user_msg, history, route, gmail_thread) = match setup_res {
+            Ok(v) => v,
+            Err(err) => {
+                self.clear_active_turn(&turn_id).await;
+                return Err(err);
+            }
+        };
+
+        {
+            let mut guard = self.active_turn.lock().await;
+            match guard.as_mut() {
+                Some(h) if h.pub_state.turn_id == turn_id => {
+                    h.pub_state.provider = route.provider_id.clone();
+                    h.pub_state.model = route.model.clone();
+                    h.session_id = session.id.clone();
+                }
+                _ => {
+                    // Turn was cancelled while setting up.
+                    return Ok((turn_id, session.id));
+                }
+            }
         }
 
         let orch = Arc::clone(self);
@@ -793,15 +916,20 @@ impl Orchestrator {
                 provider_override,
                 speak_reply,
                 working_dir,
+                gmail_thread,
             )
             .await;
         });
 
         {
             let mut guard = self.active_turn.lock().await;
-            if let Some(ref mut h) = *guard {
-                if h.pub_state.turn_id == turn_id {
+            match guard.as_mut() {
+                Some(h) if h.pub_state.turn_id == turn_id => {
                     h.task = Some(task);
+                }
+                _ => {
+                    // Cancelled between spawn and storing handle — abort immediately!
+                    task.abort();
                 }
             }
         }
@@ -833,6 +961,15 @@ impl Orchestrator {
                         .await;
                     return true;
                 }
+            }
+            if self.current_state().await == AssistantState::Listening {
+                if let Some(ref vc) = self.voice {
+                    vc.recorder.cancel().await;
+                }
+                let _ = self
+                    .transition_state(AssistantState::Idle, None, "listen_cancelled")
+                    .await;
+                return true;
             }
             return false;
         };
@@ -876,7 +1013,13 @@ impl Orchestrator {
         provider_override: Option<String>,
         speak_reply: bool,
         working_dir: Option<String>,
+        mut gmail_thread: bool,
     ) {
+        if self.current_state().await == AssistantState::Error {
+            let _ = self
+                .transition_state(AssistantState::Idle, None, "error_recovery")
+                .await;
+        }
         if let Err(err) = self
             .transition_state(
                 AssistantState::Processing,
@@ -889,9 +1032,10 @@ impl Orchestrator {
         }
 
         let policy = *self.providers.context_transfer_policy.read().await;
-        let per_turn_isolated = provider_override.is_some()
+        let per_turn_isolated = (provider_override.is_some()
             && session.provider_scope.as_deref() != Some(route.provider_id.as_str())
-            && policy != ContextTransferPolicy::CarryOver;
+            && policy != ContextTransferPolicy::CarryOver)
+            || (gmail_thread && route.provider_id != "gemini");
 
         let mut working_history = if per_turn_isolated {
             vec![user_msg.clone()]
@@ -900,17 +1044,28 @@ impl Orchestrator {
         };
         let mut current_turn_msgs = vec![user_msg.clone()];
 
-        let ctx_initial = build_request_context(
-            &working_history,
-            &session.summary,
-            session.summary_through_seq,
-            self.config.context_max_tokens,
-            self.config.context_recent_messages,
-            self.config.context_tool_output_max_chars,
-        );
+        let ctx_initial = if per_turn_isolated {
+            build_request_context(
+                &current_turn_msgs,
+                "",
+                0,
+                self.config.context_max_tokens,
+                self.config.context_recent_messages,
+                self.config.context_tool_output_max_chars,
+            )
+        } else {
+            build_request_context(
+                &working_history,
+                &session.summary,
+                session.summary_through_seq,
+                self.config.context_max_tokens,
+                self.config.context_recent_messages,
+                self.config.context_tool_output_max_chars,
+            )
+        };
 
         let mut system_prompt = DEFAULT_SYSTEM_PROMPT.to_string();
-        if !ctx_initial.summary_block.is_empty() {
+        if !per_turn_isolated && !ctx_initial.summary_block.is_empty() {
             system_prompt.push_str("\n\n");
             system_prompt.push_str(&ctx_initial.summary_block);
         }
@@ -1002,16 +1157,29 @@ impl Orchestrator {
         };
 
         for round in 0..=max_rounds {
+            let (round_history, round_summary, round_summary_seq) = if context_isolated {
+                (&current_turn_msgs, "", 0)
+            } else {
+                (&working_history, session.summary.as_str(), session.summary_through_seq)
+            };
             let ctx = build_request_context(
-                &working_history,
-                &session.summary,
-                session.summary_through_seq,
+                round_history,
+                round_summary,
+                round_summary_seq,
                 self.config.context_max_tokens,
                 self.config.context_recent_messages,
                 self.config.context_tool_output_max_chars,
             );
             let round_tools = if round < max_rounds {
-                tool_defs.clone()
+                if route.provider_id == "gemini" {
+                    tool_defs.clone()
+                } else {
+                    tool_defs
+                        .iter()
+                        .filter(|t| !is_gmail_tool(&t.name))
+                        .cloned()
+                        .collect()
+                }
             } else {
                 Vec::new()
             };
@@ -1023,7 +1191,7 @@ impl Orchestrator {
             let turn_msgs_clone = current_turn_msgs.clone();
             let sys_clone = system_prompt.clone();
             let opts_clone = gen_opts.clone();
-            let stream_task = tokio::spawn(async move {
+            let mut stream_task = StreamTaskGuard(Some(tokio::spawn(async move {
                 providers
                     .stream_with_fallback(
                         &route_clone,
@@ -1036,7 +1204,7 @@ impl Orchestrator {
                         tx,
                     )
                     .await
-            });
+            })));
 
             let mut acc_text = String::new();
             let mut round_tool_calls: Vec<ToolCall> = Vec::new();
@@ -1048,12 +1216,32 @@ impl Orchestrator {
                 final_model = env.model.clone();
                 if env.fallback_used {
                     fallback_used = true;
+                    if env.provider_id != route.provider_id || env.model != route.model {
+                        route.provider_id = env.provider_id.clone();
+                        route.model = env.model.clone();
+                        route.fallback_chain.retain(|(pid, m)| {
+                            !(pid == &env.provider_id && m == &env.model)
+                        });
+                    }
                 }
                 if env.context_isolated {
                     context_isolated = true;
                 }
                 if env.stream_reset {
                     acc_text.clear();
+                    {
+                        let mut guard = self.active_turn.lock().await;
+                        if let Some(ref mut h) = *guard {
+                            if h.pub_state.turn_id == turn_id {
+                                h.pub_state.partial_text.clear();
+                            }
+                        }
+                    }
+                    if let Some(ref vc) = self.voice {
+                        if vc.is_speaking() {
+                            vc.stop_tts().await;
+                        }
+                    }
                 }
                 if env.fallback_used && !reported_fallback {
                     reported_fallback = true;
@@ -1100,7 +1288,7 @@ impl Orchestrator {
                         );
                         self.emit(&ev).await;
                         if let Some(ref tx_tts) = tts_tx {
-                            let _ = tx_tts.try_send(delta);
+                            let _ = tx_tts.send(delta);
                         }
                     }
                     StreamEvent::ToolCall(tc) => {
@@ -1118,7 +1306,7 @@ impl Orchestrator {
                 }
             }
 
-            let stream_res = stream_task.await;
+            let stream_res = stream_task.take().await;
             match stream_res {
                 Ok(Ok(())) => {
                     if round_tool_calls.is_empty() {
@@ -1256,13 +1444,16 @@ impl Orchestrator {
                     }
 
                     // Enforce Gmail privacy lock if a Gmail tool ran under a non-Gemini route.
-                    if touched_gmail && route.provider_id != "gemini" {
-                        route.provider_id = "gemini".to_string();
-                        route.model = self.config.default_gemini_model.clone();
-                        route.fallback_provider_id = None;
-                        route.fallback_model = None;
-                        route.fallback_chain.clear();
-                        route.reason = "privacy_google_only".to_string();
+                    if touched_gmail {
+                        gmail_thread = true;
+                        if route.provider_id != "gemini" {
+                            route.provider_id = "gemini".to_string();
+                            route.model = self.config.default_gemini_model.clone();
+                            route.fallback_provider_id = None;
+                            route.fallback_model = None;
+                            route.fallback_chain.clear();
+                            route.reason = "privacy_google_only".to_string();
+                        }
                     }
 
                     let _ = self
@@ -1312,6 +1503,18 @@ impl Orchestrator {
                             None,
                         );
                         self.emit(&err_ev).await;
+                        let done_ev = make_chat_done(
+                            &turn_id,
+                            &session.id,
+                            false,
+                            None,
+                            &final_provider,
+                            &final_model,
+                            fallback_used,
+                            context_isolated,
+                            total_usage,
+                        );
+                        self.emit(&done_ev).await;
                         self.recover_error_to_idle(Some(&turn_id), "internal_error")
                             .await;
                     }
@@ -1320,11 +1523,17 @@ impl Orchestrator {
             }
         }
 
-        let _ = self
-            .store
-            .set_provider_scope(&session.id, Some(final_provider.clone()))
-            .await;
+        if !context_isolated || session.provider_scope.is_none() {
+            let _ = self
+                .store
+                .set_provider_scope(&session.id, Some(final_provider.clone()))
+                .await;
+        }
 
+        let has_spoken_output = tts_tx.is_some()
+            && final_saved_msg
+                .as_ref()
+                .is_some_and(|m| !m.content.trim().is_empty());
         drop(tts_tx);
         self.clear_active_turn(&turn_id).await;
         let pub_msg = final_saved_msg.as_ref().map(|m| m.to_public());
@@ -1340,20 +1549,37 @@ impl Orchestrator {
             total_usage,
         );
         self.emit(&done_ev).await;
-        if self.current_state().await != AssistantState::Speaking {
-            let _ = self
-                .transition_state(AssistantState::Idle, Some(&turn_id), "turn_complete")
-                .await;
+        let cur_state = self.current_state().await;
+        if cur_state != AssistantState::Speaking {
+            if has_spoken_output && cur_state == AssistantState::Processing {
+                // Keep FSM in SPEAKING so fast LLM turns don't transition to IDLE before TTS starts.
+                let _ = self
+                    .transition_state(AssistantState::Speaking, Some(&turn_id), "tts_queued")
+                    .await;
+            } else {
+                let _ = self
+                    .transition_state(AssistantState::Idle, Some(&turn_id), "turn_complete")
+                    .await;
+            }
         }
 
-        if ctx_initial.needs_compaction && ctx_initial.compact_through_seq > session.summary_through_seq {
+        if !context_isolated
+            && ctx_initial.needs_compaction
+            && ctx_initial.compact_through_seq > session.summary_through_seq
+        {
             let orch_bg = Arc::clone(&self);
             let sid_bg = session.id.clone();
             let prior_sum = session.summary.clone();
             let compact_msgs = ctx_initial.compactable_messages;
             let through_seq = ctx_initial.compact_through_seq;
-            let pid_bg = final_provider.clone();
-            let model_bg = final_model.clone();
+            let (pid_bg, model_bg) = if gmail_thread {
+                (
+                    "gemini".to_string(),
+                    self.config.default_gemini_model.clone(),
+                )
+            } else {
+                (final_provider.clone(), final_model.clone())
+            };
             tokio::spawn(async move {
                 orch_bg
                     .run_compaction(
@@ -1427,6 +1653,22 @@ impl Orchestrator {
             {
                 info!(session_id, through_seq, "Updated rolling conversation summary");
             }
+        }
+    }
+}
+
+struct StreamTaskGuard<T>(Option<tokio::task::JoinHandle<T>>);
+
+impl<T> StreamTaskGuard<T> {
+    fn take(&mut self) -> tokio::task::JoinHandle<T> {
+        self.0.take().expect("StreamTaskGuard handle already taken")
+    }
+}
+
+impl<T> Drop for StreamTaskGuard<T> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
         }
     }
 }

@@ -66,21 +66,42 @@ fn duration_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"(?i)(\d+(?:\.\d+)?)\s*(ms|h|m|s)").unwrap())
 }
 
-/// Parse rate-limit reset strings like `'2m59.56s'`, `'1h20m'`, `'45'`, or `'500ms'` into seconds.
+fn full_duration_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)^\s*(?:\d+(?:\.\d+)?\s*(?:ms|h|m|s)\s*)+$").unwrap())
+}
+
+/// Parse rate-limit reset strings like `'2m59.56s'`, `'1h20m'`, `'45'`, `'500ms'`, or RFC 2822 HTTP-dates into seconds.
 pub fn parse_reset_duration_sec(raw: Option<&str>) -> Option<f64> {
+    parse_reset_duration_sec_at(raw, None)
+}
+
+fn parse_reset_duration_sec_at(raw: Option<&str>, now_override_ms: Option<i64>) -> Option<f64> {
     let val = raw?.trim();
     if val.is_empty() {
         return None;
     }
+    let now_sec = now_override_ms.unwrap_or_else(now_ms) as f64 / 1000.0;
     if let Ok(mut num) = val.parse::<f64>() {
+        if !num.is_finite() {
+            return None;
+        }
         if num > 1_000_000_000.0 {
             if num > 1_000_000_000_000.0 {
                 num /= 1000.0;
             }
-            let now_sec = now_ms() as f64 / 1000.0;
             return Some((num - now_sec).max(0.0));
         }
         return Some(num.max(0.0));
+    }
+    // Parse RFC 2822 / HTTP-date Retry-After headers (e.g. "Thu, 21 May 2026 07:28:00 GMT").
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(val) {
+        let target_sec = dt.timestamp_millis() as f64 / 1000.0;
+        return Some((target_sec - now_sec).max(0.0));
+    }
+
+    if !full_duration_re().is_match(val) {
+        return None;
     }
 
     let mut total_sec = 0.0;
@@ -120,9 +141,18 @@ pub fn parse_rate_limit_headers(
     let tok_limit = parse_int(headers.get("x-ratelimit-limit-tokens"));
     let tok_rem = parse_int(headers.get("x-ratelimit-remaining-tokens"));
 
-    let req_reset = parse_reset_duration_sec(headers.get("x-ratelimit-reset-requests").map(String::as_str));
-    let tok_reset = parse_reset_duration_sec(headers.get("x-ratelimit-reset-tokens").map(String::as_str));
-    let retry_after = parse_reset_duration_sec(headers.get("retry-after").map(String::as_str));
+    let req_reset = parse_reset_duration_sec_at(
+        headers.get("x-ratelimit-reset-requests").map(String::as_str),
+        Some(now),
+    );
+    let tok_reset = parse_reset_duration_sec_at(
+        headers.get("x-ratelimit-reset-tokens").map(String::as_str),
+        Some(now),
+    );
+    let retry_after = parse_reset_duration_sec_at(
+        headers.get("retry-after").map(String::as_str),
+        Some(now),
+    );
 
     if req_limit.is_none()
         && req_rem.is_none()

@@ -88,8 +88,7 @@ async fn notify_quickshell_wake() {
     let _ = timeout(Duration::from_secs(3), cmd.status()).await;
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -105,6 +104,7 @@ async fn main() -> ExitCode {
         }
     };
 
+    // Mutate/read process env vars BEFORE starting the multi-threaded Tokio runtime (POSIX safety).
     load_dotenv_files(&default_dotenv_paths());
     let mut cfg = ChampoConfig::load(None);
     if cli.dev_tools {
@@ -113,6 +113,26 @@ async fn main() -> ExitCode {
     if let Some(sock) = cli.socket {
         cfg.socket_path = sock;
     }
+    let adopted_socket = champo_daemon::ipc::adopt_systemd_socket();
+
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(r) => r,
+        Err(err) => {
+            error!(error = %err, "Failed to build Tokio runtime");
+            return ExitCode::from(1);
+        }
+    };
+    rt.block_on(async_main(cli.idle_timeout, cfg, adopted_socket))
+}
+
+async fn async_main(
+    cli_idle_timeout: Option<f64>,
+    cfg: ChampoConfig,
+    adopted_socket: Option<std::os::unix::net::UnixListener>,
+) -> ExitCode {
 
     let store = match SqliteMemoryStore::open(&cfg.db_path) {
         Ok(s) => s,
@@ -147,7 +167,7 @@ async fn main() -> ExitCode {
     let mcp_manager = McpManager::new(cfg.mcp_servers.clone());
     mcp_manager.start(&tool_registry).await;
 
-    let bound = match BoundSocket::bind(&cfg.socket_path) {
+    let bound = match BoundSocket::bind_with_adopted(&cfg.socket_path, adopted_socket) {
         Ok(b) => b,
         Err(err) => {
             error!(error = %err, "Failed to bind Unix socket");
@@ -155,8 +175,7 @@ async fn main() -> ExitCode {
         }
     };
 
-    let idle_timeout_sec = cli
-        .idle_timeout
+    let idle_timeout_sec = cli_idle_timeout
         .or_else(|| {
             env::var("CHAMPO_IDLE_TIMEOUT_SEC")
                 .ok()

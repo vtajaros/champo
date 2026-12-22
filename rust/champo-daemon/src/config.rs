@@ -137,8 +137,17 @@ impl ChampoConfig {
         let cfg_path = path.map(PathBuf::from).unwrap_or_else(default_config_path);
         let mut cfg = if cfg_path.is_file() {
             match fs::read_to_string(&cfg_path) {
-                Ok(raw) => toml::from_str::<ChampoConfig>(&raw).unwrap_or_default(),
-                Err(_) => Self::default(),
+                Ok(raw) => match toml::from_str::<ChampoConfig>(&raw) {
+                    Ok(parsed) => parsed,
+                    Err(err) => {
+                        tracing::warn!(error = %err, path = %cfg_path.display(), "Malformed config.toml; falling back to defaults");
+                        Self::default()
+                    }
+                },
+                Err(err) => {
+                    tracing::warn!(error = %err, path = %cfg_path.display(), "Failed reading config.toml; falling back to defaults");
+                    Self::default()
+                }
             }
         } else {
             Self::default()
@@ -246,7 +255,71 @@ impl ChampoConfig {
         }
         if let Ok(v) = env::var("CHAMPO_KOKORO_SPEED") {
             if let Ok(parsed) = v.trim().parse::<f64>() {
-                self.kokoro_speed = parsed;
+                if parsed.is_finite() {
+                    self.kokoro_speed = parsed;
+                }
+            }
+        }
+        if let Ok(v) = env::var("CHAMPO_CONTEXT_TRANSFER_POLICY") {
+            match v.trim().to_lowercase().as_str() {
+                "ask" => self.context_transfer_policy = ContextTransferPolicy::Ask,
+                "carry_over" => self.context_transfer_policy = ContextTransferPolicy::CarryOver,
+                "isolated" => self.context_transfer_policy = ContextTransferPolicy::Isolated,
+                _ => {}
+            }
+        }
+        if let Ok(v) = env::var("CHAMPO_CONTEXT_MAX_TOKENS") {
+            if let Ok(n) = v.trim().parse::<usize>() {
+                self.context_max_tokens = n;
+            }
+        }
+        if let Ok(v) = env::var("CHAMPO_CONTEXT_RECENT_MESSAGES") {
+            if let Ok(n) = v.trim().parse::<usize>() {
+                self.context_recent_messages = n;
+            }
+        }
+        if let Ok(v) = env::var("CHAMPO_CONTEXT_TOOL_OUTPUT_MAX_CHARS") {
+            if let Ok(n) = v.trim().parse::<usize>() {
+                self.context_tool_output_max_chars = n;
+            }
+        }
+        if let Ok(v) = env::var("CHAMPO_CONFIRM_TIMEOUT_SEC") {
+            if let Ok(n) = v.trim().parse::<f64>() {
+                if n.is_finite() {
+                    self.confirm_timeout_sec = n;
+                }
+            }
+        }
+        if let Ok(v) = env::var("CHAMPO_MAX_TOOL_ROUNDS") {
+            if let Ok(n) = v.trim().parse::<usize>() {
+                self.max_tool_rounds = n;
+            }
+        }
+        if let Ok(v) = env::var("CHAMPO_AUDIO_INPUT_TARGET") {
+            if !v.trim().is_empty() {
+                self.audio_input_target = v.trim().to_string();
+            }
+        }
+        if let Ok(v) = env::var("CHAMPO_DUCK_FACTOR") {
+            if let Ok(n) = v.trim().parse::<f64>() {
+                if n.is_finite() {
+                    self.duck_factor = n;
+                }
+            }
+        }
+        if let Ok(v) = env::var("CHAMPO_PIPER_MODEL_PATH") {
+            if !v.trim().is_empty() {
+                self.piper_model_path = Some(PathBuf::from(v.trim()));
+            }
+        }
+        if let Ok(v) = env::var("CHAMPO_WHISPER_MODEL_PATH") {
+            if !v.trim().is_empty() {
+                self.whisper_model_path = Some(PathBuf::from(v.trim()));
+            }
+        }
+        if let Ok(v) = env::var("CHAMPO_WHISPER_BINARY") {
+            if !v.trim().is_empty() {
+                self.whisper_binary = v.trim().to_string();
             }
         }
     }

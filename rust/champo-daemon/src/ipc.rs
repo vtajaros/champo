@@ -26,6 +26,7 @@ const CLIENT_QUEUE_CAPACITY: usize = 256;
 
 struct ClientEntry {
     tx: mpsc::Sender<Arc<Vec<u8>>>,
+    close_tx: tokio::sync::watch::Sender<bool>,
     role: Option<String>,
     subscriptions: Option<HashSet<String>>,
 }
@@ -34,6 +35,7 @@ struct ClientEntry {
 pub struct IpcHub {
     pub orchestrator: Arc<Orchestrator>,
     clients: RwLock<HashMap<String, ClientEntry>>,
+    started_at: std::time::Instant,
     last_activity_ms: AtomicU64,
 }
 
@@ -42,7 +44,8 @@ impl IpcHub {
         let hub = Arc::new(Self {
             orchestrator: Arc::clone(&orchestrator),
             clients: RwLock::new(HashMap::new()),
-            last_activity_ms: AtomicU64::new(now_ms().max(0) as u64),
+            started_at: std::time::Instant::now(),
+            last_activity_ms: AtomicU64::new(0),
         });
         orchestrator
             .set_broadcaster(Arc::clone(&hub) as Arc<dyn EventBroadcaster>)
@@ -51,13 +54,13 @@ impl IpcHub {
     }
 
     pub fn touch_activity(&self) {
-        self.last_activity_ms
-            .store(now_ms().max(0) as u64, Ordering::Relaxed);
+        let elapsed = self.started_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        self.last_activity_ms.store(elapsed, Ordering::Relaxed);
     }
 
     pub fn idle_seconds(&self) -> f64 {
         let last = self.last_activity_ms.load(Ordering::Relaxed);
-        let now = now_ms().max(0) as u64;
+        let now = self.started_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
         now.saturating_sub(last) as f64 / 1000.0
     }
 
@@ -75,7 +78,9 @@ impl IpcHub {
             }
         };
         if dropped {
-            self.clients.write().await.remove(client_id);
+            if let Some(entry) = self.clients.write().await.remove(client_id) {
+                let _ = entry.close_tx.send(true);
+            }
         }
     }
 
@@ -105,7 +110,9 @@ impl IpcHub {
         if !to_drop.is_empty() {
             let mut clients = self.clients.write().await;
             for cid in to_drop {
-                clients.remove(&cid);
+                if let Some(entry) = clients.remove(&cid) {
+                    let _ = entry.close_tx.send(true);
+                }
             }
         }
     }
@@ -576,7 +583,7 @@ impl EventBroadcaster for IpcHub {
 }
 
 /// Adopt systemd socket-activated FD 3 if `LISTEN_PID` and `LISTEN_FDS` match this process.
-fn adopt_systemd_socket() -> Option<StdUnixListener> {
+pub fn adopt_systemd_socket() -> Option<StdUnixListener> {
     let listen_pid = env::var("LISTEN_PID").ok()?;
     let listen_fds = env::var("LISTEN_FDS").ok()?;
     let pid: u32 = listen_pid.parse().ok()?;
@@ -630,7 +637,14 @@ pub struct BoundSocket {
 
 impl BoundSocket {
     pub fn bind(socket_path: &Path) -> Result<Self, String> {
-        if let Some(std_listener) = adopt_systemd_socket() {
+        Self::bind_with_adopted(socket_path, adopt_systemd_socket())
+    }
+
+    pub fn bind_with_adopted(
+        socket_path: &Path,
+        adopted: Option<StdUnixListener>,
+    ) -> Result<Self, String> {
+        if let Some(std_listener) = adopted {
             let listener = UnixListener::from_std(std_listener)
                 .map_err(|e| format!("failed to adopt systemd socket: {e}"))?;
             return Ok(Self {
@@ -641,8 +655,12 @@ impl BoundSocket {
         }
 
         if let Some(parent) = socket_path.parent() {
+            let existed = parent.exists();
             fs::create_dir_all(parent)
                 .map_err(|e| format!("failed to create socket dir {}: {e}", parent.display()))?;
+            if !existed {
+                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+            }
         }
         cleanup_stale_socket(socket_path)?;
         let listener = UnixListener::bind(socket_path)
@@ -701,11 +719,13 @@ async fn handle_client(stream: UnixStream, hub: Arc<IpcHub>) {
     let client_id = format!("cli_{}", &Uuid::new_v4().simple().to_string()[..8]);
     let (read_half, mut write_half) = stream.into_split();
     let (tx, mut rx) = mpsc::channel::<Arc<Vec<u8>>>(CLIENT_QUEUE_CAPACITY);
+    let (close_tx, mut close_rx) = tokio::sync::watch::channel(false);
 
     hub.clients.write().await.insert(
         client_id.clone(),
         ClientEntry {
             tx,
+            close_tx,
             role: None,
             subscriptions: None,
         },
@@ -720,7 +740,9 @@ async fn handle_client(stream: UnixStream, hub: Arc<IpcHub>) {
                 break;
             }
         }
-        writer_hub.clients.write().await.remove(&writer_cid);
+        if let Some(entry) = writer_hub.clients.write().await.remove(&writer_cid) {
+            let _ = entry.close_tx.send(true);
+        }
     });
 
     match hub.orchestrator.build_snapshot(50).await {
@@ -732,8 +754,23 @@ async fn handle_client(stream: UnixStream, hub: Arc<IpcHub>) {
     let mut raw_buf: Vec<u8> = Vec::with_capacity(4096);
 
     loop {
-        raw_buf.clear();
-        let n = match read_line_bounded(&mut reader, &mut raw_buf, MAX_NDJSON_LINE_BYTES).await {
+        if raw_buf.capacity() > 64 * 1024 {
+            raw_buf.clear();
+            raw_buf.shrink_to(4096);
+        } else {
+            raw_buf.clear();
+        }
+        let read_res = tokio::select! {
+            _ = close_rx.changed() => {
+                if *close_rx.borrow() {
+                    debug!(client_id, "Closing slow/dropped IPC client");
+                    break;
+                }
+                continue;
+            }
+            res = read_line_bounded(&mut reader, &mut raw_buf, MAX_NDJSON_LINE_BYTES) => res,
+        };
+        let n = match read_res {
             Ok(Some(n)) => n,
             Ok(None) => {
                 let resp = make_response(

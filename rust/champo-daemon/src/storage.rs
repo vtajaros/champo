@@ -227,19 +227,24 @@ impl SqliteMemoryStore {
     pub fn open(db_path: impl AsRef<Path>) -> Result<Self, ChampoError> {
         let db_path = db_path.as_ref().to_path_buf();
         if let Some(parent) = db_path.parent() {
+            let existed = parent.exists();
             fs::create_dir_all(parent).map_err(|e| {
                 ChampoError::unknown(format!(
                     "Failed to create db directory {}: {e}",
                     parent.display()
                 ))
             })?;
+            if !existed {
+                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+            }
         }
 
         let conn = Connection::open(&db_path).map_err(db_err)?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA foreign_keys=ON;
-             PRAGMA synchronous=NORMAL;",
+             PRAGMA synchronous=NORMAL;
+             PRAGMA busy_timeout=5000;",
         )
         .map_err(db_err)?;
 

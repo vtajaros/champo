@@ -167,6 +167,7 @@ impl OpenAiCompatProvider {
     ) -> Self {
         let client = Client::builder()
             .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(120))
             .build()
             .expect("failed to build reqwest client");
         Self {
@@ -275,8 +276,10 @@ impl OpenAiCompatProvider {
                     entry.insert("role".to_string(), json!("assistant"));
                     if !msg.content.is_empty() || msg.tool_calls.is_empty() {
                         entry.insert("content".to_string(), json!(msg.content));
-                    } else {
+                    } else if self.kind == OpenAiCompatKind::Groq {
                         entry.insert("content".to_string(), Value::Null);
+                    } else {
+                        entry.insert("content".to_string(), json!(""));
                     }
                     if !msg.tool_calls.is_empty() {
                         let calls: Vec<Value> = msg
@@ -343,6 +346,8 @@ impl OpenAiCompatProvider {
                     self.make_err(ErrorCode::ToolSchema, &detail, true, Some(status))
                 } else if lower.contains("tool schema") || lower.contains("function schema") {
                     self.make_err(ErrorCode::ToolSchema, &detail, false, Some(status))
+                } else if lower.contains("degraded") && lower.contains("cannot be invoked") {
+                    self.make_err(ErrorCode::Network, &detail, true, Some(status))
                 } else {
                     self.make_err(ErrorCode::BadRequest, &detail, false, Some(status))
                 }
@@ -437,7 +442,7 @@ impl AiProvider for OpenAiCompatProvider {
             Value::Array(self.serialize_messages(messages, system_prompt)),
         );
         body.insert("stream".to_string(), json!(true));
-        if self.kind != OpenAiCompatKind::Cloudflare {
+        if self.kind == OpenAiCompatKind::Groq {
             body.insert(
                 "stream_options".to_string(),
                 json!({"include_usage": true}),
@@ -526,10 +531,137 @@ impl AiProvider for OpenAiCompatProvider {
         let mut usage = Usage::default();
         let mut raw_finish: Option<String> = None;
 
-        let mut sse_buf = String::new();
+        let mut sse_bytes: Vec<u8> = Vec::new();
         let mut stream = resp.bytes_stream();
+        let first_content_deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+        let mut got_first_content = false;
 
-        while let Some(chunk_res) = stream.next().await {
+        enum LineAction {
+            Continue,
+            Done,
+        }
+
+        let process_line = |raw_line: &[u8],
+                            usage: &mut Usage,
+                            pending_calls: &mut BTreeMap<usize, PendingToolCall>,
+                            raw_finish: &mut Option<String>,
+                            got_first_content: &mut bool|
+         -> Result<(LineAction, Option<String>), ChampoError> {
+            let line = String::from_utf8_lossy(raw_line);
+            let line = line.trim();
+            if line.is_empty() || line.starts_with(':') {
+                return Ok((LineAction::Continue, None));
+            }
+            let Some(data) = line.strip_prefix("data:") else {
+                return Ok((LineAction::Continue, None));
+            };
+            let data = data.trim();
+            if data == "[DONE]" {
+                return Ok((LineAction::Done, None));
+            }
+            let Ok(val) = serde_json::from_str::<Value>(data) else {
+                return Ok((LineAction::Continue, None));
+            };
+
+            if let Some(err_obj) = val.get("error").filter(|v| !v.is_null()) {
+                let status = err_obj
+                    .get("code")
+                    .and_then(Value::as_u64)
+                    .and_then(|c| u16::try_from(c).ok())
+                    .unwrap_or(502);
+                return Err(self.normalize_http_error(status, data));
+            }
+
+            // Usage block (either top-level or Groq x_groq.usage)
+            if let Some(u) = val
+                .get("usage")
+                .or_else(|| val.pointer("/x_groq/usage"))
+                .and_then(Value::as_object)
+            {
+                if let Some(pt) = u.get("prompt_tokens").and_then(Value::as_u64) {
+                    usage.prompt_tokens = pt;
+                }
+                if let Some(ct) = u.get("completion_tokens").and_then(Value::as_u64) {
+                    usage.completion_tokens = ct;
+                }
+            }
+
+            let Some(choice) = val
+                .get("choices")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+            else {
+                return Ok((LineAction::Continue, None));
+            };
+
+            let mut text_to_emit: Option<String> = None;
+            if let Some(delta) = choice.get("delta").and_then(Value::as_object) {
+                match delta.get("content") {
+                    Some(Value::String(s)) if !s.is_empty() => {
+                        *got_first_content = true;
+                        text_to_emit = Some(s.clone());
+                    }
+                    Some(Value::Number(n)) => {
+                        *got_first_content = true;
+                        text_to_emit = Some(n.to_string());
+                    }
+                    _ => {}
+                }
+                if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
+                    if !tcs.is_empty() {
+                        *got_first_content = true;
+                    }
+                    for (pos, tc_val) in tcs.iter().enumerate() {
+                        let idx = tc_val
+                            .get("index")
+                            .and_then(Value::as_u64)
+                            .map(|i| i as usize)
+                            .unwrap_or(pos);
+                        let entry = pending_calls.entry(idx).or_default();
+                        if let Some(id) = tc_val.get("id").and_then(Value::as_str) {
+                            if !id.is_empty() {
+                                entry.id = id.to_string();
+                            }
+                        }
+                        if let Some(func) = tc_val.get("function").and_then(Value::as_object) {
+                            if let Some(name) = func.get("name").and_then(Value::as_str) {
+                                entry.name.push_str(name);
+                            }
+                            if let Some(args) = func.get("arguments").and_then(Value::as_str) {
+                                entry.arguments.push_str(args);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(fr) = choice.get("finish_reason").and_then(Value::as_str) {
+                if !fr.is_empty() {
+                    *raw_finish = Some(fr.to_string());
+                }
+            }
+            Ok((LineAction::Continue, text_to_emit))
+        };
+
+        'stream: loop {
+            let next_chunk = if !got_first_content {
+                match tokio::time::timeout_at(first_content_deadline, stream.next()).await {
+                    Ok(item) => item,
+                    Err(_) => {
+                        return Err(self.make_err(
+                            ErrorCode::Timeout,
+                            &format!("{} timed out waiting for first content token.", self.label),
+                            true,
+                            None,
+                        ));
+                    }
+                }
+            } else {
+                stream.next().await
+            };
+            let Some(chunk_res) = next_chunk else {
+                break;
+            };
             let bytes = chunk_res.map_err(|err| {
                 self.make_err(
                     ErrorCode::Network,
@@ -538,85 +670,39 @@ impl AiProvider for OpenAiCompatProvider {
                     None,
                 )
             })?;
-            sse_buf.push_str(&String::from_utf8_lossy(&bytes));
+            sse_bytes.extend_from_slice(&bytes);
 
-            while let Some(nl_pos) = sse_buf.find('\n') {
-                let line = sse_buf[..nl_pos].trim().to_string();
-                sse_buf.drain(..=nl_pos);
-
-                if line.is_empty() || line.starts_with(':') {
-                    continue;
-                }
-                let Some(data) = line.strip_prefix("data:") else {
-                    continue;
-                };
-                let data = data.trim();
-                if data == "[DONE]" {
-                    break;
-                }
-                let Ok(val) = serde_json::from_str::<Value>(data) else {
-                    continue;
-                };
-
-                // Usage block (either top-level or Groq x_groq.usage)
-                if let Some(u) = val
-                    .get("usage")
-                    .or_else(|| val.pointer("/x_groq/usage"))
-                    .and_then(Value::as_object)
-                {
-                    if let Some(pt) = u.get("prompt_tokens").and_then(Value::as_u64) {
-                        usage.prompt_tokens = pt;
-                    }
-                    if let Some(ct) = u.get("completion_tokens").and_then(Value::as_u64) {
-                        usage.completion_tokens = ct;
+            while let Some(nl_pos) = sse_bytes.iter().position(|&b| b == b'\n') {
+                let raw_line: Vec<u8> = sse_bytes.drain(..=nl_pos).collect();
+                let (action, maybe_text) = process_line(
+                    &raw_line,
+                    &mut usage,
+                    &mut pending_calls,
+                    &mut raw_finish,
+                    &mut got_first_content,
+                )?;
+                if let Some(text) = maybe_text {
+                    if tx.send(StreamEvent::TextDelta(text)).await.is_err() {
+                        return Ok(());
                     }
                 }
-
-                let Some(choice) = val
-                    .get("choices")
-                    .and_then(Value::as_array)
-                    .and_then(|arr| arr.first())
-                else {
-                    continue;
-                };
-
-                if let Some(delta) = choice.get("delta").and_then(Value::as_object) {
-                    if let Some(content) = delta.get("content").and_then(Value::as_str) {
-                        if !content.is_empty()
-                            && tx.send(StreamEvent::TextDelta(content.to_string())).await.is_err()
-                        {
-                            return Ok(());
-                        }
-                    }
-                    if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
-                        for (pos, tc_val) in tcs.iter().enumerate() {
-                            let idx = tc_val
-                                .get("index")
-                                .and_then(Value::as_u64)
-                                .map(|i| i as usize)
-                                .unwrap_or(pos);
-                            let entry = pending_calls.entry(idx).or_default();
-                            if let Some(id) = tc_val.get("id").and_then(Value::as_str) {
-                                if !id.is_empty() {
-                                    entry.id = id.to_string();
-                                }
-                            }
-                            if let Some(func) = tc_val.get("function").and_then(Value::as_object) {
-                                if let Some(name) = func.get("name").and_then(Value::as_str) {
-                                    entry.name.push_str(name);
-                                }
-                                if let Some(args) = func.get("arguments").and_then(Value::as_str) {
-                                    entry.arguments.push_str(args);
-                                }
-                            }
-                        }
-                    }
+                match action {
+                    LineAction::Continue => {}
+                    LineAction::Done => break 'stream,
                 }
-
-                if let Some(fr) = choice.get("finish_reason").and_then(Value::as_str) {
-                    if !fr.is_empty() {
-                        raw_finish = Some(fr.to_string());
-                    }
+            }
+        }
+        if !sse_bytes.is_empty() {
+            let (_action, maybe_text) = process_line(
+                &sse_bytes,
+                &mut usage,
+                &mut pending_calls,
+                &mut raw_finish,
+                &mut got_first_content,
+            )?;
+            if let Some(text) = maybe_text {
+                if tx.send(StreamEvent::TextDelta(text)).await.is_err() {
+                    return Ok(());
                 }
             }
         }

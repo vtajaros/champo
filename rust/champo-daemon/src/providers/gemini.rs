@@ -11,7 +11,6 @@ use futures_util::StreamExt;
 use reqwest::Client;
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
-use std::fs;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -200,6 +199,7 @@ impl GeminiProvider {
         ];
         let client = Client::builder()
             .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(120))
             .build()
             .expect("failed to build reqwest client");
         Self {
@@ -227,7 +227,8 @@ impl GeminiProvider {
         }
     }
 
-    fn build_contents(&self, messages: &[Message], system_prompt: &str) -> (Vec<Value>, Option<String>) {
+    async fn build_contents(&self, messages: &[Message], system_prompt: &str) -> (Vec<Value>, Option<String>) {
+        const MAX_IMAGE_BYTES: u64 = 15 * 1024 * 1024;
         let mut system_parts: Vec<String> = Vec::new();
         if !system_prompt.is_empty() {
             system_parts.push(system_prompt.to_string());
@@ -283,30 +284,59 @@ impl GeminiProvider {
                             .get("mime_type")
                             .and_then(Value::as_str)
                             .unwrap_or("image/png");
-                        if let Ok(bytes) = fs::read(path) {
-                            parts.push(json!({
-                                "inlineData": {
-                                    "mimeType": mime,
-                                    "data": BASE64_STANDARD.encode(&bytes),
+                        if let Ok(meta) = tokio::fs::metadata(path).await {
+                            if meta.is_file() && meta.len() <= MAX_IMAGE_BYTES {
+                                if let Ok(bytes) = tokio::fs::read(path).await {
+                                    parts.push(json!({
+                                        "inlineData": {
+                                            "mimeType": mime,
+                                            "data": BASE64_STANDARD.encode(&bytes),
+                                        }
+                                    }));
                                 }
-                            }));
+                            }
                         }
                     }
-                    if !parts.is_empty() {
-                        contents.push(json!({"role": "user", "parts": parts}));
+                    if parts.is_empty() {
+                        parts.push(json!({"text": msg.content}));
                     }
+                    contents.push(json!({"role": "user", "parts": parts}));
                 }
                 Role::Assistant => {
                     flush_tools(&mut pending_tool_parts, &mut contents);
                     let mut parts: Vec<Value> = Vec::new();
-                    if !msg.content.is_empty() {
-                        parts.push(json!({"text": msg.content}));
+                    let mut msg_sigs: Vec<String> = Vec::new();
+                    if let Some(g) = msg.provider_metadata.get("gemini") {
+                        if let Some(arr) = g.get("thought_signatures").and_then(Value::as_array) {
+                            for v in arr {
+                                if let Some(s) = v.as_str().filter(|s| !s.is_empty()) {
+                                    msg_sigs.push(s.to_string());
+                                }
+                            }
+                        }
+                        if msg_sigs.is_empty() {
+                            if let Some(s) = g
+                                .get("thought_signature")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                            {
+                                msg_sigs.push(s.to_string());
+                            }
+                        }
                     }
-                    let msg_sig = msg
-                        .provider_metadata
-                        .get("gemini")
-                        .and_then(|g| g.get("thought_signature"))
-                        .and_then(Value::as_str);
+
+                    let mut sig_idx = 0;
+                    if !msg.content.is_empty() {
+                        let mut p = json!({"text": msg.content});
+                        if let Some(sig) = msg_sigs.get(sig_idx) {
+                            p["thoughtSignature"] = json!(sig);
+                            sig_idx += 1;
+                        }
+                        parts.push(p);
+                    }
+                    for sig in msg_sigs.iter().skip(sig_idx) {
+                        parts.push(json!({"thoughtSignature": sig}));
+                    }
 
                     for (idx, tc) in msg.tool_calls.iter().enumerate() {
                         let tc_sig = tc
@@ -314,7 +344,13 @@ impl GeminiProvider {
                             .get("gemini")
                             .and_then(|g| g.get("thought_signature"))
                             .and_then(Value::as_str)
-                            .or(if idx == 0 { msg_sig } else { None });
+                            .or_else(|| {
+                                if idx == 0 && msg.content.is_empty() {
+                                    msg_sigs.first().map(String::as_str)
+                                } else {
+                                    None
+                                }
+                            });
                         let sig = tc_sig.unwrap_or(SKIP_THOUGHT_SIGNATURE_B64);
                         parts.push(json!({
                             "functionCall": {
@@ -339,6 +375,135 @@ impl GeminiProvider {
             Some(system_parts.join("\n\n"))
         };
         (contents, sys_instruction)
+    }
+
+    async fn process_sse_line(
+        &self,
+        raw_line: &[u8],
+        tx: &mpsc::Sender<StreamEvent>,
+        usage: &mut Usage,
+        had_tool_calls: &mut bool,
+        last_finish_reason: &mut FinishReason,
+        non_tool_sigs: &mut Vec<String>,
+    ) -> Result<bool, ChampoError> {
+        let line = String::from_utf8_lossy(raw_line);
+        let line = line.trim();
+        if line.is_empty() || line.starts_with(':') {
+            return Ok(true);
+        }
+        let Some(data) = line.strip_prefix("data:") else {
+            return Ok(true);
+        };
+        let data = data.trim();
+        if data.is_empty() || data == "[DONE]" {
+            return Ok(true);
+        }
+        let Ok(val) = serde_json::from_str::<Value>(data) else {
+            return Ok(true);
+        };
+
+        if let Some(err_obj) = val.get("error").filter(|v| !v.is_null()) {
+            let status = err_obj
+                .get("code")
+                .and_then(Value::as_u64)
+                .and_then(|c| u16::try_from(c).ok())
+                .unwrap_or(502);
+            return Err(self.normalize_http_error(status, data));
+        }
+
+        if let Some(um) = val.get("usageMetadata").and_then(Value::as_object) {
+            if let Some(pt) = um.get("promptTokenCount").and_then(Value::as_u64) {
+                usage.prompt_tokens = pt;
+            }
+            if let Some(ct) = um.get("candidatesTokenCount").and_then(Value::as_u64) {
+                usage.completion_tokens = ct;
+            }
+        }
+
+        let Some(cand) = val
+            .get("candidates")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+        else {
+            return Ok(true);
+        };
+
+        if let Some(parts) = cand.pointer("/content/parts").and_then(Value::as_array) {
+            for part in parts {
+                let is_thought = part
+                    .get("thought")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let part_sig = part
+                    .get("thoughtSignature")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+
+                if let Some(fc) = part.get("functionCall").and_then(Value::as_object) {
+                    *had_tool_calls = true;
+                    let name = fc
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let call_id = fc
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| {
+                            format!("gemini_call_{}", &Uuid::new_v4().simple().to_string()[..12])
+                        });
+                    let args = fc
+                        .get("args")
+                        .and_then(Value::as_object)
+                        .cloned()
+                        .unwrap_or_default();
+                    let mut meta = Map::new();
+                    if let Some(sig) = part_sig {
+                        meta.insert(
+                            "gemini".to_string(),
+                            json!({"thought_signature": sig}),
+                        );
+                    }
+                    if tx
+                        .send(StreamEvent::ToolCall(ToolCall {
+                            id: call_id,
+                            name,
+                            arguments: args,
+                            provider_metadata: meta,
+                        }))
+                        .await
+                        .is_err()
+                    {
+                        return Ok(false);
+                    }
+                } else {
+                    if let Some(sig) = part_sig {
+                        if !non_tool_sigs.contains(&sig) {
+                            non_tool_sigs.push(sig);
+                        }
+                    }
+                    if !is_thought {
+                        if let Some(text) = part.get("text").and_then(Value::as_str) {
+                            if !text.is_empty()
+                                && tx.send(StreamEvent::TextDelta(text.to_string())).await.is_err()
+                            {
+                                return Ok(false);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(fr) = cand.get("finishReason").and_then(Value::as_str) {
+            if fr == "MAX_TOKENS" {
+                *last_finish_reason = FinishReason::Length;
+            }
+        }
+        Ok(true)
     }
 
     fn normalize_http_error(&self, status: u16, body: &str) -> ChampoError {
@@ -415,7 +580,7 @@ impl AiProvider for GeminiProvider {
             )
         })?;
 
-        let (contents, sys_instruction) = self.build_contents(messages, system_prompt);
+        let (contents, sys_instruction) = self.build_contents(messages, system_prompt).await;
         let mut body = Map::new();
         body.insert("contents".to_string(), Value::Array(contents));
 
@@ -502,12 +667,12 @@ impl AiProvider for GeminiProvider {
         let mut usage = Usage::default();
         let mut had_tool_calls = false;
         let mut last_finish_reason = FinishReason::Stop;
-        let mut last_sig: Option<String> = None;
+        let mut non_tool_sigs: Vec<String> = Vec::new();
 
-        let mut sse_buf = String::new();
+        let mut sse_bytes: Vec<u8> = Vec::new();
         let mut stream = resp.bytes_stream();
 
-        while let Some(chunk_res) = stream.next().await {
+        'stream: while let Some(chunk_res) = stream.next().await {
             let bytes = chunk_res.map_err(|err| {
                 self.make_err(
                     ErrorCode::Network,
@@ -516,115 +681,45 @@ impl AiProvider for GeminiProvider {
                     None,
                 )
             })?;
-            sse_buf.push_str(&String::from_utf8_lossy(&bytes));
+            sse_bytes.extend_from_slice(&bytes);
 
-            while let Some(nl_pos) = sse_buf.find('\n') {
-                let line = sse_buf[..nl_pos].trim().to_string();
-                sse_buf.drain(..=nl_pos);
-
-                if line.is_empty() || line.starts_with(':') {
-                    continue;
-                }
-                let Some(data) = line.strip_prefix("data:") else {
-                    continue;
-                };
-                let data = data.trim();
-                if data.is_empty() || data == "[DONE]" {
-                    continue;
-                }
-                let Ok(val) = serde_json::from_str::<Value>(data) else {
-                    continue;
-                };
-
-                if let Some(um) = val.get("usageMetadata").and_then(Value::as_object) {
-                    if let Some(pt) = um.get("promptTokenCount").and_then(Value::as_u64) {
-                        usage.prompt_tokens = pt;
-                    }
-                    if let Some(ct) = um.get("candidatesTokenCount").and_then(Value::as_u64) {
-                        usage.completion_tokens = ct;
-                    }
-                }
-
-                let Some(cand) = val
-                    .get("candidates")
-                    .and_then(Value::as_array)
-                    .and_then(|a| a.first())
-                else {
-                    continue;
-                };
-
-                if let Some(parts) = cand.pointer("/content/parts").and_then(Value::as_array) {
-                    for part in parts {
-                        let is_thought = part
-                            .get("thought")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false);
-                        let part_sig = part
-                            .get("thoughtSignature")
-                            .and_then(Value::as_str)
-                            .map(ToString::to_string);
-                        if let Some(ref s) = part_sig {
-                            last_sig = Some(s.clone());
-                        }
-
-                        if let Some(fc) = part.get("functionCall").and_then(Value::as_object) {
-                            had_tool_calls = true;
-                            let name = fc
-                                .get("name")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_string();
-                            let call_id = fc
-                                .get("id")
-                                .and_then(Value::as_str)
-                                .filter(|s| !s.is_empty())
-                                .map(ToString::to_string)
-                                .unwrap_or_else(|| {
-                                    format!("gemini_call_{}", &Uuid::new_v4().simple().to_string()[..12])
-                                });
-                            let args = fc
-                                .get("args")
-                                .and_then(Value::as_object)
-                                .cloned()
-                                .unwrap_or_default();
-                            let mut meta = Map::new();
-                            if let Some(sig) = part_sig.as_deref().or(last_sig.as_deref()) {
-                                meta.insert(
-                                    "gemini".to_string(),
-                                    json!({"thought_signature": sig}),
-                                );
-                            }
-                            let _ = tx
-                                .send(StreamEvent::ToolCall(ToolCall {
-                                    id: call_id,
-                                    name,
-                                    arguments: args,
-                                    provider_metadata: meta,
-                                }))
-                                .await;
-                        } else if !is_thought {
-                            if let Some(text) = part.get("text").and_then(Value::as_str) {
-                                if !text.is_empty()
-                                    && tx.send(StreamEvent::TextDelta(text.to_string())).await.is_err()
-                                {
-                                    return Ok(());
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if let Some(fr) = cand.get("finishReason").and_then(Value::as_str) {
-                    if fr == "MAX_TOKENS" {
-                        last_finish_reason = FinishReason::Length;
-                    }
+            while let Some(nl_pos) = sse_bytes.iter().position(|&b| b == b'\n') {
+                let raw_line: Vec<u8> = sse_bytes.drain(..=nl_pos).collect();
+                if !self
+                    .process_sse_line(
+                        &raw_line,
+                        &tx,
+                        &mut usage,
+                        &mut had_tool_calls,
+                        &mut last_finish_reason,
+                        &mut non_tool_sigs,
+                    )
+                    .await?
+                {
+                    break 'stream;
                 }
             }
         }
+        if !sse_bytes.is_empty() {
+            let _ = self
+                .process_sse_line(
+                    &sse_bytes,
+                    &tx,
+                    &mut usage,
+                    &mut had_tool_calls,
+                    &mut last_finish_reason,
+                    &mut non_tool_sigs,
+                )
+                .await?;
+        }
 
         let mut provider_metadata = Map::new();
-        if let Some(sig) = last_sig {
-            provider_metadata.insert("gemini".to_string(), json!({"thought_signature": sig}));
+        if !non_tool_sigs.is_empty() {
+            let mut gm = json!({"thought_signatures": non_tool_sigs});
+            if let Some(last) = non_tool_sigs.last() {
+                gm["thought_signature"] = json!(last);
+            }
+            provider_metadata.insert("gemini".to_string(), gm);
         }
         let finish_reason = if had_tool_calls {
             FinishReason::ToolCalls
