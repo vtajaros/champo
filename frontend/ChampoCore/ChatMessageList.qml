@@ -35,13 +35,22 @@ Item {
 
     property bool autoFollow: true
 
+    Timer {
+        id: scrollBottomTimer
+        interval: 16
+        repeat: false
+        onTriggered: {
+            if (!root.autoFollow) return;
+            var maxY = Math.max(0, msgList.contentHeight - msgList.height);
+            if (Math.abs(msgList.contentY - maxY) > 1) {
+                msgList.contentY = maxY;
+            }
+        }
+    }
+
     function scrollToBottom() {
         root.autoFollow = true;
-        Qt.callLater(function() {
-            if (msgList.contentHeight > msgList.height) {
-                msgList.positionViewAtEnd();
-            }
-        });
+        scrollBottomTimer.restart();
     }
 
     function copyTextToClipboard(text) {
@@ -164,57 +173,71 @@ Item {
         }
     }
 
-    ListView {
+    Flickable {
         id: msgList
         anchors.fill: parent
         visible: !emptyState.visible
         clip: true
-        spacing: 16
         topMargin: 8
         bottomMargin: 18
-        cacheBuffer: 400
+        flickableDirection: Flickable.VerticalFlick
         boundsBehavior: Flickable.StopAtBounds
-        model: root.displayMessages
+        contentWidth: width
+        contentHeight: transcriptCol.implicitHeight
 
         readonly property real columnWidth: root.centeredLayout ? Math.min(width, 840) : width
 
         onContentHeightChanged: {
             if (root.autoFollow && contentHeight > height) {
-                positionViewAtEnd();
+                scrollBottomTimer.restart();
             }
         }
         onHeightChanged: {
             if (root.autoFollow && contentHeight > height) {
-                positionViewAtEnd();
+                scrollBottomTimer.restart();
             }
         }
         onMovementEnded: {
-            root.autoFollow = (originY + contentHeight - height - contentY) < 48;
+            root.autoFollow = (contentHeight - height - contentY) < 48;
+        }
+        onDraggingChanged: {
+            if (dragging) {
+                root.autoFollow = (contentHeight - height - contentY) < 48;
+            }
         }
 
-        delegate: Item {
-            id: msgDelegate
-            required property var modelData
-            readonly property bool isUser: modelData.role === "user"
-            readonly property bool isError: Boolean(modelData.isError)
-            readonly property string rawContent: String(modelData.content || "")
-            readonly property var msgAttachments: Array.isArray(modelData.attachments) ? modelData.attachments : []
-            readonly property bool hasAttachments: isUser && msgAttachments.length > 0
-            readonly property bool hasRich: !isUser && MarkdownBlocks.hasRichBlocks(rawContent)
-            readonly property var parsedBlocks: hasRich ? MarkdownBlocks.parseBlocks(rawContent) : []
-            readonly property int avatarSize: 24
-            readonly property int avatarGap: 10
+        Column {
+            id: transcriptCol
+            width: msgList.width
+            spacing: 16
 
-            property bool copiedFeedback: false
+            Repeater {
+                model: root.displayMessages
 
-            Timer {
-                id: copyResetTimer
-                interval: 1600
-                onTriggered: msgDelegate.copiedFeedback = false
-            }
+                delegate: Item {
+                    id: msgDelegate
+                    required property var modelData
+                    readonly property bool isUser: modelData.role === "user"
+                    readonly property bool isError: Boolean(modelData.isError)
+                    readonly property string rawContent: String(modelData.content || "")
+                    readonly property var msgAttachments: Array.isArray(modelData.attachments) ? modelData.attachments : []
+                    readonly property bool hasAttachments: isUser && msgAttachments.length > 0
+                    readonly property bool hasRich: !isUser && MarkdownBlocks.hasRichBlocks(rawContent)
+                    readonly property var parsedBlocks: hasRich ? MarkdownBlocks.parseBlocks(rawContent) : []
+                    readonly property int avatarSize: 24
+                    readonly property int avatarGap: 10
 
-            width: ListView.view ? ListView.view.width : root.width
-            height: rowContainer.height
+                    property bool copiedFeedback: false
+
+                    Timer {
+                        id: copyResetTimer
+                        interval: 1600
+                        onTriggered: msgDelegate.copiedFeedback = false
+                    }
+
+                    width: transcriptCol.width
+                    implicitHeight: rowContainer.height
+                    height: implicitHeight
 
             Item {
                 id: rowContainer
@@ -700,20 +723,23 @@ Item {
                     }
                 }
             }
-        }
+                }
+            }
 
-        footer: Item {
-            width: msgList.width
-            height: footerCol.implicitHeight
+            Item {
+                width: transcriptCol.width
+                visible: footerCol.hasTools || footerCol.isStreaming
+                implicitHeight: visible ? footerCol.implicitHeight : 0
+                height: implicitHeight
 
-            Column {
-                id: footerCol
-                width: msgList.columnWidth
-                anchors.horizontalCenter: parent.horizontalCenter
-                readonly property bool hasTools: (client.activeTools || []).length > 0
-                readonly property bool isStreaming: client.streamingText.length > 0 || client.busy
-                topPadding: (hasTools || isStreaming) && root.displayMessages.length > 0 ? 12 : 0
-                spacing: 10
+                Column {
+                    id: footerCol
+                    width: msgList.columnWidth
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    readonly property bool hasTools: (client.activeTools || []).length > 0
+                    readonly property bool isStreaming: client.streamingText.length > 0 || client.busy
+                    topPadding: 0
+                    spacing: 10
 
                 // Active tool execution pills (expandable output + Open Folder)
                 Repeater {
@@ -955,126 +981,17 @@ Item {
                             anchors.top: parent.top
                             spacing: 10
 
-                            readonly property bool streamHasRich: MarkdownBlocks.hasRichBlocks(client.streamingText)
-                            readonly property var streamBlocks: streamHasRich ? MarkdownBlocks.parseBlocks(client.streamingText) : []
-
+                            // Single in-place Markdown Text during live streaming so fast bursts
+                            // never destroy/recreate Repeater Loaders 30x/sec (rich code/table cards
+                            // render cleanly once committed on chat.done).
                             Text {
-                                visible: !streamCol.streamHasRich
                                 width: parent.width
                                 wrapMode: Text.Wrap
                                 color: theme.fg
                                 font.family: theme.fontFamily
                                 font.pixelSize: theme.fontSize
                                 textFormat: Text.MarkdownText
-                                text: streamCol.streamHasRich ? "" : MathFormat.formatLatex(client.streamingText)
-                            }
-
-                            Repeater {
-                                model: streamCol.streamHasRich ? streamCol.streamBlocks : []
-
-                                delegate: Item {
-                                    required property var modelData
-                                    width: streamCol.width
-                                    implicitHeight: {
-                                        var t = modelData.type;
-                                        if (t === "code") return streamCodeLoader.implicitHeight;
-                                        if (t === "table") return streamTableLoader.implicitHeight;
-                                        if (t === "quote") return streamQuoteLoader.implicitHeight;
-                                        if (t === "hr") return 9;
-                                        return streamProseLoader.implicitHeight;
-                                    }
-                                    height: implicitHeight
-
-                                    Loader {
-                                        id: streamProseLoader
-                                        active: modelData.type === "prose"
-                                        width: parent.width
-                                        sourceComponent: Text {
-                                            width: parent ? parent.width : 0
-                                            wrapMode: Text.Wrap
-                                            color: theme.fg
-                                            font.family: theme.fontFamily
-                                            font.pixelSize: theme.fontSize
-                                            textFormat: Text.MarkdownText
-                                            text: MathFormat.formatLatex(String(modelData.content || ""))
-                                        }
-                                    }
-
-                                    Loader {
-                                        id: streamCodeLoader
-                                        active: modelData.type === "code"
-                                        width: parent.width
-                                        sourceComponent: CodeBlockCard {
-                                            width: parent ? parent.width : 0
-                                            code: String(modelData.code || "")
-                                            language: String(modelData.lang || "")
-                                            closed: Boolean(modelData.closed)
-                                            theme: root.theme
-                                        }
-                                    }
-
-                                    Loader {
-                                        id: streamTableLoader
-                                        active: modelData.type === "table"
-                                        width: parent.width
-                                        sourceComponent: MarkdownTableCard {
-                                            width: parent ? parent.width : 0
-                                            headers: modelData.headers || []
-                                            rows: modelData.rows || []
-                                            theme: root.theme
-                                        }
-                                    }
-
-                                    Loader {
-                                        id: streamQuoteLoader
-                                        active: modelData.type === "quote"
-                                        width: parent.width
-                                        sourceComponent: Rectangle {
-                                            width: parent ? parent.width : 0
-                                            implicitHeight: streamQuoteTxt.implicitHeight + 16
-                                            height: implicitHeight
-                                            radius: 8
-                                            color: theme.alpha(theme.surface, 0.78)
-                                            border.width: 1
-                                            border.color: theme.alpha(theme.border, 0.4)
-
-                                            Rectangle {
-                                                anchors.left: parent.left
-                                                anchors.top: parent.top
-                                                anchors.bottom: parent.bottom
-                                                anchors.margins: 1
-                                                width: 3
-                                                radius: 2
-                                                color: theme.accent
-                                            }
-
-                                            Text {
-                                                id: streamQuoteTxt
-                                                anchors.left: parent.left
-                                                anchors.right: parent.right
-                                                anchors.top: parent.top
-                                                anchors.leftMargin: 14
-                                                anchors.rightMargin: 12
-                                                anchors.topMargin: 8
-                                                wrapMode: Text.Wrap
-                                                textFormat: Text.MarkdownText
-                                                color: theme.fg
-                                                font.family: theme.fontFamily
-                                                font.pixelSize: Math.max(11, theme.fontSize - 1)
-                                                text: MathFormat.formatLatex(String(modelData.content || ""))
-                                            }
-                                        }
-                                    }
-
-                                    Rectangle {
-                                        visible: modelData.type === "hr"
-                                        anchors.left: parent.left
-                                        anchors.right: parent.right
-                                        anchors.verticalCenter: parent.verticalCenter
-                                        height: 1
-                                        color: theme.alpha(theme.border, 0.45)
-                                    }
-                                }
+                                text: MathFormat.formatLatex(client.streamingText)
                             }
 
                             Text {
@@ -1100,4 +1017,5 @@ Item {
             }
         }
     }
+}
 }

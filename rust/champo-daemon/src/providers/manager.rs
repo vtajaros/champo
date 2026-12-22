@@ -263,8 +263,10 @@ impl ProviderManager {
                 json!({
                     "label": base.label,
                     "requests_limit": req_limit,
+                    "requests_used": ctr.requests,
                     "requests_remaining": req_rem,
                     "tokens_limit": tok_limit,
+                    "tokens_used": ctr.prompt_tokens + ctr.completion_tokens,
                     "tokens_remaining": tok_rem,
                     "reset_at_ms": reset_at_ms,
                     "rate_limited": cooled_until.is_some(),
@@ -278,7 +280,7 @@ impl ProviderManager {
             "prompt_tokens": total.prompt_tokens,
             "completion_tokens": total.completion_tokens,
             "by_provider": by_provider_json,
-            "quota": quota_json,
+            "quotas": quota_json,
         })
     }
 

@@ -697,7 +697,7 @@ Item {
             if (!ok) {
                 // Resync from daemon on rejection (e.g. BUSY)
                 requestSnapshot();
-            } else if (data && data.turn_id) {
+            } else if (data && data.turn_id && root.state !== "IDLE") {
                 root.activeTurnId = String(data.turn_id);
             }
             if (callback) callback(ok, data, err, errCode);
