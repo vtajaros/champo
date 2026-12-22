@@ -12,11 +12,17 @@ mkdir -p "${QS_DIR}" "${SYSTEMD_USER_DIR}" "${CHAMPO_CFG_DIR}"
 ln -sfn "${REPO_DIR}/frontend/ChampoCore" "${QS_DIR}/ChampoCore"
 echo "Linked ${QS_DIR}/ChampoCore -> ${REPO_DIR}/frontend/ChampoCore"
 
-# 2. Install user systemd services with resolved local repo ExecStart paths
-rm -f "${SYSTEMD_USER_DIR}/champo.service" "${SYSTEMD_USER_DIR}/champo-ear.service"
-sed "s|ExecStart=.*|ExecStart=${REPO_DIR}/.venv/bin/champo-daemon|" \
+# 2. Install user systemd socket & native Rust services with resolved repo paths
+rm -f "${SYSTEMD_USER_DIR}/champo.service" "${SYSTEMD_USER_DIR}/champo.socket" "${SYSTEMD_USER_DIR}/champo-ear.service"
+
+if [ -f "${REPO_DIR}/systemd/champo.socket" ]; then
+    cp "${REPO_DIR}/systemd/champo.socket" "${SYSTEMD_USER_DIR}/champo.socket"
+    echo "Installed ${SYSTEMD_USER_DIR}/champo.socket"
+fi
+
+sed "s|ExecStart=.*|ExecStart=${REPO_DIR}/rust/target/release/champo-daemon|" \
     "${REPO_DIR}/systemd/champo.service" > "${SYSTEMD_USER_DIR}/champo.service"
-echo "Installed ${SYSTEMD_USER_DIR}/champo.service (ExecStart=${REPO_DIR}/.venv/bin/champo-daemon)"
+echo "Installed ${SYSTEMD_USER_DIR}/champo.service (ExecStart=${REPO_DIR}/rust/target/release/champo-daemon)"
 
 if [ -f "${REPO_DIR}/systemd/champo-ear.service" ]; then
     sed "s|ExecStart=.*|ExecStart=${REPO_DIR}/rust/target/release/champo-ear|" \
@@ -28,7 +34,7 @@ fi
 if [ -f "${SYSTEMD_USER_DIR}/champo-wake.service" ]; then
     systemctl --user disable --now champo-wake.service 2>/dev/null || true
     rm -f "${SYSTEMD_USER_DIR}/champo-wake.service"
-    echo "Removed legacy ${SYSTEMD_USER_DIR}/champo-wake.service (superseded by champo-ear.service)"
+    echo "Removed legacy ${SYSTEMD_USER_DIR}/champo-wake.service"
 fi
 
 # 3. Create chmod 600 secrets.env template if absent
@@ -49,4 +55,4 @@ fi
 
 systemctl --user daemon-reload
 echo "Reloaded systemd --user. Enable & start with:"
-echo "  systemctl --user enable --now champo.service champo-ear.service"
+echo "  systemctl --user enable --now champo.socket champo-ear.service"

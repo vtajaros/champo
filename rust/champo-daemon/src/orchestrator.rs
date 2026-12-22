@@ -9,10 +9,14 @@ use crate::storage::SqliteMemoryStore;
 use crate::tools::desktop::gmail::is_gmail_tool;
 use crate::tools::registry::{ConfirmationGate, ToolRegistry};
 use crate::tools::{ConfirmationRequest, ToolStatusUpdate};
+use crate::voice::manager::VoiceController;
+use crate::voice::sfx::SoundEffectsPlayer;
 use async_trait::async_trait;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine;
 use champo_proto::protocol::{
     make_chat_chunk, make_chat_done, make_error, make_state_changed, make_voice_updated,
-    TransferDecision, PROTOCOL_VERSION,
+    SfxName, TransferDecision, PROTOCOL_VERSION,
 };
 use champo_proto::{
     now_ms, ActiveTurnPublic, AssistantState, ChampoError, ContextTransferPolicy, ErrorCode,
@@ -98,6 +102,8 @@ pub struct Orchestrator {
     pub providers: Arc<ProviderManager>,
     pub tool_registry: Arc<ToolRegistry>,
     pub confirmation_gate: Arc<ConfirmationGate>,
+    pub voice: Option<Arc<VoiceController>>,
+    pub sfx: SoundEffectsPlayer,
     fsm: Mutex<AssistantFsm>,
     active_turn: Mutex<Option<ActiveTurnHandle>>,
     broadcaster: RwLock<Option<Arc<dyn EventBroadcaster>>>,
@@ -113,6 +119,8 @@ impl Orchestrator {
         secrets: SecretStore,
         providers: Arc<ProviderManager>,
         tool_registry: Arc<ToolRegistry>,
+        voice: Option<Arc<VoiceController>>,
+        sfx: SoundEffectsPlayer,
     ) -> Arc<Self> {
         let tts_enabled = config.tts_enabled;
         let stt_mode = config.stt_mode;
@@ -124,6 +132,8 @@ impl Orchestrator {
             providers,
             tool_registry,
             confirmation_gate: Arc::new(ConfirmationGate::new()),
+            voice,
+            sfx,
             fsm: Mutex::new(AssistantFsm::default()),
             active_turn: Mutex::new(None),
             broadcaster: RwLock::new(None),
@@ -182,6 +192,9 @@ impl Orchestrator {
     }
 
     pub async fn voice_status(&self) -> VoiceStatus {
+        if let Some(ref vc) = self.voice {
+            return vc.status().await;
+        }
         let mut stt_engines = BTreeMap::new();
         stt_engines.insert("local".to_string(), false);
         stt_engines.insert("groq".to_string(), self.secrets.has_key("groq").await);
@@ -193,7 +206,7 @@ impl Orchestrator {
             listening: state == AssistantState::Listening,
             speaking: state == AssistantState::Speaking,
             stt_engines,
-            tts_available: false, // Wired in Phase 4
+            tts_available: false,
         }
     }
 
@@ -205,16 +218,212 @@ impl Orchestrator {
     ) -> VoiceStatus {
         if let Some(v) = tts_enabled {
             *self.tts_enabled.write().await = v;
+            if let Some(ref vc) = self.voice {
+                *vc.tts_enabled.write().await = v;
+            }
         }
         if let Some(v) = stt_mode {
             *self.stt_mode.write().await = v;
+            if let Some(ref vc) = self.voice {
+                *vc.stt_mode.write().await = v;
+            }
         }
         if let Some(v) = ducking_enabled {
             *self.ducking_enabled.write().await = v;
+            if let Some(ref vc) = self.voice {
+                *vc.ducking_enabled.write().await = v;
+            }
         }
         let status = self.voice_status().await;
         self.emit(&make_voice_updated(&status)).await;
         status
+    }
+
+    pub fn play_sfx(&self, name: SfxName) -> Value {
+        let played = self.sfx.play(name);
+        json!({ "played": played })
+    }
+
+    pub async fn stop_tts(&self) -> Value {
+        if let Some(ref vc) = self.voice {
+            vc.stop_tts().await;
+        }
+        self.emit(&json!({
+            "type": "tts.speaking",
+            "turn_id": Value::Null,
+            "speaking": false,
+            "sentence": "",
+        }))
+        .await;
+        if self.current_state().await == AssistantState::Speaking {
+            let _ = self
+                .transition_state(AssistantState::Idle, None, "tts_stopped")
+                .await;
+        }
+        json!({ "stopped": true })
+    }
+
+    pub async fn start_ptt(&self) -> Result<Value, ChampoError> {
+        let Some(ref vc) = self.voice else {
+            return Err(ChampoError::new(
+                ErrorCode::NotFound,
+                "Voice controller unavailable.",
+            ));
+        };
+        if vc.is_speaking() {
+            vc.stop_tts().await;
+        }
+        self.sfx.play(SfxName::Listen);
+        vc.recorder.start().await?;
+        let _ = self
+            .transition_state(AssistantState::Listening, None, "ptt_start")
+            .await;
+        Ok(json!({ "listening": true }))
+    }
+
+    pub async fn stop_ptt(self: &Arc<Self>) -> Result<Value, ChampoError> {
+        let Some(ref vc) = self.voice else {
+            return Err(ChampoError::new(
+                ErrorCode::NotFound,
+                "Voice controller unavailable.",
+            ));
+        };
+        let wav = vc.recorder.stop().await?;
+        let res = vc.transcribe_wav(&wav).await?;
+        self.emit(&json!({
+            "type": "voice.transcript",
+            "text": res.text,
+            "engine": res.engine,
+            "language": res.language,
+            "duration_ms": res.duration_ms,
+        }))
+        .await;
+
+        if res.text.trim().is_empty() {
+            let _ = self
+                .transition_state(AssistantState::Idle, None, "empty_transcript")
+                .await;
+            return Ok(json!({ "transcript": "", "started_turn": false }));
+        }
+        let (turn_id, session_id) = self
+            .start_turn(res.text.clone(), None, None, None, true, Vec::new(), None)
+            .await?;
+        Ok(json!({
+            "transcript": res.text,
+            "started_turn": true,
+            "turn_id": turn_id,
+            "session_id": session_id,
+        }))
+    }
+
+    pub async fn handle_voice_wake(
+        &self,
+        wake_word: String,
+        confidence: f64,
+    ) -> Result<Value, ChampoError> {
+        if let Some(ref vc) = self.voice {
+            if vc.is_speaking() {
+                vc.stop_tts().await;
+            }
+        }
+        self.sfx.play(SfxName::Listen);
+        let _ = self
+            .transition_state(AssistantState::Listening, None, "wake_detected")
+            .await;
+        self.emit(&json!({
+            "type": "voice.wake",
+            "wake_word": wake_word,
+            "confidence": confidence,
+        }))
+        .await;
+        Ok(json!({ "accepted": true }))
+    }
+
+    pub async fn handle_voice_speech_end(
+        self: &Arc<Self>,
+        audio_wav_b64: String,
+        _duration_ms: u64,
+    ) -> Result<Value, ChampoError> {
+        let Some(ref vc) = self.voice else {
+            return Err(ChampoError::new(
+                ErrorCode::NotFound,
+                "Voice controller unavailable.",
+            ));
+        };
+        let wav = BASE64_STANDARD
+            .decode(audio_wav_b64.trim())
+            .map_err(|_| ChampoError::invalid_request("Invalid base64 audio_wav_b64 payload."))?;
+        let res = vc.transcribe_wav(&wav).await?;
+        self.emit(&json!({
+            "type": "voice.transcript",
+            "text": res.text,
+            "engine": res.engine,
+            "language": res.language,
+            "duration_ms": res.duration_ms,
+        }))
+        .await;
+        if res.text.trim().is_empty() {
+            let _ = self
+                .transition_state(AssistantState::Idle, None, "empty_transcript")
+                .await;
+            return Ok(json!({ "transcript": "", "started_turn": false }));
+        }
+        let (turn_id, session_id) = self
+            .start_turn(res.text.clone(), None, None, None, true, Vec::new(), None)
+            .await?;
+        Ok(json!({
+            "transcript": res.text,
+            "started_turn": true,
+            "turn_id": turn_id,
+            "session_id": session_id,
+        }))
+    }
+
+    pub async fn handle_voice_speech_partial(
+        &self,
+        audio_wav_b64: String,
+    ) -> Result<Value, ChampoError> {
+        let Some(ref vc) = self.voice else {
+            return Ok(json!({ "text": "" }));
+        };
+        let wav = BASE64_STANDARD
+            .decode(audio_wav_b64.trim())
+            .map_err(|_| ChampoError::invalid_request("Invalid base64 audio_wav_b64 payload."))?;
+        if let Ok(res) = vc.transcribe_wav(&wav).await {
+            if !res.text.trim().is_empty() {
+                self.emit(&json!({
+                    "type": "voice.partial",
+                    "text": res.text,
+                    "engine": res.engine,
+                }))
+                .await;
+                return Ok(json!({ "text": res.text }));
+            }
+        }
+        Ok(json!({ "text": "" }))
+    }
+
+    pub async fn enroll_wake_sample(&self, sample_index: u8) -> Result<Value, ChampoError> {
+        let Some(ref vc) = self.voice else {
+            return Err(ChampoError::new(
+                ErrorCode::NotFound,
+                "Voice controller unavailable.",
+            ));
+        };
+        let path = vc.enroll_wake_sample(sample_index).await?;
+        self.sfx.play(SfxName::Confirm);
+        Ok(json!({
+            "sample_index": sample_index,
+            "path": path.to_string_lossy(),
+        }))
+    }
+
+    pub async fn clear_wake_enrollment(&self) -> Result<Value, ChampoError> {
+        let Some(ref vc) = self.voice else {
+            return Ok(json!({ "removed": 0 }));
+        };
+        let removed = vc.clear_wake_enrollment().await?;
+        Ok(json!({ "removed": removed }))
     }
 
     pub async fn build_snapshot(&self, message_limit: usize) -> Result<Value, ChampoError> {
@@ -470,6 +679,7 @@ impl Orchestrator {
         session_id: Option<String>,
         provider_override: Option<String>,
         model_override: Option<String>,
+        speak_reply: bool,
         attachments: Vec<Value>,
         working_dir: Option<String>,
     ) -> Result<(String, String), ChampoError> {
@@ -581,6 +791,7 @@ impl Orchestrator {
                 history,
                 route,
                 provider_override,
+                speak_reply,
                 working_dir,
             )
             .await;
@@ -614,8 +825,20 @@ impl Orchestrator {
         };
 
         let Some(h) = handle else {
+            if let Some(ref vc) = self.voice {
+                if vc.is_speaking() {
+                    vc.stop_tts().await;
+                    let _ = self
+                        .transition_state(AssistantState::Idle, None, "barge_in")
+                        .await;
+                    return true;
+                }
+            }
             return false;
         };
+        if let Some(ref vc) = self.voice {
+            vc.stop_tts().await;
+        }
         self.confirmation_gate.cancel_all();
         if let Some(task) = h.task {
             task.abort();
@@ -651,6 +874,7 @@ impl Orchestrator {
         history: Vec<Message>,
         mut route: crate::providers::router::RouteDecision,
         provider_override: Option<String>,
+        speak_reply: bool,
         working_dir: Option<String>,
     ) {
         if let Err(err) = self
@@ -721,6 +945,61 @@ impl Orchestrator {
         let mut final_saved_msg: Option<Message> = None;
 
         let max_rounds = self.config.max_tool_rounds.max(1);
+        let tts_tx = if speak_reply {
+            if let Some(ref vc) = self.voice {
+                let orch_sp = Arc::clone(&self);
+                let tid_sp = turn_id.clone();
+                let orch_lvl = Arc::clone(&self);
+                vc.start_tts_stream(
+                    move |speaking, sentence| {
+                        let o = Arc::clone(&orch_sp);
+                        let t = tid_sp.clone();
+                        async move {
+                            o.emit(&json!({
+                                "type": "tts.speaking",
+                                "turn_id": t,
+                                "speaking": speaking,
+                                "sentence": sentence,
+                            }))
+                            .await;
+                            if speaking {
+                                let _ = o
+                                    .transition_state(
+                                        AssistantState::Speaking,
+                                        Some(&t),
+                                        "tts_speaking",
+                                    )
+                                    .await;
+                            } else if o.current_state().await == AssistantState::Speaking {
+                                let _ = o
+                                    .transition_state(
+                                        AssistantState::Idle,
+                                        Some(&t),
+                                        "tts_finished",
+                                    )
+                                    .await;
+                            }
+                        }
+                    },
+                    move |level| {
+                        let o = Arc::clone(&orch_lvl);
+                        async move {
+                            let rounded = (level.clamp(0.0, 1.0) * 1000.0).round() / 1000.0;
+                            o.emit(&json!({
+                                "type": "tts.level",
+                                "level": rounded,
+                            }))
+                            .await;
+                        }
+                    },
+                )
+                .await
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         for round in 0..=max_rounds {
             let ctx = build_request_context(
@@ -820,6 +1099,9 @@ impl Orchestrator {
                             &final_model,
                         );
                         self.emit(&ev).await;
+                        if let Some(ref tx_tts) = tts_tx {
+                            let _ = tx_tts.try_send(delta);
+                        }
                     }
                     StreamEvent::ToolCall(tc) => {
                         round_tool_calls.push(tc);
@@ -1043,6 +1325,7 @@ impl Orchestrator {
             .set_provider_scope(&session.id, Some(final_provider.clone()))
             .await;
 
+        drop(tts_tx);
         self.clear_active_turn(&turn_id).await;
         let pub_msg = final_saved_msg.as_ref().map(|m| m.to_public());
         let done_ev = make_chat_done(
@@ -1057,9 +1340,11 @@ impl Orchestrator {
             total_usage,
         );
         self.emit(&done_ev).await;
-        let _ = self
-            .transition_state(AssistantState::Idle, Some(&turn_id), "turn_complete")
-            .await;
+        if self.current_state().await != AssistantState::Speaking {
+            let _ = self
+                .transition_state(AssistantState::Idle, Some(&turn_id), "turn_complete")
+                .await;
+        }
 
         if ctx_initial.needs_compaction && ctx_initial.compact_through_seq > session.summary_through_seq {
             let orch_bg = Arc::clone(&self);

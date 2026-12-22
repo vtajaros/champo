@@ -9,3 +9,4 @@ pub mod providers;
 pub mod secrets;
 pub mod storage;
 pub mod tools;
+pub mod voice;

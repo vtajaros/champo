@@ -166,9 +166,9 @@ impl IpcHub {
                 session_id,
                 provider,
                 model,
+                speak_reply,
                 attachments,
                 working_dir,
-                ..
             } => {
                 let att_values: Vec<Value> = attachments
                     .into_iter()
@@ -176,7 +176,15 @@ impl IpcHub {
                     .collect();
                 match self
                     .orchestrator
-                    .start_turn(text, session_id, provider, model, att_values, working_dir)
+                    .start_turn(
+                        text,
+                        session_id,
+                        provider,
+                        model,
+                        speak_reply,
+                        att_values,
+                        working_dir,
+                    )
                     .await
                 {
                     Ok((turn_id, sid)) => {
@@ -449,19 +457,102 @@ impl IpcHub {
                 ))),
                 Err(err) => Err(err),
             },
-            // Phase 4 voice operations
-            ClientRequest::VoicePttStart { .. }
-            | ClientRequest::VoicePttStop { .. }
-            | ClientRequest::VoiceWake { .. }
-            | ClientRequest::VoiceSpeechEnd { .. }
-            | ClientRequest::VoiceSpeechPartial { .. }
-            | ClientRequest::TtsStop { .. }
-            | ClientRequest::VoiceEnrollSample { .. }
-            | ClientRequest::VoiceEnrollClear { .. }
-            | ClientRequest::SfxPlay { .. } => Err(ChampoError::new(
-                ErrorCode::Unknown,
-                "Voice operation pending Phase 4 port.",
-            )),
+            ClientRequest::VoicePttStart { req_id } => match self.orchestrator.start_ptt().await {
+                Ok(data) => {
+                    let resp = make_response(req_id.as_deref(), true, Some(data), None, None);
+                    self.send_to_client(client_id, &resp).await;
+                    Ok(())
+                }
+                Err(err) => Err(err),
+            },
+            ClientRequest::VoicePttStop { req_id } => match self.orchestrator.stop_ptt().await {
+                Ok(data) => {
+                    let resp = make_response(req_id.as_deref(), true, Some(data), None, None);
+                    self.send_to_client(client_id, &resp).await;
+                    Ok(())
+                }
+                Err(err) => Err(err),
+            },
+            ClientRequest::VoiceWake {
+                req_id,
+                wake_word,
+                confidence,
+            } => match self
+                .orchestrator
+                .handle_voice_wake(wake_word, confidence)
+                .await
+            {
+                Ok(data) => {
+                    let resp = make_response(req_id.as_deref(), true, Some(data), None, None);
+                    self.send_to_client(client_id, &resp).await;
+                    Ok(())
+                }
+                Err(err) => Err(err),
+            },
+            ClientRequest::VoiceSpeechEnd {
+                req_id,
+                audio_wav_b64,
+                duration_ms,
+            } => match self
+                .orchestrator
+                .handle_voice_speech_end(audio_wav_b64, duration_ms)
+                .await
+            {
+                Ok(data) => {
+                    let resp = make_response(req_id.as_deref(), true, Some(data), None, None);
+                    self.send_to_client(client_id, &resp).await;
+                    Ok(())
+                }
+                Err(err) => Err(err),
+            },
+            ClientRequest::VoiceSpeechPartial {
+                req_id,
+                audio_wav_b64,
+            } => match self
+                .orchestrator
+                .handle_voice_speech_partial(audio_wav_b64)
+                .await
+            {
+                Ok(data) => {
+                    let resp = make_response(req_id.as_deref(), true, Some(data), None, None);
+                    self.send_to_client(client_id, &resp).await;
+                    Ok(())
+                }
+                Err(err) => Err(err),
+            },
+            ClientRequest::TtsStop { req_id } => {
+                let data = self.orchestrator.stop_tts().await;
+                let resp = make_response(req_id.as_deref(), true, Some(data), None, None);
+                self.send_to_client(client_id, &resp).await;
+                Ok(())
+            }
+            ClientRequest::VoiceEnrollSample {
+                req_id,
+                sample_index,
+            } => match self.orchestrator.enroll_wake_sample(sample_index).await {
+                Ok(data) => {
+                    let resp = make_response(req_id.as_deref(), true, Some(data), None, None);
+                    self.send_to_client(client_id, &resp).await;
+                    Ok(())
+                }
+                Err(err) => Err(err),
+            },
+            ClientRequest::VoiceEnrollClear { req_id } => {
+                match self.orchestrator.clear_wake_enrollment().await {
+                    Ok(data) => {
+                        let resp = make_response(req_id.as_deref(), true, Some(data), None, None);
+                        self.send_to_client(client_id, &resp).await;
+                        Ok(())
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+            ClientRequest::SfxPlay { req_id, name } => {
+                let data = self.orchestrator.play_sfx(name);
+                let resp = make_response(req_id.as_deref(), true, Some(data), None, None);
+                self.send_to_client(client_id, &resp).await;
+                Ok(())
+            }
         };
 
         if let Err(err) = result {
@@ -834,7 +925,15 @@ mod tests {
         ));
         let tool_registry = Arc::new(crate::tools::registry::ToolRegistry::new());
         crate::tools::builtin::register_builtin_tools(&tool_registry);
-        let orch = Orchestrator::new(cfg, store.clone(), SecretStore::env_only(), pm, tool_registry);
+        let orch = Orchestrator::new(
+            cfg,
+            store.clone(),
+            SecretStore::env_only(),
+            pm,
+            tool_registry,
+            None,
+            crate::voice::sfx::SoundEffectsPlayer::new(false),
+        );
         let hub = IpcHub::new(orch).await;
         let bound = BoundSocket::bind(&sock_path).unwrap();
         let (tx_stop, rx_stop) = tokio::sync::watch::channel(false);

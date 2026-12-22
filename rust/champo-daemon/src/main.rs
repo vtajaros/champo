@@ -14,6 +14,12 @@ use champo_daemon::tools::mcp::McpManager;
 use champo_daemon::tools::memory::register_memory_tools;
 use champo_daemon::tools::rag::{register_rag_tools, LocalKnowledgeIndex};
 use champo_daemon::tools::registry::ToolRegistry;
+use champo_daemon::voice::capture::PipeWireRecorder;
+use champo_daemon::voice::ducking::PipeWireDucker;
+use champo_daemon::voice::manager::VoiceController;
+use champo_daemon::voice::sfx::SoundEffectsPlayer;
+use champo_daemon::voice::stt::SttManager;
+use champo_daemon::voice::tts::TtsEngine;
 use champo_proto::AssistantState;
 use std::env;
 use std::path::PathBuf;
@@ -195,7 +201,37 @@ async fn main() -> ExitCode {
         cfg.thinking_level,
     ));
 
-    let orchestrator = Orchestrator::new(cfg, store, secrets, provider_manager, tool_registry);
+    let voice_controller = VoiceController::new(
+        PipeWireRecorder::new(cfg.audio_input_target.clone()),
+        SttManager::new(
+            cfg.whisper_binary.clone(),
+            cfg.whisper_model_path.clone(),
+            secrets.clone(),
+        ),
+        Arc::new(TtsEngine::new(
+            cfg.kokoro_voice.clone(),
+            cfg.kokoro_speed,
+            cfg.piper_model_path.clone(),
+            300,
+        )),
+        Arc::new(PipeWireDucker::new()),
+        cfg.tts_enabled,
+        cfg.stt_mode,
+        cfg.ducking_enabled,
+        cfg.duck_factor,
+    );
+    voice_controller.recover_ducking().await;
+    let sfx_player = SoundEffectsPlayer::new(cfg.sfx_enabled);
+
+    let orchestrator = Orchestrator::new(
+        cfg,
+        store,
+        secrets,
+        provider_manager,
+        tool_registry,
+        Some(voice_controller),
+        sfx_player,
+    );
     let hub = IpcHub::new(orchestrator).await;
 
     let gmail_poll_sec: f64 = env::var("CHAMPO_GMAIL_POLL_INTERVAL_SEC")

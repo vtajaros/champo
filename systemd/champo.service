@@ -1,14 +1,14 @@
 [Unit]
-Description=CHAMPO AI Desktop Assistant Daemon
+Description=CHAMPO AI Desktop Assistant Daemon (Native Rust)
 PartOf=graphical-session.target
 Requires=champo.socket
 After=champo.socket graphical-session.target
 
 [Service]
 Type=simple
-Environment=PYTHONUNBUFFERED=1
+Environment=RUST_LOG=info
 Environment=CHAMPO_IDLE_TIMEOUT_SEC=900
 EnvironmentFile=-%h/.config/champo/secrets.env
-ExecStart=/home/delata/Shared/Projects/champo/.venv/bin/champo-daemon
+ExecStart=/home/delata/Shared/Projects/champo/rust/target/release/champo-daemon
 Restart=on-failure
 RestartSec=2s

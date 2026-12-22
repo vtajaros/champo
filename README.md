@@ -5,8 +5,7 @@
 
   <p>
     <img src="https://img.shields.io/badge/version-0.1.0-00C853.svg?style=flat-square" alt="version" />
-    <img src="https://img.shields.io/badge/Python-3.12-3776AB.svg?style=flat-square&logo=python&logoColor=white" alt="Python 3.12" />
-    <img src="https://img.shields.io/badge/Rust-champo--ear%20%7C%20ctl-DEA584.svg?style=flat-square&logo=rust&logoColor=black" alt="Rust" />
+    <img src="https://img.shields.io/badge/Rust-100%25%20Backend-DEA584.svg?style=flat-square&logo=rust&logoColor=black" alt="100% Rust Backend" />
     <img src="https://img.shields.io/badge/Quickshell-QML%20%2F%20Wayland-41CD52.svg?style=flat-square&logo=qt&logoColor=white" alt="Quickshell" />
     <img src="https://img.shields.io/badge/SQLite-WAL%20%2B%20FTS5-003B57.svg?style=flat-square&logo=sqlite&logoColor=white" alt="SQLite" />
     <img src="https://img.shields.io/badge/Platform-Arch%20Linux%20%2F%20Hyprland-1793D1.svg?style=flat-square&logo=archlinux&logoColor=white" alt="Arch Linux / Hyprland" />
@@ -23,7 +22,7 @@
 
 ---
 
-**CHAMPO** pairs a pure-view **Quickshell (QML)** Wayland overlay with a single-source-of-truth **Python `asyncio`** daemon (`champo-daemon`) and a **3.5 MB native Rust** always-on wake listener (`champo-ear`) communicating over a local Unix Domain Socket (`$XDG_RUNTIME_DIR/champo.sock`) via NDJSON v1. It supports six AI provider adapters, local-first memory and desktop tools, and hands-free voice; API keys and voiceprints stay local—QML never touches secrets or calls LLM APIs directly.
+**CHAMPO** pairs a pure-view **Quickshell (QML)** Wayland overlay with a **100% native Rust** backend workspace — `champo-daemon` (~11 MB idle RAM, 27 ms socket-activated cold start), `champo-ear` (~7.9 MB always-on wake listener), and `champo-ctl` (sub-5ms CLI & REPL) — all sharing `champo-proto` over a local Unix Domain Socket (`$XDG_RUNTIME_DIR/champo.sock`) via NDJSON v1. It supports five AI provider adapters, 41 local-first memory/desktop/Gmail tools, MCP, and native Rust Kokoro ONNX neural TTS; API keys and voiceprints stay local—QML never touches secrets or calls LLM APIs directly. See [docs/RUST_MIGRATION_REPORT.md](docs/RUST_MIGRATION_REPORT.md) for Python → Rust benchmarks and rollback notes.
 
 | Pillar | What It Does |
 |---|---|
@@ -117,19 +116,16 @@
 ### 1. System Prerequisites (Arch Linux)
 
 ```bash
-sudo pacman -S uv pipewire wireplumber fd ripgrep ffmpeg gtk3 rust wl-clipboard imagemagick zenity libnotify
+sudo pacman -S rust pipewire wireplumber espeak-ng onnxruntime-cpu fd ripgrep ffmpeg gtk3 wl-clipboard imagemagick zenity libnotify
 ```
 
-### 2. Install Python Daemon & Build Rust Sidecars
+### 2. Build Native Rust Workspace
 
 ```bash
 git clone https://github.com/vtajaros/champo.git
 cd champo
 
-# Python 3.12 daemon + voice dependencies
-uv sync --group dev
-
-# Native Rust wake listener (champo-ear) & sub-5ms CLI (champo-ctl)
+# Build champo-daemon, champo-ear, and champo-ctl (zero Python required)
 cd rust && cargo build --release && cd ..
 ```
 
@@ -171,13 +167,11 @@ Open the Champo drawer (`Super+Shift+C`), click **`󰒓` Settings**, and record 
 
 | Command | Directory | Purpose |
 |---|---|---|
-| `uv run champo-daemon` | repo root | Run backend daemon in foreground |
-| `uv run champo-cli` | repo root | Headless interactive IPC CLI client |
-| `uv run pytest -q` | repo root | Run the offline Python unit & IPC test suite (255 tests) |
-| `uv run ruff check .` | repo root | Lint Python codebase |
-| `uv run mypy backend/src` | repo root | Strict static type checking across 59 modules |
-| `cargo test` | `rust/` | Run Rust `champo-ctl` & `champo-ear` tests (16 tests) |
-| `cargo build --release` | `rust/` | Build optimized native Rust binaries |
+| `cargo run --release -p champo-daemon` | `rust/` | Run native Rust backend daemon in foreground |
+| `cargo run --release -p champo-ctl -- repl` | `rust/` | Headless interactive IPC CLI REPL |
+| `cargo test` | `rust/` | Run full Rust unit & Unix socket integration suite (28 tests) |
+| `cargo build --release` | `rust/` | Build optimized native Rust binaries (`champo-daemon`, `champo-ear`, `champo-ctl`) |
+| `cargo run --release --example bench_daemon` | `rust/` | Run repeatable cold-start, RSS, IPC, FTS5 & Kokoro TTS benchmarks |
 
 ---
 
@@ -210,35 +204,27 @@ flowchart LR
 
 ```text
 champo/
-├── backend/src/champo/
-│   ├── core/            # FSM, Orchestrator, Pydantic models, typed errors
-│   ├── ipc/             # Unix socket NDJSON v1 server & protocol schemas
-│   ├── providers/       # Groq, Gemini, Ollama, OpenRouter, NVIDIA, Cloudflare & Auto routing
-│   ├── security/        # Keyring + 0600 secrets.env loader (never exposed to QML)
-│   ├── storage/         # SQLite WAL + FTS5 sessions, preferences, reminders & Vault RAG
-│   ├── tools/           # 3-tier ToolRegistry, Hyprland, Weather, Calendar, AI usage, Tether, ffmpeg, MCP
-│   └── voice/           # Kokoro-82M / Piper TTS, Groq / whisper.cpp STT, ducking, SFX
-├── frontend/ChampoCore/ # Reusable QML components (ChampoChatView, CodeBlockCard, UsageStrip, math renderer)
 ├── rust/
-│   ├── champo-ear/      # Pure-Rust always-on voiceprint wake + FFT VAD + follow-up daemon
-│   └── champo-ctl/      # Sub-5ms native CLI client for Hyprland scripts/hotkeys
-├── systemd/             # systemd --user service units (champo.service, champo-ear.service)
-├── docs/                # ARCHITECTURE.md & SOCKET_CONTRACT.md
-└── tests/               # Offline pytest unit & IPC integration tests
+│   ├── champo-proto/    # Shared zero-async NDJSON v1 protocol, models & error taxonomy
+│   ├── champo-daemon/   # Native Rust tokio daemon (providers, 41 tools, SQLite+FTS5, MCP, Gmail, Kokoro ONNX TTS)
+│   ├── champo-ear/      # Pure-Rust always-on voiceprint wake + FFT VAD + follow-up listener
+│   └── champo-ctl/      # Sub-5ms native CLI client & interactive REPL
+├── frontend/ChampoCore/ # Reusable QML components (ChampoChatView, CodeBlockCard, UsageStrip, math renderer)
+├── systemd/             # systemd --user socket & service units (champo.socket, champo.service, champo-ear.service)
+└── docs/                # ARCHITECTURE.md, SOCKET_CONTRACT.md & RUST_MIGRATION_REPORT.md
 ```
 
 ---
 
 ## Footprint & Performance
 
-Measured live on Arch Linux (Intel i7-1355U, 15.3 GB RAM, PipeWire):
+Measured live on Arch Linux (PipeWire, 47 persisted sessions — see [docs/RUST_MIGRATION_REPORT.md](docs/RUST_MIGRATION_REPORT.md)):
 
-| Component | Idle RAM | Idle CPU | Notes |
+| Component | Idle RAM | Cold Start | Notes |
 |---|---|---|---|
-| **`champo-daemon`** | **~133 MB** | **~0.5%** | Kokoro-82M lazy-loads on first spoken turn and auto-unloads after 5m idle (`malloc_trim`) |
-| **`champo-ear` (Rust)** | **~3.5 MB** | **~1.1%** | Pure-Rust FFT VAD + 5-sample MFCC/DTW voiceprint + follow-up + live partials |
-| **Total Idle** | **~136.6 MB** | **~1.6%** | Well below the 200–300 MB design target |
-| **Local Assets (`~/.local/share/champo/`)** | **197 MB** | — | Kokoro int8 model, voices, Piper fallback, Silero VAD, SQLite DBs |
+| **`champo-daemon` (Rust)** | **~11.1 MB** | **26.7 ms** | Socket-activated (0 MB when asleep); Kokoro ONNX lazy-loads on voice turns & auto-unloads after 5m idle (`malloc_trim`) |
+| **`champo-ear` (Rust)** | **~7.9 MB** | — | Pure-Rust FFT VAD + 5-sample MFCC/DTW voiceprint + follow-up + live partials |
+| **Release Binaries (all 3)** | **10.5 MB disk** | — | Down from 343.5 MB (`.venv` + Python `backend/`) — **32.9× smaller** |
 
 ---
 
