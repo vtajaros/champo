@@ -51,8 +51,21 @@ fn gmail_credentials() -> Option<(String, String)> {
     Some((addr, pwd))
 }
 
-fn quote_imap(s: &str) -> String {
-    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+const MAX_IMAP_LITERAL_BYTES: usize = 8 * 1024 * 1024;
+
+fn validate_imap_str(s: &str, field: &str) -> Result<(), String> {
+    if s.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(format!("Invalid control character in IMAP {field}."));
+    }
+    Ok(())
+}
+
+fn quote_imap(s: &str) -> Result<String, String> {
+    validate_imap_str(s, "argument")?;
+    Ok(format!(
+        "\"{}\"",
+        s.replace('\\', "\\\\").replace('"', "\\\"")
+    ))
 }
 
 struct ReadOnlyImapClient {
@@ -72,9 +85,9 @@ impl ReadOnlyImapClient {
 
         let mut roots = RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let tls_cfg = ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
+        #[allow(deprecated)]
+        let crypto_provider = rustls::crypto::ring::default_provider();
+        let tls_cfg = ClientConfig::builder_with_provider(Arc::new(crypto_provider))
         .with_safe_default_protocol_versions()
         .map_err(|e| format!("TLS config error: {e}"))?
         .with_root_certificates(roots)
@@ -107,19 +120,25 @@ impl ReadOnlyImapClient {
             .map_err(|e| format!("IMAP greeting failed: {e}"))?;
 
         // LOGIN
+        let q_addr = quote_imap(&addr)?;
+        let q_pwd = quote_imap(&pwd)?;
         client
-            .command(&format!("LOGIN {} {}", quote_imap(&addr), quote_imap(&pwd)))
+            .command(&format!("LOGIN {q_addr} {q_pwd}"))
             .await?;
 
         // EXAMINE (strictly read-only — never marks messages read)
+        let q_mbox = quote_imap(mailbox)?;
         client
-            .command(&format!("EXAMINE {}", quote_imap(mailbox)))
+            .command(&format!("EXAMINE {q_mbox}"))
             .await?;
 
         Ok(client)
     }
 
     async fn command(&mut self, cmd: &str) -> Result<Vec<String>, String> {
+        if cmd.contains(['\r', '\n', '\0']) {
+            return Err("Rejected IMAP command containing control characters.".to_string());
+        }
         self.tag_seq += 1;
         let tag = format!("A{:04}", self.tag_seq);
         let wire = format!("{tag} {cmd}\r\n");
@@ -146,6 +165,11 @@ impl ReadOnlyImapClient {
 
             // Handle IMAP literal `{N}` at end of untagged line
             if let Some(lit_len) = parse_imap_literal_len(trimmed) {
+                if lit_len > MAX_IMAP_LITERAL_BYTES {
+                    return Err(format!(
+                        "IMAP literal exceeds maximum allowed size ({lit_len} > {MAX_IMAP_LITERAL_BYTES} bytes)"
+                    ));
+                }
                 lines.push(trimmed.to_string());
                 let mut lit_buf = vec![0u8; lit_len];
                 timeout(IMAP_TIMEOUT, self.reader.read_exact(&mut lit_buf))
@@ -204,17 +228,21 @@ impl ReadOnlyImapClient {
                         .take_while(|c| c.is_ascii_digit())
                         .collect();
                 }
-            } else if l.contains("From:") || l.contains("Subject:") || l.contains("Date:") {
+            } else if l.lines().any(|hdr| {
+                let low = hdr.to_ascii_lowercase();
+                low.starts_with("from:") || low.starts_with("subject:") || low.starts_with("date:")
+            }) {
                 let mut from = String::new();
                 let mut subject = String::new();
                 let mut date = String::new();
                 for hdr in l.lines() {
-                    if let Some(v) = hdr.strip_prefix("From:").or_else(|| hdr.strip_prefix("from:")) {
-                        from = v.trim().to_string();
-                    } else if let Some(v) = hdr.strip_prefix("Subject:").or_else(|| hdr.strip_prefix("subject:")) {
-                        subject = v.trim().to_string();
-                    } else if let Some(v) = hdr.strip_prefix("Date:").or_else(|| hdr.strip_prefix("date:")) {
-                        date = v.trim().to_string();
+                    if let Some((k, v)) = hdr.split_once(':') {
+                        match k.trim().to_ascii_lowercase().as_str() {
+                            "from" => from = v.trim().to_string(),
+                            "subject" => subject = v.trim().to_string(),
+                            "date" => date = v.trim().to_string(),
+                            _ => {}
+                        }
                     }
                 }
                 if !current_uid.is_empty() {
@@ -361,7 +389,13 @@ impl Tool for GmailSearchTool {
             Ok(c) => c,
             Err(e) => return err_result(self.name(), format!("Gmail error: {e}")),
         };
-        let q = quote_imap(query);
+        let q = match quote_imap(query) {
+            Ok(q) => q,
+            Err(e) => {
+                client.logout().await;
+                return err_result(self.name(), format!("Invalid query: {e}"));
+            }
+        };
         let criteria = format!("OR (SUBJECT {q}) (OR (FROM {q}) (BODY {q}))");
         let res = match client.uid_search(&criteria).await {
             Ok(uids) if uids.is_empty() => {
@@ -451,8 +485,13 @@ pub struct GmailInboxNotifier {
 
 impl GmailInboxNotifier {
     pub fn new(interval_sec: f64) -> Self {
+        let secs = if interval_sec.is_finite() {
+            interval_sec.max(30.0)
+        } else {
+            120.0
+        };
         Self {
-            interval: Duration::from_secs_f64(interval_sec.max(30.0)),
+            interval: Duration::from_secs_f64(secs),
             handle: None,
         }
     }
@@ -544,6 +583,7 @@ async fn notify_new_emails(items: &[(String, String, String, String)]) {
                 "Champo",
                 "-i",
                 "mail-unread",
+                "--",
                 &format!("{} new emails", items.len()),
                 &format!("Latest from {sender}: {}", items[0].2),
             ])
@@ -552,5 +592,19 @@ async fn notify_new_emails(items: &[(String, String, String, String)]) {
             .stderr(Stdio::null())
             .status()
             .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quote_imap_rejects_crlf_and_control_injection() {
+        assert!(quote_imap("INBOX").is_ok());
+        assert!(quote_imap("hello \"world\"").is_ok());
+        assert!(quote_imap("INBOX\r\nA999 SELECT INBOX").is_err());
+        assert!(quote_imap("query\nEXPUNGE").is_err());
+        assert!(quote_imap("bad\0null").is_err());
     }
 }

@@ -235,8 +235,14 @@ impl Tool for SendNotificationTool {
         };
         let body = arg_str(args, "body").unwrap_or("");
         let urgency = arg_str(args, "urgency").unwrap_or("normal");
+        if !matches!(urgency, "low" | "normal" | "critical") {
+            return err_result(
+                self.name(),
+                format!("Invalid urgency '{urgency}': must be low, normal, or critical."),
+            );
+        }
         match run_exec(
-            &["notify-send", "-a", "Champo", "-u", urgency, title, body],
+            &["notify-send", "-a", "Champo", "-u", urgency, "--", title, body],
             None,
             DEFAULT_TIMEOUT_SEC,
         )

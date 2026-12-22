@@ -220,6 +220,19 @@ impl ToolRegistry {
             let (req, rx) =
                 gate.create_pending(tool.as_ref(), &call.id, &call.arguments, confirm_timeout_sec);
             let confirm_id = req.confirm_id.clone();
+            struct PendingConfirmGuard<'a> {
+                gate: &'a ConfirmationGate,
+                confirm_id: String,
+            }
+            impl Drop for PendingConfirmGuard<'_> {
+                fn drop(&mut self) {
+                    self.gate.discard(&self.confirm_id);
+                }
+            }
+            let _confirm_guard = PendingConfirmGuard {
+                gate,
+                confirm_id: confirm_id.clone(),
+            };
 
             on_status(ToolStatusUpdate {
                 call_id: call.id.clone(),
@@ -234,11 +247,15 @@ impl ToolRegistry {
             .await;
             on_confirm_request(req).await;
 
-            let dur = Duration::from_secs_f64(confirm_timeout_sec.max(0.1));
+            let secs = if confirm_timeout_sec.is_finite() {
+                confirm_timeout_sec.max(0.1)
+            } else {
+                60.0
+            };
+            let dur = Duration::from_secs_f64(secs);
             match timeout(dur, rx).await {
                 Ok(Ok(true)) => {}
                 Ok(Ok(false)) | Ok(Err(_)) => {
-                    gate.discard(&confirm_id);
                     on_status(ToolStatusUpdate {
                         call_id: call.id.clone(),
                         tool_name: call.name.clone(),
@@ -259,7 +276,6 @@ impl ToolRegistry {
                     };
                 }
                 Err(_) => {
-                    gate.discard(&confirm_id);
                     on_status(ToolStatusUpdate {
                         call_id: call.id.clone(),
                         tool_name: call.name.clone(),

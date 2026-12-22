@@ -56,10 +56,18 @@ impl Tool for FindFilesTool {
         let max_res = arg_i64(args, "max_results").unwrap_or(50).clamp(1, 200).to_string();
         let dir_str = dir.to_string_lossy().into_owned();
         let mut argv = vec!["fd", "--max-results", &max_res];
-        if let Some(ext) = arg_str(args, "extension").filter(|s| !s.trim().is_empty()) {
+        if let Some(ext) = arg_str(args, "extension").map(str::trim).filter(|s| !s.is_empty()) {
+            let clean_ext = ext.trim_start_matches('.');
+            if !clean_ext.chars().all(|c| c.is_ascii_alphanumeric()) || clean_ext.is_empty() {
+                return err_result(
+                    self.name(),
+                    "Invalid 'extension': must be ASCII alphanumeric.",
+                );
+            }
             argv.push("-e");
-            argv.push(ext);
+            argv.push(clean_ext);
         }
+        argv.push("--");
         argv.push(pattern);
         argv.push(&dir_str);
 
@@ -120,11 +128,13 @@ impl Tool for SearchTextTool {
         };
         let max_res = arg_i64(args, "max_results").unwrap_or(50).clamp(1, 200) as usize;
         let dir_str = dir.to_string_lossy().into_owned();
+        let glob_flag;
         let mut argv = vec!["rg", "-n", "--no-heading", "--max-count", "5"];
-        if let Some(g) = arg_str(args, "glob").filter(|s| !s.trim().is_empty()) {
-            argv.push("-g");
-            argv.push(g);
+        if let Some(g) = arg_str(args, "glob").map(str::trim).filter(|s| !s.is_empty()) {
+            glob_flag = format!("--glob={g}");
+            argv.push(&glob_flag);
         }
+        argv.push("--");
         argv.push(pattern);
         argv.push(&dir_str);
 
@@ -177,30 +187,101 @@ impl Tool for LaunchAppTool {
         let Some(app_name) = arg_str(args, "app_name").map(str::trim).filter(|s| !s.is_empty()) else {
             return err_result(self.name(), "Missing required 'app_name'.");
         };
+        let desktop_id = match resolve_desktop_id(app_name) {
+            Some(id) => id,
+            None => {
+                return err_result(
+                    self.name(),
+                    format!("No installed desktop application matched '{app_name}'."),
+                );
+            }
+        };
         let workspace = arg_i64(args, "workspace");
         let silent = arg_bool(args, "silent").unwrap_or(false);
 
         if let Some(ws) = workspace.filter(|&w| (1..=20).contains(&w)) {
             let rule = if silent {
-                format!("[workspace {ws} silent] gtk-launch {app_name}")
+                format!("[workspace {ws} silent] gtk-launch -- '{desktop_id}'")
             } else {
-                format!("[workspace {ws}] gtk-launch {app_name}")
+                format!("[workspace {ws}] gtk-launch -- '{desktop_id}'")
             };
             match run_exec(&["hyprctl", "dispatch", "exec", &rule], None, DEFAULT_TIMEOUT_SEC).await {
                 Ok(r) if r.returncode == 0 => {
-                    return ok_result(self.name(), format!("Launched '{app_name}' on workspace {ws}."));
+                    return ok_result(self.name(), format!("Launched '{desktop_id}' on workspace {ws}."));
                 }
-                Ok(r) => return err_result(self.name(), format!("Failed to launch '{app_name}': {}", r.stderr.trim())),
+                Ok(r) => return err_result(self.name(), format!("Failed to launch '{desktop_id}': {}", r.stderr.trim())),
                 Err(e) => return err_result(self.name(), e),
             }
         }
 
-        match run_exec(&["gtk-launch", app_name], None, DEFAULT_TIMEOUT_SEC).await {
-            Ok(r) if r.returncode == 0 => ok_result(self.name(), format!("Launched '{app_name}'.")),
+        match run_exec(&["gtk-launch", "--", &desktop_id], None, DEFAULT_TIMEOUT_SEC).await {
+            Ok(r) if r.returncode == 0 => ok_result(self.name(), format!("Launched '{desktop_id}'.")),
             Ok(r) => err_result(self.name(), format!("gtk-launch failed: {}", r.stderr.trim())),
             Err(e) => err_result(self.name(), e),
         }
     }
+}
+
+fn is_safe_desktop_id(id: &str) -> bool {
+    id.ends_with(".desktop")
+        && id.len() > ".desktop".len()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn resolve_desktop_id(query: &str) -> Option<String> {
+    let q_lower = query.to_ascii_lowercase();
+    let q_with_ext = if q_lower.ends_with(".desktop") {
+        q_lower.clone()
+    } else {
+        format!("{q_lower}.desktop")
+    };
+
+    let mut dirs = vec![std::path::PathBuf::from("/usr/share/applications")];
+    if let Some(home) = std::env::var_os("HOME") {
+        dirs.push(std::path::PathBuf::from(home).join(".local/share/applications"));
+    }
+
+    let mut partial_match: Option<String> = None;
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let fname = entry.file_name();
+            let Some(id) = fname.to_str() else {
+                continue;
+            };
+            if !is_safe_desktop_id(id) {
+                continue;
+            }
+            let id_lower = id.to_ascii_lowercase();
+            if id_lower == q_lower || id_lower == q_with_ext {
+                return Some(id.to_string());
+            }
+            let stem = id_lower.trim_end_matches(".desktop");
+            if partial_match.is_none() && (stem.contains(&q_lower) || q_lower.contains(stem)) {
+                partial_match = Some(id.to_string());
+            }
+            // Also check `Name=` line in the .desktop file for exact match
+            if let Ok(content) = std::fs::read_to_string(entry.path()) {
+                for line in content.lines().take(40) {
+                    if let Some(val) = line.strip_prefix("Name=") {
+                        let v_lower = val.trim().to_ascii_lowercase();
+                        if v_lower == q_lower {
+                            return Some(id.to_string());
+                        }
+                        if partial_match.is_none() && v_lower.contains(&q_lower) {
+                            partial_match = Some(id.to_string());
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    partial_match
 }
 
 struct WebSearchTool;
@@ -323,14 +404,27 @@ impl Tool for ConvertMediaTool {
             Ok(p) => p,
             Err(e) => return err_result(self.name(), e),
         };
+        if in_path == out_path {
+            return err_result(
+                self.name(),
+                "Output path must be different from input path.",
+            );
+        }
+        if out_path.exists() {
+            return err_result(
+                self.name(),
+                format!("Output file already exists (refusing to overwrite): '{}'", out_path.display()),
+            );
+        }
         let in_str = in_path.to_string_lossy().into_owned();
         let out_str = out_path.to_string_lossy().into_owned();
         let argv: Vec<&str> = match preset {
-            "mp3" => vec!["ffmpeg", "-y", "-i", &in_str, "-vn", "-q:a", "2", &out_str],
-            "wav" => vec!["ffmpeg", "-y", "-i", &in_str, "-vn", "-acodec", "pcm_s16le", &out_str],
-            "mp4" => vec!["ffmpeg", "-y", "-i", &in_str, "-c:v", "libx264", "-c:a", "aac", &out_str],
-            "webm" => vec!["ffmpeg", "-y", "-i", &in_str, "-c:v", "libvpx-vp9", "-c:a", "libopus", &out_str],
-            "gif" => vec!["ffmpeg", "-y", "-i", &in_str, "-vf", "fps=12,scale=640:-1:flags=lanczos", &out_str],
+            "mp3" | "extract_audio_mp3" => vec!["ffmpeg", "-n", "-i", &in_str, "-vn", "-q:a", "2", &out_str],
+            "wav" | "extract_audio_wav" => vec!["ffmpeg", "-n", "-i", &in_str, "-vn", "-acodec", "pcm_s16le", &out_str],
+            "mp4" | "compress_mp4" => vec!["ffmpeg", "-n", "-i", &in_str, "-c:v", "libx264", "-c:a", "aac", &out_str],
+            "webm" => vec!["ffmpeg", "-n", "-i", &in_str, "-c:v", "libvpx-vp9", "-c:a", "libopus", &out_str],
+            "gif" | "to_gif" => vec!["ffmpeg", "-n", "-i", &in_str, "-vf", "fps=12,scale=640:-1:flags=lanczos", &out_str],
+            "webp" | "to_webp" => vec!["ffmpeg", "-n", "-i", &in_str, "-vcodec", "libwebp", &out_str],
             other => return err_result(self.name(), format!("Unsupported preset: '{other}'")),
         };
         match run_exec(&argv, None, 120.0).await {
@@ -340,5 +434,20 @@ impl Tool for ConvertMediaTool {
             Ok(r) => err_result(self.name(), format!("ffmpeg failed: {}", truncate_output(&r.stderr, 800))),
             Err(e) => err_result(self.name(), e),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_id_validation_blocks_shell_injection() {
+        assert!(is_safe_desktop_id("firefox.desktop"));
+        assert!(is_safe_desktop_id("org.gnome.Nautilus.desktop"));
+        assert!(!is_safe_desktop_id("firefox; touch /tmp/pwned"));
+        assert!(!is_safe_desktop_id("$(whoami).desktop"));
+        assert!(!is_safe_desktop_id("../evil.desktop"));
+        assert!(!is_safe_desktop_id(".desktop"));
     }
 }

@@ -113,9 +113,19 @@ impl Tool for ReadFileTool {
             Ok(_) => return err_result(self.name(), format!("File not found: '{raw}'")),
             Err(e) => return err_result(self.name(), e),
         };
+        const MAX_READ_BYTES: u64 = 128 * 1024;
         let max_lines = arg_i64(args, "max_lines").unwrap_or(200).clamp(1, 1000) as usize;
-        match fs::read_to_string(&path) {
-            Ok(text) => {
+        use tokio::io::AsyncReadExt;
+        match tokio::fs::File::open(&path).await {
+            Ok(file) => {
+                let mut buf = Vec::new();
+                if let Err(e) = file.take(MAX_READ_BYTES).read_to_end(&mut buf).await {
+                    return err_result(
+                        self.name(),
+                        format!("Failed to read '{}': {e}", path.display()),
+                    );
+                }
+                let text = String::from_utf8_lossy(&buf);
                 let lines: Vec<&str> = text.lines().take(max_lines).collect();
                 ok_result(
                     self.name(),
@@ -159,20 +169,27 @@ impl Tool for WriteFileTool {
         let Some(content) = arg_str(args, "content") else {
             return err_result(self.name(), "Missing required 'content'.");
         };
+        const MAX_WRITE_BYTES: usize = 2 * 1024 * 1024;
+        if content.len() > MAX_WRITE_BYTES {
+            return err_result(
+                self.name(),
+                format!("Content exceeds 2 MiB limit ({} bytes).", content.len()),
+            );
+        }
         let path = match resolve_home_path(raw, None) {
             Ok(p) => p,
             Err(e) => return err_result(self.name(), e),
         };
         if let Some(parent) = path.parent() {
-            if let Err(e) = fs::create_dir_all(parent) {
+            if let Err(e) = tokio::fs::create_dir_all(parent).await {
                 return err_result(self.name(), format!("Failed to create parent dir: {e}"));
             }
         }
-        if let Err(e) = fs::write(&path, content) {
+        if let Err(e) = tokio::fs::write(&path, content).await {
             return err_result(self.name(), format!("Failed to write '{}': {e}", path.display()));
         }
         if arg_bool(args, "executable").unwrap_or(false) {
-            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o755));
+            let _ = tokio::fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).await;
         }
         let mut meta = Map::new();
         if let Some(parent) = path.parent() {
@@ -218,13 +235,24 @@ impl Tool for RunShellCommandTool {
         let Some(command) = arg_str(args, "command").filter(|s| !s.trim().is_empty()) else {
             return err_result(self.name(), "Missing required 'command'.");
         };
+        if is_catastrophic_command(command) {
+            return err_result(
+                self.name(),
+                "Blocked potentially catastrophic shell command.",
+            );
+        }
         let wd_raw = arg_str(args, "working_dir").unwrap_or("~");
         let wd = match resolve_home_path(wd_raw, None) {
             Ok(p) if p.is_dir() => p,
             Ok(_) => return err_result(self.name(), format!("Working directory not found: '{wd_raw}'")),
             Err(e) => return err_result(self.name(), e),
         };
-        let timeout_sec = arg_f64(args, "timeout_sec").unwrap_or(30.0).clamp(1.0, 300.0);
+        let raw_timeout = arg_f64(args, "timeout_sec").unwrap_or(30.0);
+        let timeout_sec = if raw_timeout.is_finite() {
+            raw_timeout.clamp(1.0, 300.0)
+        } else {
+            30.0
+        };
 
         let mut cmd = Command::new("bash");
         cmd.arg("-lc")
@@ -233,15 +261,32 @@ impl Tool for RunShellCommandTool {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
+            .process_group(0)
             .kill_on_drop(true);
 
         let child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => return err_result(self.name(), format!("Failed to spawn bash: {e}")),
         };
+        let child_pgid = child.id().map(|pid| pid as libc::pid_t);
+        struct PgidGuard(Option<libc::pid_t>);
+        impl Drop for PgidGuard {
+            fn drop(&mut self) {
+                if let Some(pgid) = self.0.take() {
+                    // SAFETY: sending SIGKILL to the process group we created via process_group(0).
+                    unsafe {
+                        libc::killpg(pgid, libc::SIGKILL);
+                    }
+                }
+            }
+        }
+        let mut pgid_guard = PgidGuard(child_pgid);
 
         let out = match timeout(Duration::from_secs_f64(timeout_sec), child.wait_with_output()).await {
-            Ok(Ok(o)) => o,
+            Ok(Ok(o)) => {
+                pgid_guard.0 = None;
+                o
+            }
             Ok(Err(e)) => return err_result(self.name(), format!("Command error: {e}")),
             Err(_) => {
                 return err_result(
@@ -285,6 +330,24 @@ impl Tool for RunShellCommandTool {
     }
 }
 
+fn is_catastrophic_command(cmd: &str) -> bool {
+    static PATTERNS: OnceLock<Vec<Regex>> = OnceLock::new();
+    let res = PATTERNS.get_or_init(|| {
+        [
+            r"(?i)\brm\s+-[a-z]*r[a-z]*f[a-z]*\s+(/|~|\$HOME)(\s|$|/\*)",
+            r"(?i)\brm\s+-[a-z]*f[a-z]*r[a-z]*\s+(/|~|\$HOME)(\s|$|/\*)",
+            r"(?i)\bmkfs(\.[a-z0-9]+)?\b",
+            r"(?i)\bdd\b.*\bof=/dev/(sd|nvme|vd|hd)",
+            r":\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:",
+            r"(?i)\b(wipefs|fdisk|parted)\b",
+        ]
+        .iter()
+        .filter_map(|p| Regex::new(p).ok())
+        .collect()
+    });
+    res.iter().any(|re| re.is_match(cmd))
+}
+
 struct FetchUrlTool {
     client: Client,
 }
@@ -295,7 +358,7 @@ impl FetchUrlTool {
             .timeout(Duration::from_secs(15))
             .user_agent("Mozilla/5.0 (X11; Linux x86_64) CHAMPO/0.1")
             .build()
-            .expect("failed to build fetch_url reqwest client");
+            .unwrap_or_else(|_| Client::new());
         Self { client }
     }
 }

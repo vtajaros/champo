@@ -277,23 +277,27 @@ async fn send_tether_op(op: &str, mut fields: Map<String, Value>) -> Result<Valu
 
     let mut reader = BufReader::new(r);
     let mut buf = String::new();
-    loop {
-        buf.clear();
-        let n = timeout(Duration::from_secs(3), reader.read_line(&mut buf))
-            .await
-            .map_err(|_| "Timed out waiting for Tether response".to_string())?
-            .map_err(|e| e.to_string())?;
-        if n == 0 {
-            return Err("Tether closed connection before responding.".to_string());
-        }
-        if let Ok(val) = serde_json::from_str::<Value>(buf.trim()) {
-            if val.get("type").and_then(Value::as_str) == Some("response")
-                && val.get("req_id").and_then(Value::as_str) == Some(req_id.as_str())
-            {
-                return Ok(val);
+    timeout(Duration::from_secs(3), async {
+        loop {
+            buf.clear();
+            let n = reader.read_line(&mut buf).await.map_err(|e| e.to_string())?;
+            if n == 0 {
+                return Err("Tether closed connection before responding.".to_string());
+            }
+            if buf.len() > 1024 * 1024 {
+                return Err("Tether response line exceeded 1 MiB limit.".to_string());
+            }
+            if let Ok(val) = serde_json::from_str::<Value>(buf.trim()) {
+                if val.get("type").and_then(Value::as_str) == Some("response")
+                    && val.get("req_id").and_then(Value::as_str) == Some(req_id.as_str())
+                {
+                    return Ok(val);
+                }
             }
         }
-    }
+    })
+    .await
+    .map_err(|_| "Timed out waiting for Tether response".to_string())?
 }
 
 async fn read_tether_snapshot() -> Result<Value, String> {
@@ -349,10 +353,10 @@ impl Tool for TetherAddTimerTool {
         let Some(secs) = arg_i64(args, "duration_seconds").filter(|&s| (1..=86400).contains(&s)) else {
             return err_result(self.name(), "duration_seconds must be between 1 and 86400.");
         };
-        let label = arg_str(args, "label").unwrap_or("");
+        let label = arg_str(args, "label").map(str::trim).unwrap_or("");
         let kind = arg_str(args, "kind").unwrap_or("timer");
         let mut fields = Map::new();
-        fields.insert("duration_seconds".into(), json!(secs));
+        fields.insert("duration_ms".into(), json!(secs * 1000));
         fields.insert("label".into(), json!(label));
         fields.insert("kind".into(), json!(kind));
         match send_tether_op("timer.add", fields).await {

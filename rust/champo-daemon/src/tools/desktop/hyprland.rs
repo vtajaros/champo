@@ -138,6 +138,15 @@ impl Tool for FocusWindowTool {
             }
             format!("address:{addr}")
         } else if let Some(cls) = arg_str(args, "window_class").map(str::trim).filter(|s| !s.is_empty()) {
+            if !cls
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            {
+                return err_result(
+                    self.name(),
+                    format!("Invalid window_class (allowed: A-Z, a-z, 0-9, ., _, -): '{cls}'"),
+                );
+            }
             format!("class:^{cls}$")
         } else {
             return err_result(self.name(), "Provide either 'address' or 'window_class'.");

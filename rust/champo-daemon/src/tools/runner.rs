@@ -80,18 +80,25 @@ pub async fn run_exec(
         .spawn()
         .map_err(|e| format!("Failed to spawn '{}': {e}", argv[0]))?;
 
-    if let Some(input) = stdin_bytes {
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(input).await;
-            drop(stdin);
-        }
-    }
-
-    let dur = Duration::from_secs_f64(timeout_sec.max(0.1));
-    let output = timeout(dur, child.wait_with_output())
-        .await
-        .map_err(|_| format!("Command '{}' timed out after {:.1}s", argv[0], timeout_sec))?
-        .map_err(|e| format!("Failed waiting for '{}': {e}", argv[0]))?;
+    let stdin_pipe = child.stdin.take();
+    let dur = Duration::from_secs_f64(if timeout_sec.is_finite() {
+        timeout_sec.max(0.1)
+    } else {
+        DEFAULT_TIMEOUT_SEC
+    });
+    let output = timeout(dur, async move {
+        let write_fut = async move {
+            if let (Some(input), Some(mut stdin)) = (stdin_bytes, stdin_pipe) {
+                let _ = stdin.write_all(input).await;
+                let _ = stdin.shutdown().await;
+            }
+        };
+        let (_, wait_res) = tokio::join!(write_fut, child.wait_with_output());
+        wait_res
+    })
+    .await
+    .map_err(|_| format!("Command '{}' timed out after {:.1}s", argv[0], timeout_sec))?
+    .map_err(|e| format!("Failed waiting for '{}': {e}", argv[0]))?;
 
     Ok(CommandResult {
         returncode: output.status.code().unwrap_or(-1),
@@ -136,25 +143,60 @@ pub fn resolve_home_path(raw_path: &str, home_override: Option<&Path>) -> Result
     };
 
     // Canonicalize existing path or nearest existing ancestor (for write_file targets).
-    let resolved = if candidate.exists() {
-        fs::canonicalize(&candidate).unwrap_or(candidate)
+    let resolved = if let Ok(meta) = fs::symlink_metadata(&candidate) {
+        if meta.file_type().is_symlink() {
+            // Must resolve symlink target (reject dangling symlinks or escapes).
+            fs::canonicalize(&candidate).map_err(|_| {
+                format!("Path '{raw_path}' is an unresolvable or dangling symlink.")
+            })?
+        } else {
+            fs::canonicalize(&candidate)
+                .map_err(|e| format!("Failed to resolve path '{raw_path}': {e}"))?
+        }
     } else {
         let mut cur = candidate.as_path();
         let mut suffix_parts = Vec::new();
-        while !cur.exists() {
-            if let Some(name) = cur.file_name() {
-                suffix_parts.push(name.to_os_string());
+        while fs::symlink_metadata(cur).is_err() {
+            match cur.file_name() {
+                Some(name) => suffix_parts.push(name.to_os_string()),
+                None => {
+                    return Err(format!(
+                        "Path '{raw_path}' escapes home directory '{}'.",
+                        home.display()
+                    ));
+                }
             }
             match cur.parent() {
                 Some(parent) => cur = parent,
                 None => break,
             }
         }
-        let mut base = fs::canonicalize(cur).unwrap_or_else(|_| cur.to_path_buf());
-        for part in suffix_parts.into_iter().rev() {
-            base.push(part);
+        // Reject any lexical parent-dir traversal in the candidate before canonicalizing ancestor.
+        if candidate
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            // Still allow safe `..` only if every ancestor up to `cur` is canonicalized and
+            // suffix contains no `..` (which `file_name()` guarantees, except `cur` itself).
+            let mut base = fs::canonicalize(cur)
+                .map_err(|e| format!("Failed to resolve ancestor for '{raw_path}': {e}"))?;
+            for part in suffix_parts.into_iter().rev() {
+                if part == ".." || part == "." {
+                    return Err(format!(
+                        "Path '{raw_path}' contains invalid traversal component."
+                    ));
+                }
+                base.push(part);
+            }
+            base
+        } else {
+            let mut base = fs::canonicalize(cur)
+                .map_err(|e| format!("Failed to resolve ancestor for '{raw_path}': {e}"))?;
+            for part in suffix_parts.into_iter().rev() {
+                base.push(part);
+            }
+            base
         }
-        base
     };
 
     if !resolved.starts_with(&home) {
@@ -164,4 +206,30 @@ pub fn resolve_home_path(raw_path: &str, home_override: Option<&Path>) -> Result
         ));
     }
     Ok(resolved)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn resolve_home_path_blocks_dangling_symlink_escape() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let link = home.join("escape_link");
+        symlink("/etc/nonexistent_champo_target", &link).unwrap();
+        let err = resolve_home_path("escape_link", Some(home)).unwrap_err();
+        assert!(err.contains("symlink"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn resolve_home_path_blocks_parent_escape() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        assert!(resolve_home_path("/etc/passwd", Some(home)).is_err());
+        assert!(resolve_home_path("../../etc/passwd", Some(home)).is_err());
+        let ok = resolve_home_path("notes/new_file.md", Some(home)).unwrap();
+        assert!(ok.starts_with(fs::canonicalize(home).unwrap()));
+    }
 }

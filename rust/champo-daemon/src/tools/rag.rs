@@ -128,14 +128,20 @@ fn walk_note_files(dir: &Path, out: &mut Vec<PathBuf>) {
         return;
     };
     for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
         let path = entry.path();
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        if path.is_dir() {
+        if ft.is_dir() {
             if !SKIP_DIRS.contains(&name_str.as_ref()) {
                 walk_note_files(&path, out);
             }
-        } else if path.is_file() {
+        } else if ft.is_file() {
             if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
                 if matches!(ext.to_ascii_lowercase().as_str(), "md" | "txt") {
                     out.push(path);
@@ -161,7 +167,8 @@ impl LocalKnowledgeIndex {
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA foreign_keys=ON;
-             PRAGMA synchronous=NORMAL;",
+             PRAGMA synchronous=NORMAL;
+             PRAGMA busy_timeout=5000;",
         )
         .map_err(|e| ChampoError::unknown(format!("knowledge.db pragma error: {e}")))?;
         for stmt in RAG_SCHEMA {
@@ -203,13 +210,19 @@ impl LocalKnowledgeIndex {
 
             let mut seen = HashSet::new();
             let mut indexed = 0usize;
+            let tx = conn
+                .unchecked_transaction()
+                .map_err(|e| ChampoError::unknown(e.to_string()))?;
             for path in discovered {
                 let p_str = path.to_string_lossy().into_owned();
                 seen.insert(p_str.clone());
                 let Ok(meta) = fs::metadata(&path) else {
                     continue;
                 };
-                let mtime_ns = meta.mtime() * 1_000_000_000 + meta.mtime_nsec();
+                let mtime_ns = meta
+                    .mtime()
+                    .saturating_mul(1_000_000_000)
+                    .saturating_add(meta.mtime_nsec());
                 let size_bytes = meta.size() as i64;
                 if existing.get(&p_str) == Some(&(mtime_ns, size_bytes)) {
                     continue;
@@ -218,13 +231,13 @@ impl LocalKnowledgeIndex {
                     continue;
                 };
                 let chunks = chunk_markdown(&text);
-                let _ = conn.execute("DELETE FROM files WHERE path = ?1", params![p_str]);
-                let _ = conn.execute(
+                let _ = tx.execute("DELETE FROM files WHERE path = ?1", params![p_str]);
+                let _ = tx.execute(
                     "INSERT INTO files (path, mtime_ns, size_bytes) VALUES (?1, ?2, ?3)",
                     params![p_str, mtime_ns, size_bytes],
                 );
                 for (heading, content) in chunks {
-                    let _ = conn.execute(
+                    let _ = tx.execute(
                         "INSERT INTO chunks (path, heading, content) VALUES (?1, ?2, ?3)",
                         params![p_str, heading, content],
                     );
@@ -234,9 +247,10 @@ impl LocalKnowledgeIndex {
 
             for old_path in existing.keys() {
                 if !seen.contains(old_path) {
-                    let _ = conn.execute("DELETE FROM files WHERE path = ?1", params![old_path]);
+                    let _ = tx.execute("DELETE FROM files WHERE path = ?1", params![old_path]);
                 }
             }
+            tx.commit().map_err(|e| ChampoError::unknown(e.to_string()))?;
             Ok(indexed)
         })
         .await
@@ -374,30 +388,103 @@ impl Tool for ReadNoteTool {
         })
     }
     async fn execute(&self, args: &Map<String, Value>) -> ToolResult {
+        const MAX_NOTE_READ_BYTES: u64 = 128 * 1024;
         let Some(raw) = arg_str(args, "path").map(str::trim).filter(|s| !s.is_empty()) else {
             return err_result(self.name(), "Missing required 'path' argument.");
         };
         let max_chars = arg_i64(args, "max_chars").unwrap_or(4000).clamp(200, 16000) as usize;
-        let resolved = match resolve_home_path(raw, None) {
-            Ok(p) if p.is_file() => p,
-            _ => {
-                let mut found = None;
-                for dir in &self.knowledge_dirs {
-                    let cand = dir.join(raw);
-                    if cand.is_file() {
-                        found = Some(cand);
+        let canonical_dirs: Vec<PathBuf> = self
+            .knowledge_dirs
+            .iter()
+            .filter_map(|d| fs::canonicalize(d).ok())
+            .collect();
+
+        let is_allowed_note = |p: &Path| -> bool {
+            let ext_ok = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("txt"))
+                .unwrap_or(false);
+            ext_ok && p.is_file() && canonical_dirs.iter().any(|d| p.starts_with(d))
+        };
+
+        let mut resolved: Option<PathBuf> = None;
+        if let Ok(p) = resolve_home_path(raw, None) {
+            if let Ok(canon) = fs::canonicalize(&p) {
+                if is_allowed_note(&canon) {
+                    resolved = Some(canon);
+                }
+            }
+        }
+        if resolved.is_none() && !Path::new(raw).is_absolute() {
+            for dir in &canonical_dirs {
+                let cand = dir.join(raw);
+                if let Ok(canon) = fs::canonicalize(&cand) {
+                    if is_allowed_note(&canon) {
+                        resolved = Some(canon);
                         break;
                     }
                 }
-                match found {
-                    Some(p) => p,
-                    None => return err_result(self.name(), format!("Note not found: '{raw}'.")),
-                }
             }
+        }
+        let Some(resolved) = resolved else {
+            return err_result(
+                self.name(),
+                format!("Note not found inside allowed knowledge directories (.md/.txt only): '{raw}'."),
+            );
         };
-        match fs::read_to_string(&resolved) {
-            Ok(text) => ok_result(self.name(), truncate_output(&text, max_chars)),
+
+        use tokio::io::AsyncReadExt;
+        match tokio::fs::File::open(&resolved).await {
+            Ok(file) => {
+                let mut buf = Vec::new();
+                if let Err(e) = file.take(MAX_NOTE_READ_BYTES).read_to_end(&mut buf).await {
+                    return err_result(self.name(), format!("Failed to read note: {e}"));
+                }
+                let text = String::from_utf8_lossy(&buf);
+                ok_result(self.name(), truncate_output(&text, max_chars))
+            }
             Err(e) => err_result(self.name(), format!("Failed to read note: {e}")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn read_note_blocks_traversal_and_non_note_extensions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let notes_dir = tmp.path().join("notes");
+        fs::create_dir_all(&notes_dir).unwrap();
+        fs::write(notes_dir.join("ok.md"), "# Hello Note").unwrap();
+        fs::write(notes_dir.join("secret.env"), "API_KEY=secret").unwrap();
+
+        let tool = ReadNoteTool {
+            knowledge_dirs: vec![notes_dir.clone()],
+        };
+
+        // Allowed .md inside knowledge_dir
+        let mut args = Map::new();
+        args.insert("path".into(), json!("ok.md"));
+        let res = tool.execute(&args).await;
+        assert!(res.ok, "expected ok.md to succeed: {}", res.content);
+        assert!(res.content.contains("Hello Note"));
+
+        // Reject absolute /etc/passwd traversal
+        let mut args_etc = Map::new();
+        args_etc.insert("path".into(), json!("/etc/passwd"));
+        assert!(!tool.execute(&args_etc).await.ok);
+
+        // Reject relative .. traversal
+        let mut args_rel = Map::new();
+        args_rel.insert("path".into(), json!("../../../../etc/passwd"));
+        assert!(!tool.execute(&args_rel).await.ok);
+
+        // Reject non-.md/.txt inside knowledge_dir
+        let mut args_env = Map::new();
+        args_env.insert("path".into(), json!("secret.env"));
+        assert!(!tool.execute(&args_env).await.ok);
     }
 }

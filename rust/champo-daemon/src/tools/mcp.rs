@@ -83,6 +83,7 @@ impl McpStdioClient {
                 }
                 line.clear();
             }
+            pending_reader.lock().await.clear();
         });
 
         let client = Arc::new(Self {
@@ -136,10 +137,17 @@ impl McpStdioClient {
             let _ = stdin.flush().await;
         }
 
-        let resp = timeout(MCP_REQUEST_TIMEOUT, rx)
-            .await
-            .map_err(|_| format!("MCP request '{method}' timed out"))?
-            .map_err(|_| format!("MCP server '{}' closed", self.name))?;
+        let resp = match timeout(MCP_REQUEST_TIMEOUT, rx).await {
+            Ok(Ok(v)) => v,
+            Ok(Err(_)) => {
+                self.pending.lock().await.remove(&id);
+                return Err(format!("MCP server '{}' closed", self.name));
+            }
+            Err(_) => {
+                self.pending.lock().await.remove(&id);
+                return Err(format!("MCP request '{method}' timed out"));
+            }
+        };
 
         if let Some(err) = resp.get("error") {
             return Err(format!("MCP error: {err}"));
@@ -163,7 +171,8 @@ impl McpStdioClient {
                 json!({"name": name, "arguments": Value::Object(arguments.clone())}),
             )
             .await?;
-        if let Some(arr) = res.get("content").and_then(Value::as_array) {
+        let is_err = res.get("isError").and_then(Value::as_bool).unwrap_or(false);
+        let text = if let Some(arr) = res.get("content").and_then(Value::as_array) {
             let parts: Vec<String> = arr
                 .iter()
                 .map(|item| {
@@ -175,10 +184,18 @@ impl McpStdioClient {
                 })
                 .collect();
             if !parts.is_empty() {
-                return Ok(parts.join("\n"));
+                parts.join("\n")
+            } else {
+                res.to_string()
             }
+        } else {
+            res.to_string()
+        };
+        if is_err {
+            Err(text)
+        } else {
+            Ok(text)
         }
-        Ok(res.to_string())
     }
 
     pub async fn close(&self) {
@@ -237,8 +254,8 @@ impl McpManager {
                 continue;
             }
             match McpStdioClient::connect(cfg).await {
-                Ok(client) => {
-                    if let Ok(tools) = client.list_tools().await {
+                Ok(client) => match client.list_tools().await {
+                    Ok(tools) => {
                         let count = tools.len();
                         for t in tools {
                             let Some(remote_name) = t.get("name").and_then(Value::as_str) else {
@@ -267,9 +284,13 @@ impl McpManager {
                             }));
                         }
                         info!(server = %cfg.name, tools = count, "Connected MCP server");
+                        self.clients.lock().await.push(client);
                     }
-                    self.clients.lock().await.push(client);
-                }
+                    Err(err) => {
+                        warn!(server = %cfg.name, error = %err, "MCP list_tools failed; closing client");
+                        client.close().await;
+                    }
+                },
                 Err(err) => {
                     warn!(server = %cfg.name, error = %err, "Failed to connect MCP server");
                 }
