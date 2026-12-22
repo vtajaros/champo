@@ -1,15 +1,14 @@
 [Unit]
 Description=CHAMPO AI Desktop Assistant Daemon
 PartOf=graphical-session.target
-After=graphical-session.target
+Requires=champo.socket
+After=champo.socket graphical-session.target
 
 [Service]
 Type=simple
 Environment=PYTHONUNBUFFERED=1
+Environment=CHAMPO_IDLE_TIMEOUT_SEC=900
 EnvironmentFile=-%h/.config/champo/secrets.env
-ExecStart=%h/.local/share/champo/.venv/bin/champo-daemon
+ExecStart=/home/delata/Shared/Projects/champo/.venv/bin/champo-daemon
 Restart=on-failure
 RestartSec=2s
-
-[Install]
-WantedBy=graphical-session.target

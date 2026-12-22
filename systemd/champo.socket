@@ -1,0 +1,9 @@
+[Unit]
+Description=CHAMPO AI Desktop Assistant IPC Socket
+
+[Socket]
+ListenStream=%t/champo.sock
+SocketMode=0600
+
+[Install]
+WantedBy=sockets.target

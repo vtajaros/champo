@@ -1,11 +1,12 @@
 [Unit]
 Description=CHAMPO Always-On 'Hey Champo' Native Rust Wake Listener (champo-ear)
 PartOf=graphical-session.target
-After=graphical-session.target champo.service pipewire.service
+After=graphical-session.target champo.socket pipewire.service
 
 [Service]
 Type=simple
-ExecStart=%h/Shared/Projects/champo/rust/target/release/champo-ear
+Environment=CHAMPO_EAR_ON_DEMAND=1
+ExecStart=/home/delata/Shared/Projects/champo/rust/target/release/champo-ear
 Restart=on-failure
 RestartSec=2s
 

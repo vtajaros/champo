@@ -383,7 +383,14 @@ fn run(cfg: EarConfig) -> Result<(), String> {
         cfg.enroll_dir.display()
     );
 
-    let ipc = EarIpcClient::start(socket_path);
+    let on_demand = env::var("CHAMPO_EAR_ON_DEMAND")
+        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+        .unwrap_or(true);
+    let ipc = if on_demand {
+        EarIpcClient::start_on_demand(socket_path)
+    } else {
+        EarIpcClient::start(socket_path)
+    };
     let mut voiceprint = VoiceprintMatcher::new(cfg.enroll_dir.clone());
     let mut vad = AdaptiveVoiceVad::new();
     let mut capture = CaptureState::new(cfg.silence_ms, cfg.max_utterance_ms);

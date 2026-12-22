@@ -16,6 +16,10 @@ Item {
         return "/run/user/1000/champo.sock";
     }
 
+    property bool autoConnect: true
+    property bool _wantConnected: autoConnect
+    property var _pendingSends: []
+
     property bool connected: false
     property string state: "IDLE"
     property string stateReason: ""
@@ -135,10 +139,36 @@ Item {
         interval: root._reconnectDelayMs
         repeat: false
         onTriggered: {
-            if (!champoSocket.connected) {
+            if (root._wantConnected && !champoSocket.connected) {
                 champoSocket.connected = false;
                 champoSocket.connected = true;
             }
+        }
+    }
+
+    function ensureConnected() {
+        root._wantConnected = true;
+        if (!champoSocket.connected) {
+            reconnectTimer.stop();
+            root._reconnectDelayMs = 500;
+            champoSocket.connected = false;
+            champoSocket.connected = true;
+        }
+    }
+
+    function disconnectIdle() {
+        root._wantConnected = false;
+        reconnectTimer.stop();
+        root._pendingSends = [];
+    }
+
+    function _flushPendingSends() {
+        if (!champoSocket.connected || root._pendingSends.length === 0) return;
+        var q = root._pendingSends;
+        root._pendingSends = [];
+        for (var i = 0; i < q.length; i++) {
+            var item = q[i];
+            root.send(item.op, item.fields, item.callback);
         }
     }
 
@@ -150,6 +180,7 @@ Item {
     }
 
     function _scheduleReconnect() {
+        if (!root._wantConnected) return;
         if (reconnectTimer.running) return;
         reconnectTimer.interval = root._reconnectDelayMs;
         reconnectTimer.start();
@@ -169,7 +200,7 @@ Item {
     Socket {
         id: champoSocket
         path: root.socketPath
-        connected: true
+        connected: root._wantConnected
 
         onConnectionStateChanged: {
             root.connected = champoSocket.connected;
@@ -179,17 +210,22 @@ Item {
                 root.lastError = "";
                 root._pendingTurnError = "";
                 root.send("client.hello", { role: "ui", subscribe: null });
+                root._flushPendingSends();
             } else {
                 root.ttsLevel = 0.0;
                 root._failPendingCallbacks("Disconnected from champo-daemon");
-                root._scheduleReconnect();
+                if (root._wantConnected) {
+                    root._scheduleReconnect();
+                }
             }
         }
 
         onError: function(err) {
             root.connected = false;
             root._failPendingCallbacks("Socket error");
-            root._scheduleReconnect();
+            if (root._wantConnected) {
+                root._scheduleReconnect();
+            }
         }
 
         parser: SplitParser {
@@ -580,6 +616,11 @@ Item {
 
     function send(op, fields, callback) {
         if (!champoSocket.connected) {
+            if (!root.autoConnect && op !== "client.hello") {
+                root._pendingSends.push({ op: op, fields: fields || {}, callback: callback || null });
+                root.ensureConnected();
+                return "pending";
+            }
             if (callback) callback(false, null, "champo-daemon is offline", "NETWORK");
             return "";
         }

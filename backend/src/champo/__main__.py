@@ -13,6 +13,7 @@ from typing import Any
 
 from champo.config import ChampoConfig
 from champo.core.fsm import AssistantFSM
+from champo.core.models import AssistantState
 from champo.core.orchestrator import Orchestrator
 from champo.ipc.server import ChampoIPCServer
 from champo.providers.gemini_provider import GeminiProvider
@@ -189,8 +190,28 @@ def build_runtime(
     return orchestrator, server, provider_manager
 
 
-async def run_daemon(config: ChampoConfig | None = None) -> None:
-    """Start the CHAMPO Unix socket daemon and serve until SIGINT/SIGTERM."""
+async def _notify_quickshell_wake() -> None:
+    """Best-effort notify Quickshell so ChampoClient attaches when woken by voice."""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "quickshell",
+            "ipc",
+            "call",
+            "champo",
+            "connect",
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        await asyncio.wait_for(proc.wait(), timeout=3.0)
+    except Exception:
+        pass
+
+
+async def run_daemon(
+    config: ChampoConfig | None = None,
+    idle_timeout_sec: float | None = None,
+) -> None:
+    """Start the CHAMPO Unix socket daemon and serve until SIGINT/SIGTERM or idle timeout."""
     orchestrator, server, provider_manager, knowledge_index, mcp_manager = (
         _build_runtime_components(config)
     )
@@ -226,11 +247,61 @@ async def run_daemon(config: ChampoConfig | None = None) -> None:
         interval_sec=float(os.environ.get("CHAMPO_GMAIL_POLL_INTERVAL_SEC", "300"))
     )
     gmail_notifier.start()
-    logger.info("CHAMPO daemon listening on %s", server.socket_path)
+    logger.info(
+        "CHAMPO daemon listening on %s (socket_activated=%s)",
+        server.socket_path,
+        server.socket_activated,
+    )
+
+    if idle_timeout_sec is None:
+        env_timeout = os.environ.get("CHAMPO_IDLE_TIMEOUT_SEC")
+        if env_timeout is not None and env_timeout.strip():
+            idle_timeout_sec = max(0.0, float(env_timeout))
+        elif server.socket_activated:
+            idle_timeout_sec = 900.0
+        else:
+            idle_timeout_sec = 0.0
+
+    idle_task: asyncio.Task[None] | None = None
+    if idle_timeout_sec > 0:
+        check_interval = min(30.0, max(1.0, idle_timeout_sec / 4.0))
+
+        async def _idle_watchdog() -> None:
+            while not stop_event.is_set():
+                await asyncio.sleep(check_interval)
+                if server.idle_seconds < idle_timeout_sec:
+                    continue
+                if orchestrator.fsm.state != AssistantState.IDLE:
+                    server.touch_activity()
+                    continue
+                if orchestrator.confirmation_gate.list_pending():
+                    server.touch_activity()
+                    continue
+                logger.info(
+                    "Idle timeout reached (%.0fs); sleeping until next wake",
+                    server.idle_seconds,
+                )
+                stop_event.set()
+                return
+
+        idle_task = asyncio.create_task(_idle_watchdog(), name="champo-idle-watchdog")
+
+    wake_notify_task: asyncio.Task[None] | None = None
+    if server.socket_activated:
+        wake_notify_task = asyncio.create_task(_notify_quickshell_wake())
+
     # Kokoro TTS loads lazily on first spoken reply and auto-unloads after 5m idle.
     try:
         await stop_event.wait()
     finally:
+        if idle_task is not None and not idle_task.done():
+            idle_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await idle_task
+        if wake_notify_task is not None and not wake_notify_task.done():
+            wake_notify_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await wake_notify_task
         for sig in installed_signals:
             loop.remove_signal_handler(sig)
         logger.info("Shutting down CHAMPO daemon...")
@@ -259,6 +330,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Override Unix domain socket path (defaults to $XDG_RUNTIME_DIR/champo.sock).",
     )
+    parser.add_argument(
+        "--idle-timeout",
+        type=float,
+        default=None,
+        help="Exit cleanly after N idle seconds (0 disables; defaults to 900s when socket-activated).",
+    )
     return parser.parse_args(argv)
 
 
@@ -285,7 +362,7 @@ def main(argv: list[str] | None = None) -> None:
         cfg = cfg.model_copy(update=updates)
 
     with contextlib.suppress(KeyboardInterrupt):
-        asyncio.run(run_daemon(cfg))
+        asyncio.run(run_daemon(cfg, idle_timeout_sec=args.idle_timeout))
 
 
 if __name__ == "__main__":

@@ -6,7 +6,7 @@ use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -97,10 +97,13 @@ struct ChatCancel {
 /// Runs a background reader/reconnect thread that keeps `assistant_state` synchronized
 /// for echo-guard suppression while never subscribing to `chat.chunk`.
 pub struct EarIpcClient {
+    socket_path: PathBuf,
+    on_demand: bool,
     assistant_state: Arc<Mutex<AssistantState>>,
     awaiting_followup: Arc<AtomicBool>,
     followup_ready_at: Arc<Mutex<Option<Instant>>>,
     writer: Arc<Mutex<Option<UnixStream>>>,
+    reader_handoff: Arc<(Mutex<Option<UnixStream>>, Condvar)>,
     shutdown: Arc<AtomicBool>,
     req_seq: AtomicU64,
     worker: Option<JoinHandle<()>>,
@@ -108,37 +111,64 @@ pub struct EarIpcClient {
 
 impl EarIpcClient {
     pub fn start(socket_path: PathBuf) -> Self {
+        Self::start_with_mode(socket_path, false)
+    }
+
+    /// Starts in lazy/on-demand mode: never connects until a voice event is sent,
+    /// allowing `champo.socket` to keep `champo-daemon` asleep at 0 MB RAM while idle.
+    pub fn start_on_demand(socket_path: PathBuf) -> Self {
+        Self::start_with_mode(socket_path, true)
+    }
+
+    fn start_with_mode(socket_path: PathBuf, on_demand: bool) -> Self {
         let assistant_state = Arc::new(Mutex::new(AssistantState::Idle));
         let awaiting_followup = Arc::new(AtomicBool::new(false));
         let followup_ready_at = Arc::new(Mutex::new(None));
         let writer = Arc::new(Mutex::new(None));
+        let reader_handoff = Arc::new((Mutex::new(None), Condvar::new()));
         let shutdown = Arc::new(AtomicBool::new(false));
 
+        let path_bg = socket_path.clone();
         let state_bg = Arc::clone(&assistant_state);
         let awaiting_bg = Arc::clone(&awaiting_followup);
         let followup_bg = Arc::clone(&followup_ready_at);
         let writer_bg = Arc::clone(&writer);
+        let handoff_bg = Arc::clone(&reader_handoff);
         let shutdown_bg = Arc::clone(&shutdown);
 
         let worker = thread::Builder::new()
             .name("champo-ear-ipc".to_string())
             .spawn(move || {
-                connection_loop(
-                    socket_path,
-                    state_bg,
-                    awaiting_bg,
-                    followup_bg,
-                    writer_bg,
-                    shutdown_bg,
-                );
+                if on_demand {
+                    on_demand_reader_loop(
+                        handoff_bg,
+                        state_bg,
+                        awaiting_bg,
+                        followup_bg,
+                        writer_bg,
+                        shutdown_bg,
+                    );
+                } else {
+                    connection_loop(
+                        path_bg,
+                        state_bg,
+                        awaiting_bg,
+                        followup_bg,
+                        writer_bg,
+                        shutdown_bg,
+                    );
+                }
             })
             .expect("failed to spawn champo-ear-ipc thread");
 
         Self {
+            socket_path,
+            on_demand,
             assistant_state,
             awaiting_followup,
             followup_ready_at,
             writer,
+            reader_handoff,
             shutdown,
             req_seq: AtomicU64::new(0),
             worker: Some(worker),
@@ -198,10 +228,49 @@ impl EarIpcClient {
         format!("ear-{n}")
     }
 
+    fn connect_on_demand(&self) -> Result<(), String> {
+        let stream = UnixStream::connect(&self.socket_path)
+            .map_err(|e| format!("failed to connect to {}: {e}", self.socket_path.display()))?;
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+        let mut write_half = stream
+            .try_clone()
+            .map_err(|e| format!("socket clone error: {e}"))?;
+
+        let hello = ClientHello {
+            op: "client.hello",
+            req_id: "ear-hello",
+            role: "ear",
+            subscribe: &["state.changed", "tts.speaking"],
+        };
+        let mut hello_line =
+            serde_json::to_string(&hello).map_err(|e| format!("json serialize error: {e}"))?;
+        hello_line.push('\n');
+        write_half
+            .write_all(hello_line.as_bytes())
+            .and_then(|()| write_half.flush())
+            .map_err(|e| format!("handshake write error: {e}"))?;
+
+        {
+            let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(write_half);
+        }
+        {
+            let (lock, cvar) = &*self.reader_handoff;
+            let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *slot = Some(stream);
+            cvar.notify_one();
+        }
+        Ok(())
+    }
+
     fn send_serialized<T: Serialize>(&self, payload: &T) -> Result<(), String> {
         let mut line =
             serde_json::to_string(payload).map_err(|e| format!("json serialize error: {e}"))?;
         line.push('\n');
+
+        if self.on_demand && !self.is_connected() {
+            self.connect_on_demand()?;
+        }
 
         let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         let Some(stream) = guard.as_mut() else {
@@ -209,6 +278,19 @@ impl EarIpcClient {
         };
         if let Err(err) = stream.write_all(line.as_bytes()).and_then(|()| stream.flush()) {
             *guard = None;
+            drop(guard);
+            if self.on_demand {
+                self.connect_on_demand()?;
+                let mut guard2 = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(stream2) = guard2.as_mut() else {
+                    return Err("not connected to champo.sock".to_string());
+                };
+                if let Err(err2) = stream2.write_all(line.as_bytes()).and_then(|()| stream2.flush()) {
+                    *guard2 = None;
+                    return Err(format!("socket write error: {err2}"));
+                }
+                return Ok(());
+            }
             return Err(format!("socket write error: {err}"));
         }
         Ok(())
@@ -257,12 +339,20 @@ impl EarIpcClient {
 
     pub fn shutdown(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
+        let (lock, cvar) = &*self.reader_handoff;
+        let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        cvar.notify_all();
     }
 }
 
 impl Drop for EarIpcClient {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
+        {
+            let (lock, cvar) = &*self.reader_handoff;
+            let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            cvar.notify_all();
+        }
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
@@ -322,6 +412,69 @@ fn apply_server_event(
         } else if matches!(next, AssistantState::Processing | AssistantState::Executing) {
             *followup_ready_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
+    }
+}
+
+fn on_demand_reader_loop(
+    handoff: Arc<(Mutex<Option<UnixStream>>, Condvar)>,
+    state_lock: Arc<Mutex<AssistantState>>,
+    awaiting_followup: Arc<AtomicBool>,
+    followup_ready_at: Arc<Mutex<Option<Instant>>>,
+    writer_lock: Arc<Mutex<Option<UnixStream>>>,
+    shutdown: Arc<AtomicBool>,
+) {
+    let (lock, cvar) = &*handoff;
+    while !shutdown.load(Ordering::Relaxed) {
+        let stream = {
+            let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while slot.is_none() && !shutdown.load(Ordering::Relaxed) {
+                slot = cvar.wait(slot).unwrap_or_else(|e| e.into_inner());
+            }
+            slot.take()
+        };
+        let Some(stream) = stream else {
+            break;
+        };
+
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        while !shutdown.load(Ordering::Relaxed) {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => break, // daemon went to sleep / closed socket
+                Ok(_) => {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                        apply_server_event(
+                            &val,
+                            &state_lock,
+                            &awaiting_followup,
+                            &followup_ready_at,
+                        );
+                    }
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue;
+                }
+                Err(_) => break,
+            }
+        }
+
+        {
+            let mut guard = writer_lock.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = None;
+        }
+        *state_lock.lock().unwrap_or_else(|e| e.into_inner()) = AssistantState::Idle;
+        awaiting_followup.store(false, Ordering::SeqCst);
+        *followup_ready_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 

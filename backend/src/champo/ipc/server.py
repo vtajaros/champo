@@ -114,12 +114,45 @@ class ChampoIPCServer(OrchestratorEventSink):
         self._now_ms = now_ms
 
         self._server: asyncio.Server | None = None
+        self._socket_activated: bool = False
+        self._last_activity: float = time.monotonic()
         self._clients: set[_ClientConnection] = set()
         self._client_tasks: set[asyncio.Task[None]] = set()
 
     @property
     def socket_path(self) -> Path:
         return self._socket_path
+
+    @property
+    def socket_activated(self) -> bool:
+        return self._socket_activated
+
+    @property
+    def idle_seconds(self) -> float:
+        return max(0.0, time.monotonic() - self._last_activity)
+
+    def touch_activity(self) -> None:
+        self._last_activity = time.monotonic()
+
+    @staticmethod
+    def _adopt_systemd_socket() -> socket.socket | None:
+        """Adopt FD 3 if launched via systemd socket activation (LISTEN_PID / LISTEN_FDS)."""
+        listen_pid = os.environ.get("LISTEN_PID")
+        listen_fds = os.environ.get("LISTEN_FDS")
+        if not listen_pid or not listen_fds:
+            return None
+        try:
+            if int(listen_pid) != os.getpid() or int(listen_fds) < 1:
+                return None
+        except ValueError:
+            return None
+        # Clear env vars so child processes don't mistake our socket FD for theirs.
+        os.environ.pop("LISTEN_PID", None)
+        os.environ.pop("LISTEN_FDS", None)
+        os.environ.pop("LISTEN_FDNAMES", None)
+        sock = socket.fromfd(3, socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.setblocking(False)
+        return sock
 
     def _cleanup_stale_socket(self) -> None:
         """Probe an existing socket path; unlink if stale, raise RuntimeError if live."""
@@ -156,7 +189,19 @@ class ChampoIPCServer(OrchestratorEventSink):
             probe.close()
 
     async def start(self) -> None:
-        """Bind the Unix domain socket with 0600 permissions and start accepting clients."""
+        """Bind the Unix domain socket (or adopt systemd FD 3) and start accepting clients."""
+        self.touch_activity()
+        inherited = self._adopt_systemd_socket()
+        if inherited is not None:
+            self._socket_activated = True
+            self._server = await asyncio.start_unix_server(
+                self._handle_client,
+                sock=inherited,
+                limit=self._line_limit,
+            )
+            return
+
+        self._socket_activated = False
         self._socket_path.parent.mkdir(parents=True, exist_ok=True)
         self._cleanup_stale_socket()
 
@@ -187,8 +232,9 @@ class ChampoIPCServer(OrchestratorEventSink):
             await self._server.wait_closed()
             self._server = None
 
-        with contextlib.suppress(FileNotFoundError):
-            self._socket_path.unlink()
+        if not self._socket_activated:
+            with contextlib.suppress(FileNotFoundError):
+                self._socket_path.unlink()
 
     def _send_to_client(self, conn: _ClientConnection, payload: dict[str, Any]) -> None:
         """Unicast a single frame to one client; drop it if its bounded queue overflows."""
@@ -198,6 +244,7 @@ class ChampoIPCServer(OrchestratorEventSink):
 
     def _broadcast(self, payload: dict[str, Any]) -> None:
         """Broadcast a single frame to all subscribed clients without head-of-line blocking."""
+        self.touch_activity()
         if not self._clients:
             return
         event_type = payload.get("type")
@@ -269,6 +316,7 @@ class ChampoIPCServer(OrchestratorEventSink):
             name=f"champo-ipc-writer-{conn.client_id}",
         )
         self._clients.add(conn)
+        self.touch_activity()
 
         try:
             # Connection handshake: immediately push authoritative snapshot.
@@ -294,6 +342,7 @@ class ChampoIPCServer(OrchestratorEventSink):
 
                 if not raw_bytes:
                     break
+                self.touch_activity()
 
                 try:
                     line = raw_bytes.decode("utf-8").strip()
