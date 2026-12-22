@@ -1,0 +1,189 @@
+use champo_daemon::config::{default_dotenv_paths, load_dotenv_files, ChampoConfig};
+use champo_daemon::ipc::{serve_ipc, BoundSocket, DaemonRuntime};
+use champo_daemon::secrets::SecretStore;
+use champo_daemon::storage::SqliteMemoryStore;
+use champo_proto::AssistantState;
+use std::env;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::process::Command;
+use tokio::signal::unix::{signal, SignalKind};
+use tokio::sync::watch;
+use tokio::time::{sleep, timeout};
+use tracing::{error, info};
+
+struct CliArgs {
+    dev_tools: bool,
+    socket: Option<PathBuf>,
+    idle_timeout: Option<f64>,
+}
+
+fn parse_args() -> Result<CliArgs, String> {
+    let mut args = env::args().skip(1);
+    let mut dev_tools = false;
+    let mut socket = None;
+    let mut idle_timeout = None;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--dev-tools" => dev_tools = true,
+            "--socket" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "--socket requires a path".to_string())?;
+                socket = Some(PathBuf::from(val));
+            }
+            "--idle-timeout" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "--idle-timeout requires seconds".to_string())?;
+                let parsed: f64 = val
+                    .parse()
+                    .map_err(|_| format!("invalid --idle-timeout value: {val}"))?;
+                idle_timeout = Some(parsed.max(0.0));
+            }
+            "-h" | "--help" => {
+                return Err(
+                    "Usage: champo-daemon [--socket <path>] [--idle-timeout <sec>] [--dev-tools]"
+                        .to_string(),
+                );
+            }
+            other => return Err(format!("unknown argument: {other}")),
+        }
+    }
+
+    Ok(CliArgs {
+        dev_tools,
+        socket,
+        idle_timeout,
+    })
+}
+
+async fn notify_quickshell_wake() {
+    let mut cmd = Command::new("quickshell");
+    cmd.args(["ipc", "call", "champo", "connect"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let _ = timeout(Duration::from_secs(3), cmd.status()).await;
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    let cli = match parse_args() {
+        Ok(c) => c,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return ExitCode::from(2);
+        }
+    };
+
+    load_dotenv_files(&default_dotenv_paths());
+    let mut cfg = ChampoConfig::load(None);
+    if cli.dev_tools {
+        cfg.enable_dev_tools = true;
+    }
+    if let Some(sock) = cli.socket {
+        cfg.socket_path = sock;
+    }
+
+    let store = match SqliteMemoryStore::open(&cfg.db_path) {
+        Ok(s) => s,
+        Err(err) => {
+            error!(error = %err, "Failed to open SQLite memory store");
+            return ExitCode::from(1);
+        }
+    };
+
+    // Start on a fresh empty conversation on daemon startup/reboot while keeping
+    // all previous conversations accessible in History (mirrors Python __main__.py).
+    if let Ok(active) = store.get_or_create_active().await {
+        if let Ok((msgs, _)) = store.list_messages(&active.id, 1, None).await {
+            if !msgs.is_empty() {
+                let _ = store.reset_session(None).await;
+            }
+        }
+    }
+
+    let bound = match BoundSocket::bind(&cfg.socket_path) {
+        Ok(b) => b,
+        Err(err) => {
+            error!(error = %err, "Failed to bind Unix socket");
+            return ExitCode::from(1);
+        }
+    };
+
+    let idle_timeout_sec = cli
+        .idle_timeout
+        .or_else(|| {
+            env::var("CHAMPO_IDLE_TIMEOUT_SEC")
+                .ok()
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .map(|v| v.max(0.0))
+        })
+        .unwrap_or(if bound.socket_activated { 900.0 } else { 0.0 });
+
+    let socket_activated = bound.socket_activated;
+    let runtime = DaemonRuntime::new(cfg, store, SecretStore::new());
+    let (tx_stop, rx_stop) = watch::channel(false);
+
+    if socket_activated {
+        tokio::spawn(notify_quickshell_wake());
+    }
+
+    if idle_timeout_sec > 0.0 {
+        let rt_idle = Arc::clone(&runtime);
+        let tx_idle = tx_stop.clone();
+        let check_interval = Duration::from_secs_f64((idle_timeout_sec / 4.0).clamp(1.0, 30.0));
+        tokio::spawn(async move {
+            loop {
+                sleep(check_interval).await;
+                if *tx_idle.borrow() {
+                    break;
+                }
+                if rt_idle.idle_seconds() < idle_timeout_sec {
+                    continue;
+                }
+                if rt_idle.current_state().await != AssistantState::Idle {
+                    rt_idle.touch_activity();
+                    continue;
+                }
+                info!(
+                    idle_sec = rt_idle.idle_seconds() as u64,
+                    "Idle timeout reached; sleeping until next wake"
+                );
+                let _ = tx_idle.send(true);
+                break;
+            }
+        });
+    }
+
+    let tx_sig = tx_stop.clone();
+    tokio::spawn(async move {
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                if let Some(ref mut s) = sigterm {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+        info!("Shutting down CHAMPO Rust daemon...");
+        let _ = tx_sig.send(true);
+    });
+
+    serve_ipc(bound, runtime, rx_stop).await;
+    ExitCode::SUCCESS
+}

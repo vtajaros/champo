@@ -1,38 +1,8 @@
+pub use champo_proto::{
+    current_uid, encode_ndjson_value as encode_ndjson, resolve_socket_path,
+};
 use serde_json::{json, Map, Value};
 use std::io::{BufRead, Write};
-use std::path::PathBuf;
-
-/// Returns the current process's real Unix user ID.
-pub fn current_uid() -> u32 {
-    // SAFETY: `getuid` is a thread-safe POSIX syscall with no preconditions.
-    unsafe { libc::getuid() }
-}
-
-/// Resolves the CHAMPO Unix domain socket path according to the NDJSON v1 contract:
-/// 1. Explicit CLI `--socket <path>` override
-/// 2. `$XDG_RUNTIME_DIR/champo.sock` (when non-empty)
-/// 3. Fallback `/run/user/<uid>/champo.sock`
-pub fn resolve_socket_path(
-    cli_override: Option<&str>,
-    xdg_runtime_dir: Option<&str>,
-    uid: u32,
-) -> PathBuf {
-    if let Some(path) = cli_override.filter(|p| !p.trim().is_empty()) {
-        return PathBuf::from(path);
-    }
-    if let Some(dir) = xdg_runtime_dir.filter(|d| !d.trim().is_empty()) {
-        return PathBuf::from(dir).join("champo.sock");
-    }
-    PathBuf::from(format!("/run/user/{uid}/champo.sock"))
-}
-
-/// Encodes a JSON value into a single-line NDJSON frame terminated by `\n`.
-pub fn encode_ndjson(payload: &Value) -> Result<String, String> {
-    let mut line =
-        serde_json::to_string(payload).map_err(|e| format!("failed to serialize json: {e}"))?;
-    line.push('\n');
-    Ok(line)
-}
 
 /// Synchronous NDJSON client over any `BufRead` + `Write` pair (e.g. `UnixStream`).
 pub struct NdjsonClient<R: BufRead, W: Write> {
@@ -242,6 +212,7 @@ impl<R: BufRead, W: Write> NdjsonClient<R, W> {
 mod tests {
     use super::*;
     use std::io::Cursor;
+    use std::path::PathBuf;
 
     #[test]
     fn resolves_socket_path_with_precedence() {

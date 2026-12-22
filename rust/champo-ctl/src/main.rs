@@ -14,6 +14,7 @@ enum Command {
     Cancel,
     Reset,
     Ask(String),
+    Repl,
 }
 
 struct CliArgs {
@@ -32,7 +33,8 @@ fn usage() -> &'static str {
        tts-stop      Interrupt active TTS playback (tts.stop)\n\
        cancel        Cancel the active turn (chat.cancel)\n\
        reset         Reset the active conversation (chat.reset)\n\
-       ask <text..>  Send a prompt and stream assistant deltas to stdout\n"
+       ask <text..>  Send a prompt and stream assistant deltas to stdout\n\
+       repl          Interactive headless chat REPL (replaces Python champo-cli)\n"
 }
 
 fn parse_args<I>(args: I) -> Result<CliArgs, String>
@@ -79,6 +81,7 @@ where
             }
             Command::Ask(text)
         }
+        "repl" => Command::Repl,
         other => return Err(format!("unknown subcommand '{other}'\n\n{}", usage())),
     };
 
@@ -108,6 +111,50 @@ fn run(cli: CliArgs) -> Result<(), String> {
             let mut stdout = io::stdout().lock();
             client.ask(&text, &mut stdout)
         }
+        Command::Repl => {
+            use std::io::{BufRead, Write};
+            let _ = client.send_hello(Some(&["chat.chunk", "chat.done", "error", "tool.status"]))?;
+            let stdin = io::stdin();
+            let mut stdout = io::stdout().lock();
+            writeln!(stdout, "CHAMPO REPL (commands: /reset, /status, /quit)").ok();
+            let mut line = String::new();
+            loop {
+                write!(stdout, "you> ").ok();
+                stdout.flush().ok();
+                line.clear();
+                let n = stdin
+                    .lock()
+                    .read_line(&mut line)
+                    .map_err(|e| format!("stdin read failed: {e}"))?;
+                if n == 0 {
+                    break;
+                }
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                match trimmed {
+                    "/quit" | "/exit" => break,
+                    "/reset" => {
+                        let resp = client.call_op("chat.reset", None)?;
+                        writeln!(stdout, "{resp}").ok();
+                    }
+                    "/status" => {
+                        let _ = client.call_op("snapshot.get", None)?;
+                        let snap = client.read_until_type("snapshot")?;
+                        writeln!(stdout, "{snap}").ok();
+                    }
+                    prompt => {
+                        write!(stdout, "champo> ").ok();
+                        stdout.flush().ok();
+                        if let Err(err) = client.ask(prompt, &mut stdout) {
+                            writeln!(stdout, "\n[error] {err}").ok();
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
         simple => {
             let _ = client.send_hello(Some(&[]))?;
             let op = match simple {
@@ -117,7 +164,7 @@ fn run(cli: CliArgs) -> Result<(), String> {
                 Command::TtsStop => "tts.stop",
                 Command::Cancel => "chat.cancel",
                 Command::Reset => "chat.reset",
-                Command::Status | Command::Ask(_) => unreachable!(),
+                Command::Status | Command::Ask(_) | Command::Repl => unreachable!(),
             };
             let resp = client.call_op(op, None)?;
             println!("{resp}");

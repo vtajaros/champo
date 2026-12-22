@@ -1,5 +1,6 @@
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
+pub use champo_proto::AssistantState;
 use serde::Serialize;
 use serde_json::Value;
 use std::io::{BufRead, BufReader, ErrorKind, Write};
@@ -10,44 +11,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-/// Mirrors the backend FSM states from `docs/SOCKET_CONTRACT.md` §3.3.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AssistantState {
-    Idle,
-    Listening,
-    Processing,
-    Speaking,
-    Executing,
-    Error,
-}
-
-impl AssistantState {
-    pub fn from_wire(s: &str) -> Option<Self> {
-        match s {
-            "IDLE" => Some(Self::Idle),
-            "LISTENING" => Some(Self::Listening),
-            "PROCESSING" => Some(Self::Processing),
-            "SPEAKING" => Some(Self::Speaking),
-            "EXECUTING" => Some(Self::Executing),
-            "ERROR" => Some(Self::Error),
-            _ => None,
-        }
-    }
-}
-
 /// Resolves the CHAMPO Unix domain socket path according to `SOCKET_CONTRACT.md`.
 pub fn resolve_socket_path(cli_override: Option<&str>) -> PathBuf {
-    if let Some(path) = cli_override.filter(|p| !p.trim().is_empty()) {
-        return PathBuf::from(path);
-    }
-    if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
-        if !dir.trim().is_empty() {
-            return PathBuf::from(dir).join("champo.sock");
-        }
-    }
-    // SAFETY: `getuid` is a thread-safe POSIX syscall with no preconditions.
-    let uid = unsafe { libc::getuid() };
-    PathBuf::from(format!("/run/user/{uid}/champo.sock"))
+    champo_proto::default_socket_path(cli_override)
 }
 
 /// Computes the next exponential reconnect backoff clamped to `[1s, 10s]`.

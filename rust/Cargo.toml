@@ -1,5 +1,5 @@
 [workspace]
-members = ["champo-ctl", "champo-ear"]
+members = ["champo-proto", "champo-ctl", "champo-ear", "champo-daemon"]
 resolver = "2"
 
 [workspace.package]
@@ -12,6 +12,7 @@ base64 = "0.22"
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+champo-proto = { path = "champo-proto" }
 
 [profile.release]
 lto = "thin"
