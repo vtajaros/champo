@@ -91,8 +91,8 @@ Rectangle {
 
             Rectangle {
                 Layout.fillWidth: true
-                Layout.preferredHeight: 28
-                radius: 7
+                Layout.preferredHeight: 30
+                radius: 8
                 color: root.recording ? theme.warning : theme.accent
                 opacity: (!client.connected || client.busy) ? 0.5 : 1.0
 
@@ -137,12 +137,10 @@ Rectangle {
             }
 
             Rectangle {
-                Layout.preferredHeight: 28
-                implicitWidth: clearLbl.implicitWidth + 16
-                radius: 7
-                color: theme.alpha(theme.surface, 0.9)
-                border.width: 1
-                border.color: theme.alpha(theme.border, 0.6)
+                Layout.preferredHeight: 30
+                implicitWidth: clearLbl.implicitWidth + 18
+                radius: 8
+                color: theme.alpha(theme.bg, 0.5)
 
                 Text {
                     id: clearLbl

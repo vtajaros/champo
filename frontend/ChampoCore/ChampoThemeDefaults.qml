@@ -4,9 +4,11 @@ QtObject {
     id: root
 
     property color bg: "#121619"
+    property color sidebarBg: "#121619"
+    property color canvasBg: "#171c20"
     property color shellBg: "#171c20"
-    property color surface: "#1b2126"
-    property color elevated: "#2b3238"
+    property color surface: "#1d2329"
+    property color elevated: "#283038"
     property color fg: "#e0dacc"
     property color muted: "#9c988e"
     property color accent: "#c4bca6"
@@ -18,7 +20,7 @@ QtObject {
     property string fontFamily: "Sans"
     property string monoFontFamily: "JetBrains Mono"
     property int fontSize: 13
-    property int radius: 12
+    property int radius: 8
     property int borderSize: 1
 
     function alpha(c, opacity) {

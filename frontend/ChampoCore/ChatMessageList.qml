@@ -107,85 +107,18 @@ Item {
         return " · " + formatSeconds(el);
     }
 
-    // Elevated empty state: glowing hero mascot + time-aware greeting + 2x3 Bento grid
-    ColumnLayout {
-        id: emptyState
-        z: 2
-        anchors.centerIn: parent
-        width: Math.min(parent.width - 20, root.centeredLayout ? 560 : 440)
-        spacing: 14
-        visible: root.displayMessages.length === 0 && !client.busy && client.streamingText.length === 0
-
-        ChampoMascot {
-            Layout.alignment: Qt.AlignHCenter
-            implicitWidth: 108
-            implicitHeight: 108
-            state: client.state
-            connected: client.connected
-            listening: client.listening
-            speaking: client.speaking
-            voiceLevel: client.ttsLevel
-            client: root.client
-            heroGlow: true
-            theme: root.theme
-            onPetted: function(kind) {
-                root.petReactionText = (kind === "purr") ? "purrrr… 🐾" : "Meow~ 🐾";
-                petReactionTimer.restart();
-            }
-        }
-
-        ColumnLayout {
-            Layout.fillWidth: true
-            spacing: 4
-
-            Text {
-                Layout.alignment: Qt.AlignHCenter
-                text: root.petReactionText.length > 0 ? root.petReactionText : root.timeGreeting()
-                color: root.petReactionText.length > 0 ? theme.accent : theme.fg
-                font.family: theme.fontFamily
-                font.pixelSize: theme.fontSize + 5
-                font.weight: Font.DemiBold
-            }
-
-            Text {
-                Layout.fillWidth: true
-                horizontalAlignment: Text.AlignHCenter
-                wrapMode: Text.WordWrap
-                color: theme.muted
-                font.family: theme.fontFamily
-                font.pixelSize: Math.max(11, theme.fontSize - 1)
-                text: !client.connected
-                    ? "Daemon offline. Start champo.service to connect."
-                    : (!client.activeProviderHasKey
-                        ? (client.activeProvider === "ollama"
-                            ? "Ollama isn't running locally (127.0.0.1:11434). Start ollama to use local fallback."
-                            : ("No API key configured for " + client.activeProvider + "."))
-                        : "Say \"Hey Champo\", press Super+Space, or pick an action.")
-            }
-        }
-
-        QuickActionChips {
-            Layout.fillWidth: true
-            Layout.topMargin: 4
-            visible: client.connected && client.activeProviderHasKey
-            client: root.client
-            theme: root.theme
-        }
-    }
-
     Flickable {
         id: msgList
         anchors.fill: parent
-        visible: !emptyState.visible
         clip: true
-        topMargin: 8
-        bottomMargin: 18
+        topMargin: 10
+        bottomMargin: 20
         flickableDirection: Flickable.VerticalFlick
         boundsBehavior: Flickable.StopAtBounds
         contentWidth: width
         contentHeight: transcriptCol.implicitHeight
 
-        readonly property real columnWidth: root.centeredLayout ? Math.min(width, 840) : width
+        readonly property real columnWidth: root.centeredLayout ? Math.min(width, 720) : width
 
         onContentHeightChanged: {
             if (root.autoFollow && contentHeight > height) {
@@ -209,7 +142,7 @@ Item {
         Column {
             id: transcriptCol
             width: msgList.width
-            spacing: 16
+            spacing: 20
 
             Repeater {
                 model: root.displayMessages
@@ -278,22 +211,20 @@ Item {
                         anchors.right: parent.right
                         width: Math.min(
                             rowContainer.maxBubbleW,
-                            Math.max(rowContainer.minBubbleW, Math.ceil(userMsgText.implicitWidth) + 26)
+                            Math.max(rowContainer.minBubbleW, Math.ceil(userMsgText.implicitWidth) + 28)
                         )
-                        height: userMsgText.implicitHeight + 16
-                        radius: 14
-                        color: theme.alpha(theme.elevated, 0.86)
-                        border.width: 1
-                        border.color: theme.alpha(theme.border, 0.55)
+                        height: userMsgText.implicitHeight + 18
+                        radius: 10
+                        color: theme.surface
 
                         TextEdit {
                             id: userMsgText
                             anchors.left: parent.left
                             anchors.right: parent.right
                             anchors.top: parent.top
-                            anchors.leftMargin: 13
-                            anchors.rightMargin: 13
-                            anchors.topMargin: 8
+                            anchors.leftMargin: 14
+                            anchors.rightMargin: 14
+                            anchors.topMargin: 9
                             readOnly: true
                             selectByMouse: true
                             textFormat: TextEdit.PlainText
@@ -318,15 +249,13 @@ Item {
                     width: msgDelegate.avatarSize
                     height: msgDelegate.avatarSize
                     radius: width / 2
-                    color: theme.alpha(theme.surface, 0.96)
-                    border.width: 1
-                    border.color: msgDelegate.isError
-                        ? theme.alpha(theme.critical, 0.7)
-                        : theme.alpha(theme.border, 0.65)
+                    color: "transparent"
+                    border.width: msgDelegate.isError ? 1 : 0
+                    border.color: msgDelegate.isError ? theme.alpha(theme.critical, 0.7) : "transparent"
 
                     Image {
                         anchors.fill: parent
-                        anchors.margins: 2
+                        anchors.margins: msgDelegate.isError ? 2 : 0
                         source: Qt.resolvedUrl("assets/champo-mascot.png")
                         fillMode: Image.PreserveAspectFit
                         smooth: true
@@ -344,10 +273,10 @@ Item {
                     anchors.leftMargin: msgDelegate.avatarGap
                     width: rowContainer.maxBubbleW
                     height: bubbleCol.implicitHeight + (msgDelegate.isError ? 16 : 2)
-                    radius: 10
-                    color: msgDelegate.isError ? theme.alpha(theme.critical, 0.14) : "transparent"
+                    radius: 8
+                    color: msgDelegate.isError ? theme.alpha(theme.critical, 0.12) : "transparent"
                     border.width: msgDelegate.isError ? 1 : 0
-                    border.color: msgDelegate.isError ? theme.alpha(theme.critical, 0.55) : "transparent"
+                    border.color: msgDelegate.isError ? theme.alpha(theme.critical, 0.35) : "transparent"
 
                     HoverHandler {
                         id: assistantHover
@@ -450,18 +379,18 @@ Item {
                                         implicitHeight: quoteEdit.implicitHeight + 16
                                         height: implicitHeight
                                         radius: 8
-                                        color: theme.alpha(theme.surface, 0.78)
-                                        border.width: 1
-                                        border.color: theme.alpha(theme.border, 0.4)
+                                        color: theme.alpha(theme.surface, 0.72)
 
                                         Rectangle {
                                             anchors.left: parent.left
                                             anchors.top: parent.top
                                             anchors.bottom: parent.bottom
-                                            anchors.margins: 1
-                                            width: 3
-                                            radius: 2
-                                            color: theme.accent
+                                            anchors.topMargin: 6
+                                            anchors.bottomMargin: 6
+                                            anchors.leftMargin: 4
+                                            width: 2.5
+                                            radius: 1.5
+                                            color: theme.alpha(theme.accent, 0.75)
                                         }
 
                                         TextEdit {
@@ -469,7 +398,7 @@ Item {
                                             anchors.left: parent.left
                                             anchors.right: parent.right
                                             anchors.top: parent.top
-                                            anchors.leftMargin: 14
+                                            anchors.leftMargin: 16
                                             anchors.rightMargin: 12
                                             anchors.topMargin: 8
                                             readOnly: true
@@ -492,12 +421,12 @@ Item {
                                     anchors.right: parent.right
                                     anchors.verticalCenter: parent.verticalCenter
                                     height: 1
-                                    color: theme.alpha(theme.border, 0.45)
+                                    color: theme.alpha(theme.fg, 0.08)
                                 }
                             }
                         }
 
-                        // Completed tool run pills (expandable terminal output + Open Folder action)
+                        // Completed tool run pills (quiet collapsible rows + Open Folder action)
                         Repeater {
                             model: Array.isArray(msgDelegate.modelData.tool_runs) ? msgDelegate.modelData.tool_runs : []
 
@@ -511,11 +440,11 @@ Item {
                                 width: bubbleCol.width
                                 height: doneToolCol.implicitHeight + 12
                                 radius: 8
-                                color: theme.alpha(theme.surface, 0.88)
+                                color: theme.alpha(theme.surface, 0.78)
                                 border.width: 1
                                 border.color: modelData.status === "failed" || modelData.status === "denied" || modelData.status === "timed_out"
-                                    ? theme.alpha(theme.critical, 0.55)
-                                    : theme.alpha(theme.border, 0.5)
+                                    ? theme.alpha(theme.critical, 0.35)
+                                    : theme.alpha(theme.fg, 0.07)
 
                                 ColumnLayout {
                                     id: doneToolCol
@@ -755,11 +684,11 @@ Item {
                         width: footerCol.width
                         height: toolCol.implicitHeight + 12
                         radius: 8
-                        color: theme.alpha(theme.surface, 0.85)
+                        color: theme.alpha(theme.surface, 0.78)
                         border.width: 1
                         border.color: modelData.status === "failed" || modelData.status === "denied" || modelData.status === "timed_out"
-                            ? theme.alpha(theme.critical, 0.65)
-                            : (modelData.tier === 2 ? theme.alpha(theme.warning, 0.7) : theme.alpha(theme.border, 0.5))
+                            ? theme.alpha(theme.critical, 0.35)
+                            : (modelData.tier === 2 ? theme.alpha(theme.warning, 0.45) : theme.alpha(theme.fg, 0.07))
 
                         ColumnLayout {
                             id: toolCol
@@ -893,13 +822,10 @@ Item {
                         width: 24
                         height: 24
                         radius: 12
-                        color: theme.alpha(theme.surface, 0.96)
-                        border.width: 1.4
-                        border.color: theme.accent
+                        color: "transparent"
 
                         Image {
                             anchors.fill: parent
-                            anchors.margins: 2
                             source: Qt.resolvedUrl("assets/champo-mascot.png")
                             fillMode: Image.PreserveAspectFit
                             smooth: true
@@ -916,11 +842,9 @@ Item {
                         anchors.left: streamAvatar.right
                         anchors.leftMargin: 10
                         width: isTypingOnly ? Math.max(54, typingDotsRow.implicitWidth + 20) : Math.max(80, parent.width - streamAvatar.width - 16)
-                        height: isTypingOnly ? 26 : (streamCol.implicitHeight + 2)
-                        radius: isTypingOnly ? 13 : 0
-                        color: isTypingOnly ? theme.alpha(theme.elevated, 0.72) : "transparent"
-                        border.width: isTypingOnly ? 1 : 0
-                        border.color: isTypingOnly ? theme.alpha(theme.border, 0.5) : "transparent"
+                        height: isTypingOnly ? 28 : (streamCol.implicitHeight + 2)
+                        radius: isTypingOnly ? 8 : 0
+                        color: isTypingOnly ? theme.surface : "transparent"
 
                         Row {
                             id: typingDotsRow
@@ -981,16 +905,22 @@ Item {
                             anchors.top: parent.top
                             spacing: 10
 
-                            // Single in-place Markdown Text during live streaming so fast bursts
+                            // Single in-place Markdown TextEdit during live streaming so fast bursts
                             // never destroy/recreate Repeater Loaders 30x/sec (rich code/table cards
-                            // render cleanly once committed on chat.done).
-                            Text {
+                            // render cleanly once committed on chat.done). Uses TextEdit instead of
+                            // Text to avoid a Qt 6.12 QQuickText/QSGInternalTextNode::doAddTextDocument
+                            // RecycleBin SIGSEGV when rapidly updating MarkdownText during streaming.
+                            TextEdit {
                                 width: parent.width
-                                wrapMode: Text.Wrap
+                                readOnly: true
+                                selectByMouse: true
+                                wrapMode: TextEdit.Wrap
                                 color: theme.fg
+                                selectedTextColor: theme.bg
+                                selectionColor: theme.accent
                                 font.family: theme.fontFamily
                                 font.pixelSize: theme.fontSize
-                                textFormat: Text.MarkdownText
+                                textFormat: TextEdit.MarkdownText
                                 text: MathFormat.formatLatex(client.streamingText)
                             }
 

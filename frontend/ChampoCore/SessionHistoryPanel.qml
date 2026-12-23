@@ -12,9 +12,9 @@ Rectangle {
     visible: open
     implicitHeight: visible ? Math.min(200, col.implicitHeight + 16) : 0
     radius: 10
-    color: theme.alpha(theme.elevated, 0.96)
+    color: theme.surface
     border.width: 1
-    border.color: theme.alpha(theme.border, 0.65)
+    border.color: theme.alpha(theme.fg, 0.08)
     clip: true
 
     ColumnLayout {
@@ -37,16 +37,14 @@ Rectangle {
 
             Item { Layout.fillWidth: true }
 
-            // "+ New chat" pill inside History panel (replaces old top-bar New button)
+            // "+ New chat" borderless tonal pill inside History panel
             Rectangle {
-                Layout.preferredHeight: 22
+                Layout.preferredHeight: 24
                 implicitWidth: newChatRow.implicitWidth + 14
                 radius: 6
                 color: newChatMouse.containsMouse
-                    ? theme.alpha(theme.accent, 0.28)
-                    : theme.alpha(theme.accent, 0.16)
-                border.width: 1
-                border.color: theme.alpha(theme.accent, 0.45)
+                    ? theme.alpha(theme.accent, 0.22)
+                    : theme.alpha(theme.accent, 0.13)
                 opacity: (!client.connected || client.busy) ? 0.45 : 1.0
 
                 Row {
@@ -129,11 +127,9 @@ Rectangle {
                         readonly property bool isCurrent: modelData.id === client.sessionId
 
                         Layout.fillWidth: true
-                        Layout.preferredHeight: 28
-                        radius: 6
-                        color: isCurrent ? theme.alpha(theme.accent, 0.20) : theme.alpha(theme.surface, 0.85)
-                        border.width: 1
-                        border.color: isCurrent ? theme.accent : theme.alpha(theme.border, 0.4)
+                        Layout.preferredHeight: 30
+                        radius: 8
+                        color: isCurrent ? theme.elevated : (histItemMouse.containsMouse ? theme.alpha(theme.fg, 0.05) : "transparent")
 
                         RowLayout {
                             anchors.fill: parent
@@ -177,8 +173,10 @@ Rectangle {
                         }
 
                         MouseArea {
+                            id: histItemMouse
                             anchors.fill: parent
                             anchors.rightMargin: 20
+                            hoverEnabled: true
                             enabled: !client.busy && !isCurrent
                             cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
                             onClicked: {

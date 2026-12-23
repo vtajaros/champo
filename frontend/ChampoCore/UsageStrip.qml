@@ -157,14 +157,12 @@ Item {
 
                 Layout.fillWidth: true
                 implicitHeight: rowCol.implicitHeight + 14
-                radius: 9
+                radius: 8
                 color: modelData.isActive
-                    ? theme.alpha(theme.surface, 0.92)
-                    : theme.alpha(theme.surface, 0.56)
-                border.width: 1
-                border.color: modelData.status === "limited"
-                    ? theme.alpha(theme.critical, 0.55)
-                    : (modelData.isActive ? theme.alpha(theme.accent, 0.35) : theme.alpha(theme.border, 0.32))
+                    ? theme.alpha(theme.elevated, 0.85)
+                    : theme.alpha(theme.bg, 0.42)
+                border.width: modelData.status === "limited" ? 1 : 0
+                border.color: theme.alpha(theme.critical, 0.45)
 
                 ColumnLayout {
                     id: rowCol

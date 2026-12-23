@@ -13,10 +13,10 @@ Rectangle {
     readonly property int colCount: Math.max(1, (headers || []).length)
     readonly property int minTableWidth: colCount * 110
 
-    radius: 10
-    color: theme.alpha(theme.surface, 0.92)
+    radius: 8
+    color: theme.surface
     border.width: 1
-    border.color: theme.alpha(theme.border, 0.65)
+    border.color: theme.alpha(theme.fg, 0.08)
     implicitHeight: tableCol.implicitHeight + 2
     height: implicitHeight
     clip: true
@@ -40,7 +40,7 @@ Rectangle {
             Rectangle {
                 width: parent.width
                 height: Math.max(30, headerRow.implicitHeight + 12)
-                color: theme.alpha(theme.elevated, 0.85)
+                color: theme.alpha(theme.elevated, 0.72)
 
                 Row {
                     id: headerRow
@@ -75,7 +75,7 @@ Rectangle {
                     anchors.right: parent.right
                     anchors.bottom: parent.bottom
                     height: 1
-                    color: theme.alpha(theme.border, 0.65)
+                    color: theme.alpha(theme.fg, 0.08)
                 }
             }
 
@@ -125,7 +125,7 @@ Rectangle {
                         anchors.right: parent.right
                         anchors.bottom: parent.bottom
                         height: 1
-                        color: theme.alpha(theme.border, 0.35)
+                        color: theme.alpha(theme.fg, 0.06)
                     }
                 }
             }

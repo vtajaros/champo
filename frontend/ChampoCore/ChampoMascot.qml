@@ -82,16 +82,14 @@ Item {
         NumberAnimation { to: 0.0; duration: 600; easing.type: Easing.InOutSine }
     }
 
-    // Soft ambient hero glow behind the big center mascot
+    // Subtle ambient aura behind hero mascot (no heavy ring or border)
     Rectangle {
         visible: root.heroGlow
         anchors.centerIn: parent
-        width: parent.width + 26
-        height: parent.height + 26
+        width: parent.width + 18
+        height: parent.height + 18
         radius: width / 2
-        color: theme.alpha(theme.accent, 0.09)
-        border.width: 1
-        border.color: theme.alpha(theme.accent, 0.16)
+        color: theme.alpha(theme.accent, 0.05)
     }
 
     // Acoustic halo while listening
@@ -118,18 +116,20 @@ Item {
         visible: root.effectiveMood === "SPEAKING" && root.smoothedLevel > 0.015
     }
 
-    // Circular mascot badge
+    // Clean ringless mascot badge (only shows a reactive border when listening/speaking/error)
     Rectangle {
         anchors.fill: parent
         radius: width / 2
-        color: theme.alpha(theme.surface, 0.96)
-        border.width: (root.effectiveMood === "LISTENING" || (root.effectiveMood === "SPEAKING" && root.smoothedLevel > 0.05)) ? 2 : 1.4
+        color: root.heroGlow ? "transparent" : theme.alpha(theme.surface, 0.75)
+        border.width: (root.effectiveMood === "LISTENING"
+            || (root.effectiveMood === "SPEAKING" && root.smoothedLevel > 0.05)
+            || root.effectiveMood === "ERROR") ? 1.5 : 0
         border.color: root.ringColor
         scale: root.petBounce
 
         Image {
             anchors.fill: parent
-            anchors.margins: 2
+            anchors.margins: root.heroGlow ? 0 : 1
             source: Qt.resolvedUrl("assets/champo-mascot.png")
             fillMode: Image.PreserveAspectFit
             smooth: true

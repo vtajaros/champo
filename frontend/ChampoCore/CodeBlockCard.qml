@@ -20,9 +20,9 @@ Rectangle {
     readonly property string displayLang: language.length > 0 ? language : "code"
 
     radius: 8
-    color: theme.alpha(theme.bg, 0.94)
+    color: theme.alpha(theme.bg, 0.86)
     border.width: 1
-    border.color: theme.alpha(theme.border, 0.62)
+    border.color: theme.alpha(theme.fg, 0.08)
     implicitHeight: cardCol.implicitHeight
     clip: true
 
@@ -70,7 +70,7 @@ Rectangle {
         Rectangle {
             width: parent.width
             height: 28
-            color: theme.alpha(theme.elevated, 0.62)
+            color: theme.alpha(theme.surface, 0.9)
             radius: 7
 
             // Square off bottom corners of the header strip
@@ -88,7 +88,7 @@ Rectangle {
                 anchors.right: parent.right
                 anchors.bottom: parent.bottom
                 height: 1
-                color: theme.alpha(theme.border, 0.45)
+                color: theme.alpha(theme.fg, 0.07)
             }
 
             RowLayout {
@@ -118,16 +118,12 @@ Rectangle {
 
                 Rectangle {
                     id: copyBtn
-                    Layout.preferredHeight: 20
+                    Layout.preferredHeight: 22
                     implicitWidth: copyRow.implicitWidth + 12
-                    radius: 5
+                    radius: 6
                     color: root.copied
-                        ? theme.alpha(theme.accent, 0.24)
-                        : (copyMouse.containsMouse ? theme.alpha(theme.surface, 0.95) : "transparent")
-                    border.width: 1
-                    border.color: root.copied
-                        ? theme.alpha(theme.accent, 0.7)
-                        : (copyMouse.containsMouse ? theme.alpha(theme.border, 0.65) : "transparent")
+                        ? theme.alpha(theme.accent, 0.16)
+                        : (copyMouse.containsMouse ? theme.alpha(theme.fg, 0.08) : "transparent")
 
                     Row {
                         id: copyRow

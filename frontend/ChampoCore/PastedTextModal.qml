@@ -68,10 +68,10 @@ Item {
         anchors.centerIn: parent
         width: Math.min(parent.width - 40, root.mode === "image" ? 680 : 620)
         height: Math.min(parent.height - 48, root.mode === "image" ? 540 : 460)
-        radius: 14
+        radius: 10
         color: theme.surface
         border.width: 1
-        border.color: theme.alpha(theme.border, 0.85)
+        border.color: theme.alpha(theme.fg, 0.09)
         clip: true
 
         MouseArea {
@@ -142,7 +142,7 @@ Item {
             Rectangle {
                 Layout.fillWidth: true
                 Layout.preferredHeight: 1
-                color: theme.alpha(theme.border, 0.45)
+                color: theme.alpha(theme.fg, 0.07)
             }
 
             // Body: Pasted text editor
@@ -153,7 +153,7 @@ Item {
                 radius: 8
                 color: theme.bg
                 border.width: 1
-                border.color: theme.alpha(theme.border, 0.55)
+                border.color: theme.alpha(theme.fg, 0.07)
                 clip: true
 
                 Flickable {
@@ -213,10 +213,8 @@ Item {
                 Rectangle {
                     Layout.preferredHeight: 30
                     implicitWidth: cancelTxt.implicitWidth + 24
-                    radius: 7
-                    color: cancelMouse.containsMouse ? theme.alpha(theme.elevated, 0.95) : theme.alpha(theme.elevated, 0.55)
-                    border.width: 1
-                    border.color: theme.alpha(theme.border, 0.6)
+                    radius: 8
+                    color: cancelMouse.containsMouse ? theme.elevated : theme.alpha(theme.bg, 0.5)
 
                     Text {
                         id: cancelTxt
@@ -240,7 +238,7 @@ Item {
                     visible: root.editable && root.mode === "pasted_text"
                     Layout.preferredHeight: 30
                     implicitWidth: saveTxt.implicitWidth + 24
-                    radius: 7
+                    radius: 8
                     color: saveMouse.containsMouse ? theme.alpha(theme.accent, 0.92) : theme.accent
 
                     Text {

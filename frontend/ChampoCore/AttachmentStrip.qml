@@ -43,12 +43,12 @@ Flow {
             Rectangle {
                 visible: attDelegate.isImage
                 anchors.fill: parent
-                radius: 10
-                color: theme.alpha(theme.elevated, 0.92)
+                radius: 8
+                color: theme.elevated
                 border.width: 1
                 border.color: imgHover.containsMouse
-                    ? theme.alpha(theme.accent, 0.7)
-                    : theme.alpha(theme.border, 0.75)
+                    ? theme.alpha(theme.accent, 0.55)
+                    : theme.alpha(theme.fg, 0.08)
                 clip: true
 
                 Image {
@@ -133,14 +133,14 @@ Flow {
             Rectangle {
                 visible: !attDelegate.isImage
                 anchors.fill: parent
-                radius: 10
+                radius: 8
                 color: pasteCardMouse.containsMouse
-                    ? theme.alpha(theme.elevated, 0.98)
-                    : theme.alpha(theme.bg, 0.72)
+                    ? theme.elevated
+                    : theme.alpha(theme.bg, 0.58)
                 border.width: 1
                 border.color: pasteCardMouse.containsMouse
-                    ? theme.alpha(theme.accent, 0.55)
-                    : theme.alpha(theme.border, 0.65)
+                    ? theme.alpha(theme.fg, 0.14)
+                    : theme.alpha(theme.fg, 0.07)
                 clip: true
 
                 MouseArea {

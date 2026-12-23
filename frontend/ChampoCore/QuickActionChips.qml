@@ -1,105 +1,74 @@
 import QtQuick
 import QtQuick.Layouts
 
-// Minimalist 2x2 Bento quick-action grid retaining only the 4 daily-driver actions.
-GridLayout {
+// Clean single-row tonal action chips (horizontally centered, never vertically stacked).
+Row {
     id: root
 
     required property var client
     required property var theme
 
-    columns: 2
-    columnSpacing: 10
-    rowSpacing: 10
+    spacing: 8
 
     readonly property var presets: [
-        { icon: "󰇮", label: "Emails",    sub: "Recent inbox",       prompt: "Check my recent emails." },
-        { icon: "󰖙", label: "Weather",   sub: "Today's forecast",   prompt: "What's the weather today?" },
-        { icon: "󰂚", label: "Reminders", sub: "Active tasks",       prompt: "List my active reminders." },
-        { icon: "󰒓", label: "System",    sub: "CPU, RAM & status",  prompt: "Give me a quick system summary." }
+        { icon: "󰇮", label: "Emails",    prompt: "Check my recent emails." },
+        { icon: "󰖙", label: "Weather",   prompt: "What's the weather today?" },
+        { icon: "󰂚", label: "Reminders", prompt: "List my active reminders." },
+        { icon: "󰒓", label: "System",    prompt: "Give me a quick system summary." }
     ]
 
     Repeater {
         model: root.presets
 
         delegate: Rectangle {
-            id: card
+            id: chip
             required property var modelData
 
-            Layout.fillWidth: true
-            Layout.preferredHeight: 58
-            radius: 12
-            color: cardArea.containsMouse
-                ? theme.alpha(theme.elevated, 0.92)
-                : theme.alpha(theme.surface, 0.78)
+            height: 32
+            width: chipRow.implicitWidth + 22
+            radius: 8
+            color: chipArea.containsMouse
+                ? theme.alpha(theme.elevated, 0.95)
+                : theme.alpha(theme.surface, 0.85)
             border.width: 1
-            border.color: cardArea.containsMouse
-                ? theme.alpha(theme.accent, 0.65)
-                : theme.alpha(theme.border, 0.42)
-            opacity: (!client.connected || client.busy) ? 0.5 : 1.0
+            border.color: chipArea.containsMouse
+                ? theme.alpha(theme.fg, 0.14)
+                : theme.alpha(theme.fg, 0.06)
+            opacity: (!client.connected || client.busy) ? 0.45 : 1.0
 
-            Behavior on color { ColorAnimation { duration: 120 } }
-            Behavior on border.color { ColorAnimation { duration: 120 } }
+            Behavior on color { ColorAnimation { duration: 110 } }
+            Behavior on border.color { ColorAnimation { duration: 110 } }
 
-            RowLayout {
-                anchors.fill: parent
-                anchors.leftMargin: 12
-                anchors.rightMargin: 12
-                spacing: 10
+            Row {
+                id: chipRow
+                anchors.centerIn: parent
+                spacing: 7
 
-                // Soft circular icon badge
-                Rectangle {
-                    Layout.preferredWidth: 32
-                    Layout.preferredHeight: 32
-                    radius: 9
-                    color: cardArea.containsMouse
-                        ? theme.alpha(theme.accent, 0.20)
-                        : theme.alpha(theme.elevated, 0.75)
-
-                    Behavior on color { ColorAnimation { duration: 120 } }
-
-                    Text {
-                        anchors.centerIn: parent
-                        text: card.modelData.icon
-                        color: cardArea.containsMouse ? theme.accent : theme.muted
-                        font.family: theme.fontFamily
-                        font.pixelSize: Math.max(14, theme.fontSize + 2)
-                    }
+                Text {
+                    text: chip.modelData.icon
+                    color: chipArea.containsMouse ? theme.accent : theme.muted
+                    font.family: theme.fontFamily
+                    font.pixelSize: Math.max(13, theme.fontSize)
+                    anchors.verticalCenter: parent.verticalCenter
                 }
 
-                Column {
-                    Layout.fillWidth: true
-                    spacing: 1
-
-                    Text {
-                        width: parent.width
-                        elide: Text.ElideRight
-                        text: card.modelData.label
-                        color: theme.fg
-                        font.family: theme.fontFamily
-                        font.pixelSize: Math.max(12, theme.fontSize - 1)
-                        font.weight: Font.DemiBold
-                    }
-
-                    Text {
-                        width: parent.width
-                        elide: Text.ElideRight
-                        text: card.modelData.sub
-                        color: theme.muted
-                        opacity: 0.78
-                        font.family: theme.fontFamily
-                        font.pixelSize: Math.max(10, theme.fontSize - 3)
-                    }
+                Text {
+                    text: chip.modelData.label
+                    color: chipArea.containsMouse ? theme.fg : theme.alpha(theme.fg, 0.86)
+                    font.family: theme.fontFamily
+                    font.pixelSize: Math.max(12, theme.fontSize - 2)
+                    font.weight: Font.Medium
+                    anchors.verticalCenter: parent.verticalCenter
                 }
             }
 
             MouseArea {
-                id: cardArea
+                id: chipArea
                 anchors.fill: parent
                 hoverEnabled: true
                 enabled: client.connected && !client.busy
                 cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
-                onClicked: client.sendChat(card.modelData.prompt, false)
+                onClicked: client.sendChat(chip.modelData.prompt, false)
             }
         }
     }

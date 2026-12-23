@@ -45,6 +45,49 @@ Item {
         return idx !== -1 && idx + 1 < p.length ? p.slice(idx + 1) : p;
     }
 
+    // True when no visible messages or live streaming response exist yet (Claude-style centered hero)
+    readonly property bool isEmptyConversation: {
+        if (client.busy || String(client.streamingText || "").length > 0) return false;
+        var raw = client.messages || [];
+        for (var i = 0; i < raw.length; i++) {
+            var m = raw[i];
+            if (!m) continue;
+            var hasAtts = Array.isArray(m.attachments) && m.attachments.length > 0;
+            if ((m.role === "user" && (String(m.content || "").length > 0 || hasAtts))
+                || (m.role === "assistant" && String(m.content || "").length > 0)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    readonly property string activeSessionTitle: {
+        var sid = String(client.sessionId || "");
+        if (!sid) return "";
+        var list = client.sessions || [];
+        for (var i = 0; i < list.length; i++) {
+            var s = list[i];
+            if (s && s.id === sid && s.title && String(s.title).trim().length > 0) {
+                return String(s.title).trim();
+            }
+        }
+        return "";
+    }
+
+    property string heroPetReaction: ""
+    Timer {
+        id: heroPetTimer
+        interval: 2200
+        onTriggered: root.heroPetReaction = ""
+    }
+
+    function timeGreeting() {
+        var h = new Date().getHours();
+        if (h < 12) return "Good morning.";
+        if (h < 18) return "Good afternoon.";
+        return "Good evening.";
+    }
+
     function handleEscapeKey() {
         if (pastedModal.open) {
             pastedModal.close();
@@ -704,16 +747,17 @@ Item {
             ColumnLayout {
                 id: mainColumn
                 anchors.fill: parent
-                anchors.leftMargin: root.detached ? 18 : 0
-                anchors.rightMargin: root.detached ? 18 : 0
-                anchors.topMargin: root.detached ? 10 : 0
-                anchors.bottomMargin: root.detached ? 14 : 0
+                anchors.leftMargin: root.detached ? 24 : 0
+                anchors.rightMargin: root.detached ? 24 : 0
+                anchors.topMargin: root.detached ? 12 : 0
+                anchors.bottomMargin: root.detached ? 16 : 0
                 spacing: 10
 
-    // Slim Claude/Antigravity-style header: mascot + title + ghost icon controls
+    // Slim borderless header: status + active chat title + top-right global Sound/TTS control
     RowLayout {
         Layout.fillWidth: true
-        spacing: 6
+        Layout.preferredHeight: 32
+        spacing: 8
         z: 20
 
         // Detached sidebar expand button when sidebar is collapsed
@@ -721,8 +765,8 @@ Item {
             visible: root.detached && !root.effectiveSidebarOpen
             Layout.preferredHeight: 28
             Layout.preferredWidth: 28
-            radius: 7
-            color: expandSidebarMouse.containsMouse ? theme.alpha(theme.elevated, 0.85) : "transparent"
+            radius: 8
+            color: expandSidebarMouse.containsMouse ? theme.alpha(theme.fg, 0.07) : "transparent"
 
             Text {
                 anchors.centerIn: parent
@@ -743,8 +787,8 @@ Item {
 
         ChampoMascot {
             visible: !root.detached || !root.effectiveSidebarOpen
-            implicitWidth: 34
-            implicitHeight: 34
+            implicitWidth: 30
+            implicitHeight: 30
             state: client.state
             connected: client.connected
             listening: client.listening
@@ -762,7 +806,7 @@ Item {
                 text: "Champo"
                 color: theme.fg
                 font.family: theme.fontFamily
-                font.pixelSize: theme.fontSize + 1
+                font.pixelSize: theme.fontSize
                 font.weight: Font.DemiBold
             }
 
@@ -784,13 +828,14 @@ Item {
                 Text {
                     text: root.displayStateLabel()
                     color: theme.muted
+                    opacity: 0.78
                     font.family: theme.fontFamily
                     font.pixelSize: Math.max(9, theme.fontSize - 3)
                 }
             }
         }
 
-        // Subtle status pill in detached mode when sidebar is open
+        // Subtle status indicator in detached mode when sidebar is open
         Row {
             visible: root.detached && root.effectiveSidebarOpen
             spacing: 6
@@ -810,26 +855,44 @@ Item {
             Text {
                 text: root.displayStateLabel()
                 color: theme.muted
+                opacity: 0.78
                 font.family: theme.fontFamily
                 font.pixelSize: Math.max(10, theme.fontSize - 3)
                 anchors.verticalCenter: parent.verticalCenter
             }
         }
 
-        Item { Layout.fillWidth: true }
+        // Subtle active conversation title in detached mode once inside a chat
+        Text {
+            visible: root.detached && !root.isEmptyConversation && root.activeSessionTitle.length > 0
+            Layout.fillWidth: true
+            Layout.leftMargin: 8
+            Layout.rightMargin: 8
+            horizontalAlignment: Text.AlignHCenter
+            elide: Text.ElideRight
+            text: root.activeSessionTitle
+            color: theme.muted
+            opacity: 0.85
+            font.family: theme.fontFamily
+            font.pixelSize: Math.max(12, theme.fontSize - 2)
+            font.weight: Font.Medium
+        }
+
+        Item {
+            visible: !(root.detached && !root.isEmptyConversation && root.activeSessionTitle.length > 0)
+            Layout.fillWidth: true
+        }
 
         // 1. History ghost icon button (docked drawer only; detached uses left sidebar)
         Rectangle {
             visible: !root.detached
             Layout.preferredHeight: 28
             Layout.preferredWidth: 28
-            radius: 7
+            radius: 8
             z: histMouse.containsMouse ? 20 : 1
             color: sessionHistory.open
-                ? theme.alpha(theme.accent, 0.18)
-                : (histMouse.containsMouse ? theme.alpha(theme.elevated, 0.72) : "transparent")
-            border.width: sessionHistory.open ? 1 : 0
-            border.color: theme.alpha(theme.accent, 0.5)
+                ? theme.alpha(theme.accent, 0.16)
+                : (histMouse.containsMouse ? theme.alpha(theme.fg, 0.07) : "transparent")
             opacity: !client.connected ? 0.45 : 1.0
 
             Text {
@@ -849,9 +912,9 @@ Item {
                 height: 22
                 width: histTip.implicitWidth + 12
                 radius: 6
-                color: theme.alpha(theme.bg, 0.96)
+                color: theme.elevated
                 border.width: 1
-                border.color: theme.alpha(theme.border, 0.65)
+                border.color: theme.alpha(theme.fg, 0.1)
 
                 Text {
                     id: histTip
@@ -879,23 +942,19 @@ Item {
             }
         }
 
-        // 2. Voice / TTS ghost icon button (live 3-bar speaking waveform; hover reveals Stop ■)
+        // 2. Voice / TTS global toggle in top-right (live 3-bar speaking waveform; hover reveals Stop ■)
         Rectangle {
             id: headerVoiceBtn
             readonly property bool showStopOnHover: client.speaking && voiceMouse.containsMouse
             Layout.preferredHeight: 28
             Layout.preferredWidth: 28
-            radius: 7
+            radius: 8
             z: voiceMouse.containsMouse ? 20 : 1
             color: headerVoiceBtn.showStopOnHover
-                ? theme.alpha(theme.critical, 0.22)
+                ? theme.alpha(theme.critical, 0.18)
                 : (client.speaking
-                    ? theme.alpha(theme.accent, 0.18)
-                    : (voiceMouse.containsMouse ? theme.alpha(theme.elevated, 0.72) : "transparent"))
-            border.width: (client.speaking || headerVoiceBtn.showStopOnHover) ? 1 : 0
-            border.color: headerVoiceBtn.showStopOnHover
-                ? theme.alpha(theme.critical, 0.65)
-                : theme.alpha(theme.accent, 0.5)
+                    ? theme.alpha(theme.accent, 0.14)
+                    : (voiceMouse.containsMouse ? theme.alpha(theme.fg, 0.07) : "transparent"))
             opacity: !client.connected ? 0.45 : 1.0
 
             // Live 3-bar audio-reactive speaking waveform (shown while speaking, hidden on hover)
@@ -937,7 +996,7 @@ Item {
                 text: headerVoiceBtn.showStopOnHover ? "■" : (client.ttsEnabled ? "󰕾" : "󰖁")
                 color: headerVoiceBtn.showStopOnHover
                     ? theme.critical
-                    : (voiceMouse.containsMouse ? theme.fg : theme.muted)
+                    : (voiceMouse.containsMouse ? theme.fg : (client.ttsEnabled ? theme.muted : theme.alpha(theme.muted, 0.5)))
                 font.family: theme.fontFamily
                 font.pixelSize: headerVoiceBtn.showStopOnHover
                     ? Math.max(10, theme.fontSize - 2)
@@ -946,16 +1005,17 @@ Item {
 
             Rectangle {
                 visible: voiceMouse.containsMouse
-                anchors.horizontalCenter: parent.horizontalCenter
+                anchors.right: root.detached ? parent.right : undefined
+                anchors.horizontalCenter: root.detached ? undefined : parent.horizontalCenter
                 anchors.top: parent.bottom
                 anchors.topMargin: 5
                 z: 50
                 height: 22
                 width: voiceTip.implicitWidth + 12
                 radius: 6
-                color: theme.alpha(theme.bg, 0.96)
+                color: theme.elevated
                 border.width: 1
-                border.color: theme.alpha(theme.border, 0.65)
+                border.color: theme.alpha(theme.fg, 0.1)
 
                 Text {
                     id: voiceTip
@@ -985,13 +1045,11 @@ Item {
             visible: !root.detached
             Layout.preferredHeight: 28
             Layout.preferredWidth: 28
-            radius: 7
+            radius: 8
             z: settingsMouse.containsMouse ? 20 : 1
             color: root.settingsOpen
-                ? theme.alpha(theme.accent, 0.18)
-                : (settingsMouse.containsMouse ? theme.alpha(theme.elevated, 0.72) : "transparent")
-            border.width: root.settingsOpen ? 1 : 0
-            border.color: theme.alpha(theme.accent, 0.5)
+                ? theme.alpha(theme.accent, 0.16)
+                : (settingsMouse.containsMouse ? theme.alpha(theme.fg, 0.07) : "transparent")
             opacity: !client.connected ? 0.45 : 1.0
 
             Text {
@@ -1012,9 +1070,9 @@ Item {
                 height: 22
                 width: settingsTip.implicitWidth + 12
                 radius: 6
-                color: theme.alpha(theme.bg, 0.96)
+                color: theme.elevated
                 border.width: 1
-                border.color: theme.alpha(theme.border, 0.65)
+                border.color: theme.alpha(theme.fg, 0.1)
 
                 Text {
                     id: settingsTip
@@ -1039,23 +1097,19 @@ Item {
             }
         }
 
-        // 4. Detach to Hyprland window / Dock back to side drawer ghost icon button
+        // 4. Detach to Hyprland window button (docked drawer ONLY — closing detached window already redocks)
         Rectangle {
-            visible: root.canDetach
+            visible: root.canDetach && !root.detached
             Layout.preferredHeight: 28
             Layout.preferredWidth: 28
-            radius: 7
+            radius: 8
             z: detachMouse.containsMouse ? 20 : 1
-            color: root.detached
-                ? theme.alpha(theme.accent, 0.18)
-                : (detachMouse.containsMouse ? theme.alpha(theme.elevated, 0.72) : "transparent")
-            border.width: root.detached ? 1 : 0
-            border.color: theme.alpha(theme.accent, 0.5)
+            color: detachMouse.containsMouse ? theme.alpha(theme.fg, 0.07) : "transparent"
 
             Text {
                 anchors.centerIn: parent
-                text: root.detached ? "󰖰" : "󰏌"
-                color: root.detached ? theme.accent : (detachMouse.containsMouse ? theme.fg : theme.muted)
+                text: "󰏌"
+                color: detachMouse.containsMouse ? theme.fg : theme.muted
                 font.family: theme.fontFamily
                 font.pixelSize: Math.max(14, theme.fontSize + 2)
             }
@@ -1069,14 +1123,14 @@ Item {
                 height: 22
                 width: detachTip.implicitWidth + 12
                 radius: 6
-                color: theme.alpha(theme.bg, 0.96)
+                color: theme.elevated
                 border.width: 1
-                border.color: theme.alpha(theme.border, 0.65)
+                border.color: theme.alpha(theme.fg, 0.1)
 
                 Text {
                     id: detachTip
                     anchors.centerIn: parent
-                    text: root.detached ? "Dock to drawer" : "Detach window"
+                    text: "Detach window"
                     color: theme.fg
                     font.family: theme.fontFamily
                     font.pixelSize: Math.max(10, theme.fontSize - 3)
@@ -1093,12 +1147,12 @@ Item {
         }
     }
 
-    // Quiet hairline divider below header
+    // Quiet hairline divider below header (docked drawer only)
     Rectangle {
         visible: !root.detached
         Layout.fillWidth: true
         Layout.preferredHeight: 1
-        color: theme.alpha(theme.border, 0.25)
+        color: theme.alpha(theme.fg, 0.07)
     }
 
     // Modern segmented Settings panel (inline in docked drawer; detached uses centered modal overlay)
@@ -1106,10 +1160,10 @@ Item {
         visible: !root.detached && root.settingsOpen
         Layout.fillWidth: true
         implicitHeight: visible ? settingsCol.implicitHeight + 20 : 0
-        radius: 12
-        color: theme.alpha(theme.elevated, 0.92)
+        radius: 10
+        color: theme.surface
         border.width: 1
-        border.color: theme.alpha(theme.border, 0.48)
+        border.color: theme.alpha(theme.fg, 0.08)
 
         ColumnLayout {
             id: settingsCol
@@ -1117,12 +1171,12 @@ Item {
             anchors.margins: 10
             spacing: 10
 
-            // Sleek segmented control: Usage & Quotas | Voice & Shortcuts
+            // Sleek borderless segmented control: Usage & Quotas | Voice & Shortcuts
             Rectangle {
                 Layout.fillWidth: true
                 Layout.preferredHeight: 30
                 radius: 8
-                color: theme.alpha(theme.bg, 0.55)
+                color: theme.alpha(theme.bg, 0.45)
 
                 RowLayout {
                     anchors.fill: parent
@@ -1133,9 +1187,7 @@ Item {
                         Layout.fillWidth: true
                         Layout.fillHeight: true
                         radius: 6
-                        color: root.settingsTab === 0 ? theme.alpha(theme.surface, 0.98) : "transparent"
-                        border.width: root.settingsTab === 0 ? 1 : 0
-                        border.color: theme.alpha(theme.border, 0.45)
+                        color: root.settingsTab === 0 ? theme.elevated : "transparent"
 
                         Row {
                             anchors.centerIn: parent
@@ -1170,9 +1222,7 @@ Item {
                         Layout.fillWidth: true
                         Layout.fillHeight: true
                         radius: 6
-                        color: root.settingsTab === 1 ? theme.alpha(theme.surface, 0.98) : "transparent"
-                        border.width: root.settingsTab === 1 ? 1 : 0
-                        border.color: theme.alpha(theme.border, 0.45)
+                        color: root.settingsTab === 1 ? theme.elevated : "transparent"
 
                         Row {
                             anchors.centerIn: parent
@@ -1234,7 +1284,7 @@ Item {
                 Rectangle {
                     Layout.fillWidth: true
                     Layout.preferredHeight: 1
-                    color: theme.alpha(theme.border, 0.28)
+                    color: theme.alpha(theme.fg, 0.07)
                 }
 
                 // Clean keycap shortcut chips
@@ -1258,9 +1308,7 @@ Item {
                                 height: 18
                                 implicitWidth: keyTxt.implicitWidth + 10
                                 radius: 4
-                                color: theme.alpha(theme.bg, 0.65)
-                                border.width: 1
-                                border.color: theme.alpha(theme.border, 0.45)
+                                color: theme.alpha(theme.bg, 0.55)
                                 anchors.verticalCenter: parent.verticalCenter
 
                                 Text {
@@ -1297,7 +1345,7 @@ Item {
 
     ContextTransferBanner {
         Layout.fillWidth: true
-        Layout.maximumWidth: root.detached ? 840 : 100000
+        Layout.maximumWidth: root.detached ? 720 : 100000
         Layout.alignment: Qt.AlignHCenter
         client: root.client
         theme: root.theme
@@ -1305,13 +1353,96 @@ Item {
 
     Tier2ConfirmCard {
         Layout.fillWidth: true
-        Layout.maximumWidth: root.detached ? 840 : 100000
+        Layout.maximumWidth: root.detached ? 720 : 100000
         Layout.alignment: Qt.AlignHCenter
         client: root.client
         theme: root.theme
     }
 
+    // Claude-style top spacer & centered hero greeting when conversation is empty
+    Item {
+        visible: root.isEmptyConversation
+        Layout.fillHeight: true
+        Layout.preferredHeight: 1
+    }
+
+    ColumnLayout {
+        id: heroEmptyBlock
+        visible: root.isEmptyConversation
+        Layout.fillWidth: true
+        Layout.maximumWidth: root.detached ? 720 : 100000
+        Layout.alignment: Qt.AlignHCenter
+        Layout.bottomMargin: root.detached ? 14 : 8
+        spacing: 12
+
+        ChampoMascot {
+            Layout.alignment: Qt.AlignHCenter
+            implicitWidth: root.detached ? 82 : 68
+            implicitHeight: root.detached ? 82 : 68
+            state: client.state
+            connected: client.connected
+            listening: client.listening
+            speaking: client.speaking
+            voiceLevel: client.ttsLevel
+            client: root.client
+            heroGlow: true
+            theme: root.theme
+            onPetted: function(kind) {
+                root.heroPetReaction = (kind === "purr") ? "purrrr… 🐾" : "Meow~ 🐾";
+                heroPetTimer.restart();
+            }
+        }
+
+        ColumnLayout {
+            Layout.fillWidth: true
+            spacing: 4
+
+            Text {
+                Layout.alignment: Qt.AlignHCenter
+                text: root.heroPetReaction.length > 0 ? root.heroPetReaction : root.timeGreeting()
+                color: root.heroPetReaction.length > 0 ? theme.accent : theme.fg
+                font.family: theme.fontFamily
+                font.pixelSize: root.detached ? (theme.fontSize + 9) : (theme.fontSize + 5)
+                font.weight: Font.Medium
+            }
+
+            Text {
+                Layout.fillWidth: true
+                horizontalAlignment: Text.AlignHCenter
+                wrapMode: Text.WordWrap
+                color: theme.muted
+                opacity: 0.78
+                font.family: theme.fontFamily
+                font.pixelSize: Math.max(11, theme.fontSize - 2)
+                text: !client.connected
+                    ? "Daemon offline. Start champo.service to connect."
+                    : (!client.activeProviderHasKey
+                        ? (client.activeProvider === "ollama"
+                            ? "Ollama isn't running locally (127.0.0.1:11434). Start ollama to use local fallback."
+                            : ("No API key configured for " + client.activeProvider + "."))
+                        : "Say \"Hey Champo\" or press Super+Space to speak.")
+            }
+        }
+
+        // In docked mode, keep quick-action chips cleanly tucked under the hero while the composer stays pinned at the bottom
+        QuickActionChips {
+            visible: !root.detached && client.connected && client.activeProviderHasKey
+            Layout.alignment: Qt.AlignHCenter
+            Layout.topMargin: 6
+            client: root.client
+            theme: root.theme
+        }
+    }
+
+    // In docked mode, push the composer cleanly to the bottom of the drawer
+    Item {
+        visible: root.isEmptyConversation && !root.detached
+        Layout.fillHeight: true
+        Layout.preferredHeight: 1.15
+    }
+
     ChatMessageList {
+        visible: !root.isEmptyConversation
         Layout.fillWidth: true
         Layout.fillHeight: true
         client: root.client
@@ -1328,19 +1459,19 @@ Item {
         readonly property bool isError: client.lastError.length > 0
         visible: bannerText.length > 0
         Layout.fillWidth: true
-        Layout.maximumWidth: root.detached ? 840 : 100000
+        Layout.maximumWidth: root.detached ? 720 : 100000
         Layout.alignment: Qt.AlignHCenter
         implicitHeight: bannerRow.implicitHeight + 10
-        radius: 7
-        color: isError ? theme.alpha(theme.critical, 0.16) : theme.alpha(theme.accent, 0.14)
+        radius: 8
+        color: isError ? theme.alpha(theme.critical, 0.14) : theme.alpha(theme.accent, 0.12)
         border.width: 1
-        border.color: isError ? theme.alpha(theme.critical, 0.55) : theme.alpha(theme.accent, 0.45)
+        border.color: isError ? theme.alpha(theme.critical, 0.35) : theme.alpha(theme.accent, 0.25)
 
         RowLayout {
             id: bannerRow
             anchors.fill: parent
-            anchors.leftMargin: 8
-            anchors.rightMargin: 8
+            anchors.leftMargin: 10
+            anchors.rightMargin: 10
             anchors.topMargin: 5
             anchors.bottomMargin: 5
             spacing: 8
@@ -1375,18 +1506,18 @@ Item {
         }
     }
 
-    // Interactive keyboard-navigable /model picker (agy CLI style)
+    // Interactive keyboard-navigable /model picker
     Rectangle {
         id: modelPickerPalette
         visible: root.modelPickerOpen
         Layout.fillWidth: true
-        Layout.maximumWidth: root.detached ? 840 : 100000
+        Layout.maximumWidth: root.detached ? 720 : 100000
         Layout.alignment: Qt.AlignHCenter
         implicitHeight: visible ? Math.min(240, Math.max(64, modelPickerList.contentHeight + 34)) : 0
         radius: 10
-        color: theme.alpha(theme.elevated, 0.98)
+        color: theme.surface
         border.width: 1
-        border.color: theme.alpha(theme.accent, 0.65)
+        border.color: theme.alpha(theme.fg, 0.1)
         clip: true
 
         ColumnLayout {
@@ -1424,9 +1555,9 @@ Item {
                     readonly property bool selected: index === root.modelPickerIdx
 
                     width: modelPickerList.width
-                    height: 28
+                    height: 30
                     radius: 6
-                    color: selected ? theme.alpha(theme.accent, 0.24) : "transparent"
+                    color: selected ? theme.alpha(theme.elevated, 0.96) : "transparent"
 
                     RowLayout {
                         anchors.fill: parent
@@ -1453,7 +1584,7 @@ Item {
                             Layout.fillWidth: true
                             elide: Text.ElideRight
                             text: modelData.modelId
-                            color: selected ? theme.fg : theme.alpha(theme.fg, 0.88)
+                            color: selected ? theme.fg : theme.alpha(theme.fg, 0.85)
                             font.family: theme.fontFamily
                             font.pixelSize: Math.max(11, theme.fontSize - 1)
                         }
@@ -1483,18 +1614,18 @@ Item {
         }
     }
 
-    // Slash-command autocomplete palette (agy CLI style, pops above composer when typing '/')
+    // Slash-command autocomplete palette (pops above composer when typing '/')
     Rectangle {
         id: slashPalette
         visible: root.slashMenuActive && root.filteredSlashCommands.length > 0
         Layout.fillWidth: true
-        Layout.maximumWidth: root.detached ? 840 : 100000
+        Layout.maximumWidth: root.detached ? 720 : 100000
         Layout.alignment: Qt.AlignHCenter
         implicitHeight: visible ? Math.min(220, slashCol.implicitHeight + 10) : 0
         radius: 10
-        color: theme.alpha(theme.elevated, 0.98)
+        color: theme.surface
         border.width: 1
-        border.color: theme.alpha(theme.accent, 0.55)
+        border.color: theme.alpha(theme.fg, 0.1)
         clip: true
 
         Flickable {
@@ -1518,9 +1649,9 @@ Item {
                         readonly property bool selected: index === root.slashSelectedIdx
 
                         width: slashCol.width
-                        height: 28
+                        height: 30
                         radius: 6
-                        color: selected ? theme.alpha(theme.accent, 0.22) : "transparent"
+                        color: selected ? theme.alpha(theme.elevated, 0.96) : "transparent"
 
                         RowLayout {
                             anchors.fill: parent
@@ -1569,44 +1700,43 @@ Item {
         }
     }
 
-    // Unified Claude / Antigravity-style bottom composer card:
-    // working-folder context bar + attachment strip + multi-line input + bottom toolbar.
+    // Soft-modern elevated tonal composer card (Claude-style: faint hairline, ghost controls, solid send)
     Rectangle {
         id: composerCard
         Layout.fillWidth: true
-        Layout.maximumWidth: root.detached ? 840 : 100000
+        Layout.maximumWidth: root.detached ? 720 : 100000
         Layout.alignment: Qt.AlignHCenter
         Layout.preferredHeight: composerCol.implicitHeight + (root.detached ? 22 : 16)
-        radius: 14
-        color: theme.alpha(theme.surface, 0.96)
+        radius: 10
+        color: theme.surface
         border.width: 1
         border.color: client.listening
-            ? theme.accent
-            : (promptInput.activeFocus ? theme.alpha(theme.accent, 0.72) : theme.alpha(theme.border, 0.55))
+            ? theme.alpha(theme.accent, 0.7)
+            : (promptInput.activeFocus ? theme.alpha(theme.fg, 0.16) : theme.alpha(theme.fg, 0.07))
+
+        Behavior on border.color { ColorAnimation { duration: 120 } }
 
         ColumnLayout {
             id: composerCol
             anchors.fill: parent
-            anchors.leftMargin: root.detached ? 16 : 12
+            anchors.leftMargin: root.detached ? 14 : 12
             anchors.rightMargin: root.detached ? 14 : 10
-            anchors.topMargin: root.detached ? 11 : 9
+            anchors.topMargin: root.detached ? 10 : 9
             anchors.bottomMargin: root.detached ? 10 : 7
-            spacing: root.detached ? 10 : 8
+            spacing: root.detached ? 9 : 7
 
-            // Antigravity-style working folder context bar (click to pick or Ctrl+V a folder)
+            // Working folder context bar (quiet ghost chip; tinted only when a folder is active)
             RowLayout {
                 Layout.fillWidth: true
                 spacing: 6
 
                 Rectangle {
-                    Layout.preferredHeight: root.detached ? 26 : 22
+                    Layout.preferredHeight: root.detached ? 24 : 22
                     implicitWidth: Math.min(340, folderRow.implicitWidth + 14)
                     radius: 6
                     color: root.activeWorkingDir.length > 0
-                        ? theme.alpha(theme.accent, 0.14)
-                        : (folderBtnMouse.containsMouse ? theme.alpha(theme.elevated, 0.85) : "transparent")
-                    border.width: root.activeWorkingDir.length > 0 ? 1 : 0
-                    border.color: theme.alpha(theme.accent, 0.4)
+                        ? theme.alpha(theme.accent, 0.13)
+                        : (folderBtnMouse.containsMouse ? theme.alpha(theme.fg, 0.06) : "transparent")
 
                     RowLayout {
                         id: folderRow
@@ -1618,6 +1748,7 @@ Item {
                         Text {
                             text: "󰉋"
                             color: root.activeWorkingDir.length > 0 ? theme.accent : theme.muted
+                            opacity: root.activeWorkingDir.length > 0 ? 1.0 : 0.72
                             font.family: theme.fontFamily
                             font.pixelSize: Math.max(11, theme.fontSize - 2)
                         }
@@ -1627,6 +1758,7 @@ Item {
                                 ? root.activeWorkingDirLabel
                                 : "Set working folder"
                             color: root.activeWorkingDir.length > 0 ? theme.fg : theme.muted
+                            opacity: root.activeWorkingDir.length > 0 ? 1.0 : 0.72
                             font.family: theme.fontFamily
                             font.pixelSize: Math.max(10, theme.fontSize - 3)
                             font.weight: root.activeWorkingDir.length > 0 ? Font.Medium : Font.Normal
@@ -1648,8 +1780,8 @@ Item {
                     visible: root.activeWorkingDir.length > 0
                     Layout.preferredWidth: 20
                     Layout.preferredHeight: 20
-                    radius: 5
-                    color: clearDirMouse.containsMouse ? theme.alpha(theme.elevated, 0.9) : "transparent"
+                    radius: 6
+                    color: clearDirMouse.containsMouse ? theme.alpha(theme.fg, 0.08) : "transparent"
 
                     Text {
                         anchors.centerIn: parent
@@ -1706,7 +1838,7 @@ Item {
             // Multi-line scrollable text input
             Item {
                 Layout.fillWidth: true
-                Layout.preferredHeight: Math.min(112, Math.max(24, promptInput.implicitHeight + 4))
+                Layout.preferredHeight: Math.min(112, Math.max(26, promptInput.implicitHeight + 4))
                 clip: true
 
                 Text {
@@ -1718,6 +1850,7 @@ Item {
                         ? "Filter models…"
                         : (client.connected ? "Ask Champo…" : "Waiting for champo-daemon…")
                     color: theme.muted
+                    opacity: 0.68
                     font.family: theme.fontFamily
                     font.pixelSize: theme.fontSize
                 }
@@ -1740,7 +1873,7 @@ Item {
                         selectedTextColor: theme.bg
                         font.family: theme.fontFamily
                         font.pixelSize: theme.fontSize
-                        enabled: client.connected
+                        enabled: client.connected && !(root.detached && root.settingsOpen) && !pastedModal.open
                         topPadding: 2
                         bottomPadding: 2
 
@@ -1833,23 +1966,21 @@ Item {
                 }
             }
 
-            // Bottom toolbar inside composer card
+            // Bottom toolbar inside composer card (borderless ghost controls + clean solid send)
             RowLayout {
                 Layout.fillWidth: true
-                spacing: 6
+                spacing: 4
 
-                // Attach image (+) button (max 1 image per message)
+                // Attach image (+) ghost button
                 Rectangle {
                     id: attachImgBtn
-                    Layout.preferredWidth: 26
-                    Layout.preferredHeight: 26
-                    radius: 7
-                    color: attachImgMouse.containsMouse
-                        ? theme.alpha(theme.elevated, 0.9)
-                        : theme.alpha(theme.elevated, 0.42)
-                    border.width: root.hasImageAttachment ? 1 : 0
-                    border.color: theme.alpha(theme.accent, 0.5)
-                    opacity: (!client.connected || client.busy) ? 0.45 : (root.hasImageAttachment ? 0.65 : 1.0)
+                    Layout.preferredWidth: 28
+                    Layout.preferredHeight: 28
+                    radius: 8
+                    color: root.hasImageAttachment
+                        ? theme.alpha(theme.accent, 0.14)
+                        : (attachImgMouse.containsMouse ? theme.alpha(theme.fg, 0.07) : "transparent")
+                    opacity: (!client.connected || client.busy) ? 0.45 : (root.hasImageAttachment ? 0.7 : 1.0)
 
                     Text {
                         anchors.centerIn: parent
@@ -1871,28 +2002,26 @@ Item {
                     }
                 }
 
-                // Compact Model selector chip (opens upward model picker)
+                // Compact borderless Model selector chip
                 Rectangle {
                     id: modelChip
                     readonly property var provObj: root._activeProviderObj()
                     readonly property bool hasKey: Boolean(provObj && provObj.has_key)
 
-                    Layout.preferredHeight: 26
-                    Layout.preferredWidth: Math.min(210, modelChipRow.implicitWidth + 14)
+                    Layout.preferredHeight: 28
+                    Layout.preferredWidth: Math.min(210, modelChipRow.implicitWidth + 16)
                     Layout.maximumWidth: 210
-                    radius: 7
+                    radius: 8
                     color: root.modelPickerOpen
-                        ? theme.alpha(theme.accent, 0.18)
-                        : (modelChipMouse.containsMouse ? theme.alpha(theme.elevated, 0.85) : theme.alpha(theme.elevated, 0.45))
-                    border.width: root.modelPickerOpen ? 1 : 0
-                    border.color: theme.alpha(theme.accent, 0.55)
+                        ? theme.alpha(theme.accent, 0.15)
+                        : (modelChipMouse.containsMouse ? theme.alpha(theme.fg, 0.07) : "transparent")
                     opacity: client.busy ? 0.5 : 1.0
 
                     RowLayout {
                         id: modelChipRow
                         anchors.fill: parent
-                        anchors.leftMargin: 7
-                        anchors.rightMargin: 7
+                        anchors.leftMargin: 8
+                        anchors.rightMargin: 8
                         spacing: 5
 
                         Rectangle {
@@ -1938,18 +2067,16 @@ Item {
                     }
                 }
 
-                // Auto / Manual routing toggle chip
+                // Borderless Auto / Manual routing toggle chip
                 Rectangle {
                     id: routeChip
                     readonly property bool isAuto: client.routingMode === "auto"
-                    Layout.preferredHeight: 26
-                    implicitWidth: routeChipRow.implicitWidth + 14
-                    radius: 7
+                    Layout.preferredHeight: 28
+                    implicitWidth: routeChipRow.implicitWidth + 16
+                    radius: 8
                     color: routeChip.isAuto
-                        ? theme.alpha(theme.accent, 0.16)
-                        : (routeChipMouse.containsMouse ? theme.alpha(theme.elevated, 0.85) : "transparent")
-                    border.width: 1
-                    border.color: routeChip.isAuto ? theme.alpha(theme.accent, 0.45) : theme.alpha(theme.border, 0.4)
+                        ? theme.alpha(theme.accent, 0.13)
+                        : (routeChipMouse.containsMouse ? theme.alpha(theme.fg, 0.07) : "transparent")
                     opacity: client.busy ? 0.5 : 1.0
 
                     Row {
@@ -1985,7 +2112,7 @@ Item {
                     }
                 }
 
-                // Optional Thinking-level chip (shown only when active model supports it)
+                // Optional borderless Thinking-level chip
                 Rectangle {
                     id: thinkChip
                     readonly property var modelObj: root._activeModelObj()
@@ -1996,16 +2123,12 @@ Item {
                     )
 
                     visible: supported
-                    Layout.preferredHeight: 26
-                    implicitWidth: thinkLbl.implicitWidth + 14
-                    radius: 7
+                    Layout.preferredHeight: 28
+                    implicitWidth: thinkLbl.implicitWidth + 16
+                    radius: 8
                     color: client.thinkingLevel !== null
-                        ? theme.alpha(theme.accent, 0.16)
-                        : (thinkChipMouse.containsMouse ? theme.alpha(theme.elevated, 0.85) : "transparent")
-                    border.width: 1
-                    border.color: client.thinkingLevel !== null
-                        ? theme.alpha(theme.accent, 0.45)
-                        : theme.alpha(theme.border, 0.4)
+                        ? theme.alpha(theme.accent, 0.13)
+                        : (thinkChipMouse.containsMouse ? theme.alpha(theme.fg, 0.07) : "transparent")
                     opacity: client.busy ? 0.5 : 1.0
 
                     Text {
@@ -2029,21 +2152,18 @@ Item {
 
                 Item { Layout.fillWidth: true }
 
-                // Push-to-talk Mic button (neutral when idle/speaking; expands to Claude/AGY "● Listening…" pill while recording)
+                // Push-to-talk Mic ghost button (expands to tonal "● Listening…" pill while recording)
                 Rectangle {
                     id: micBtn
                     Layout.preferredHeight: 28
                     Layout.preferredWidth: client.listening ? (listeningRow.implicitWidth + 18) : 28
-                    radius: 14
+                    radius: 8
                     color: client.listening
-                        ? theme.alpha(theme.accent, 0.18)
-                        : (micMouse.containsMouse ? theme.alpha(theme.elevated, 0.9) : "transparent")
-                    border.width: client.listening ? 1 : 0
-                    border.color: theme.alpha(theme.accent, 0.65)
+                        ? theme.alpha(theme.accent, 0.16)
+                        : (micMouse.containsMouse ? theme.alpha(theme.fg, 0.07) : "transparent")
                     opacity: (!client.connected || (client.busy && !client.listening)) ? 0.45 : 1.0
                     Behavior on Layout.preferredWidth { NumberAnimation { duration: 160; easing.type: Easing.OutCubic } }
 
-                    // Neutral mic icon when not recording (never yellow during TTS)
                     Text {
                         visible: !client.listening
                         anchors.centerIn: parent
@@ -2053,7 +2173,6 @@ Item {
                         font.pixelSize: Math.max(13, theme.fontSize + 1)
                     }
 
-                    // Claude/Antigravity-style active listening pill (pulsing dot + "Listening…")
                     Row {
                         id: listeningRow
                         visible: client.listening
@@ -2096,7 +2215,7 @@ Item {
                     }
                 }
 
-                // Circular accent Send (↑) / Live Speaking Waveform (hover → Stop ■) / Cancel (■) button
+                // Clean rounded-square Send (↑) / Speaking Waveform / Stop (■) button
                 Rectangle {
                     id: sendBtn
                     readonly property bool isSpeakingOnly: !client.busy && client.speaking
@@ -2105,18 +2224,15 @@ Item {
                     readonly property bool canSend: (promptInput.text.trim().length > 0 || root.pendingAttachments.length > 0) && client.connected
                     Layout.preferredWidth: 28
                     Layout.preferredHeight: 28
-                    radius: 14
+                    radius: 8
                     color: sendBtn.showStop
                         ? theme.alpha(theme.critical, 0.88)
                         : (sendBtn.showSpeakingWave
-                            ? theme.alpha(theme.accent, 0.20)
+                            ? theme.alpha(theme.accent, 0.16)
                             : (sendBtn.canSend
                                 ? theme.accent
-                                : theme.alpha(theme.elevated, 0.72)))
-                    border.width: sendBtn.showSpeakingWave ? 1 : 0
-                    border.color: theme.alpha(theme.accent, 0.55)
+                                : theme.alpha(theme.fg, 0.08)))
 
-                    // Live 3-bar audio-reactive speaking waveform (hover reveals Stop ■)
                     Row {
                         anchors.centerIn: parent
                         spacing: 2.5
@@ -2176,6 +2292,22 @@ Item {
             }
         }
     }
+
+    // Compact single-line quick-action chips tucked cleanly below the centered composer in detached mode
+    QuickActionChips {
+        visible: root.detached && root.isEmptyConversation && client.connected && client.activeProviderHasKey
+        Layout.alignment: Qt.AlignHCenter
+        Layout.topMargin: 4
+        client: root.client
+        theme: root.theme
+    }
+
+    // Bottom spacer in detached mode to keep empty-state hero + composer + chips gracefully centered
+    Item {
+        visible: root.detached && root.isEmptyConversation
+        Layout.fillHeight: true
+        Layout.preferredHeight: 1.35
+    }
             }
         }
     }
@@ -2186,6 +2318,25 @@ Item {
         visible: root.detached && root.settingsOpen
         anchors.fill: parent
         z: 80
+        focus: visible
+
+        onVisibleChanged: {
+            if (visible) {
+                promptInput.focus = false;
+                detachedSettingsOverlay.forceActiveFocus();
+            } else if (root.visible) {
+                Qt.callLater(function() {
+                    if (root.visible && !root.settingsOpen && !pastedModal.open) {
+                        promptInput.forceActiveFocus();
+                    }
+                });
+            }
+        }
+
+        Keys.onEscapePressed: function(event) {
+            event.accepted = true;
+            root.settingsOpen = false;
+        }
 
         Rectangle {
             anchors.fill: parent
@@ -2199,12 +2350,12 @@ Item {
 
         Rectangle {
             anchors.centerIn: parent
-            width: Math.min(parent.width - 40, 540)
-            height: Math.min(parent.height - 48, modalSettingsCol.implicitHeight + 28)
-            radius: 14
+            width: Math.min(parent.width - 40, 520)
+            height: Math.min(parent.height - 48, modalSettingsCol.implicitHeight + 32)
+            radius: 10
             color: theme.surface
             border.width: 1
-            border.color: theme.alpha(theme.border, 0.85)
+            border.color: theme.alpha(theme.fg, 0.09)
             clip: true
 
             MouseArea {
@@ -2214,7 +2365,7 @@ Item {
 
             Flickable {
                 anchors.fill: parent
-                anchors.margins: 14
+                anchors.margins: 16
                 contentWidth: width
                 contentHeight: modalSettingsCol.implicitHeight
                 flickableDirection: Flickable.VerticalFlick
@@ -2248,10 +2399,10 @@ Item {
                         }
 
                         Rectangle {
-                            width: 26
-                            height: 26
-                            radius: 6
-                            color: closeSetMouse.containsMouse ? theme.alpha(theme.elevated, 0.9) : "transparent"
+                            width: 28
+                            height: 28
+                            radius: 8
+                            color: closeSetMouse.containsMouse ? theme.alpha(theme.fg, 0.08) : "transparent"
 
                             Text {
                                 anchors.centerIn: parent
@@ -2271,14 +2422,12 @@ Item {
                         }
                     }
 
-                    // Appearance: Hybrid theme toggle (Detached obsidian vs Follow system dynamic theme)
+                    // Appearance: Hybrid theme toggle (borderless tonal row)
                     Rectangle {
                         Layout.fillWidth: true
-                        Layout.preferredHeight: 44
-                        radius: 9
-                        color: theme.alpha(theme.bg, 0.55)
-                        border.width: 1
-                        border.color: theme.alpha(theme.border, 0.45)
+                        Layout.preferredHeight: 46
+                        radius: 8
+                        color: theme.alpha(theme.bg, 0.45)
 
                         RowLayout {
                             anchors.fill: parent
@@ -2303,6 +2452,7 @@ Item {
                                         ? "Using dynamic Quickshell wallpaper colors"
                                         : "Using Champo's dedicated obsidian palette"
                                     color: theme.muted
+                                    opacity: 0.78
                                     font.family: theme.fontFamily
                                     font.pixelSize: Math.max(9, theme.fontSize - 3)
                                 }
@@ -2312,9 +2462,7 @@ Item {
                                 Layout.preferredWidth: 38
                                 Layout.preferredHeight: 20
                                 radius: 10
-                                color: root.followSystemTheme ? theme.accent : theme.alpha(theme.elevated, 0.95)
-                                border.width: 1
-                                border.color: root.followSystemTheme ? theme.accent : theme.alpha(theme.border, 0.7)
+                                color: root.followSystemTheme ? theme.accent : theme.elevated
 
                                 Rectangle {
                                     width: 14
@@ -2335,12 +2483,12 @@ Item {
                         }
                     }
 
-                    // Segmented tabs: Quotas & Usage | Voice & Keys
+                    // Borderless segmented tabs: Quotas & Usage | Voice & Keys
                     Rectangle {
                         Layout.fillWidth: true
-                        Layout.preferredHeight: 30
+                        Layout.preferredHeight: 32
                         radius: 8
-                        color: theme.alpha(theme.bg, 0.55)
+                        color: theme.alpha(theme.bg, 0.45)
 
                         RowLayout {
                             anchors.fill: parent
@@ -2351,9 +2499,7 @@ Item {
                                 Layout.fillWidth: true
                                 Layout.fillHeight: true
                                 radius: 6
-                                color: root.settingsTab === 0 ? theme.alpha(theme.elevated, 0.98) : "transparent"
-                                border.width: root.settingsTab === 0 ? 1 : 0
-                                border.color: theme.alpha(theme.border, 0.5)
+                                color: root.settingsTab === 0 ? theme.elevated : "transparent"
 
                                 Text {
                                     anchors.centerIn: parent
@@ -2375,9 +2521,7 @@ Item {
                                 Layout.fillWidth: true
                                 Layout.fillHeight: true
                                 radius: 6
-                                color: root.settingsTab === 1 ? theme.alpha(theme.elevated, 0.98) : "transparent"
-                                border.width: root.settingsTab === 1 ? 1 : 0
-                                border.color: theme.alpha(theme.border, 0.5)
+                                color: root.settingsTab === 1 ? theme.elevated : "transparent"
 
                                 Text {
                                     anchors.centerIn: parent
@@ -2422,7 +2566,7 @@ Item {
                         Rectangle {
                             Layout.fillWidth: true
                             Layout.preferredHeight: 1
-                            color: theme.alpha(theme.border, 0.28)
+                            color: theme.alpha(theme.fg, 0.07)
                         }
 
                         Flow {
@@ -2446,9 +2590,7 @@ Item {
                                         height: 18
                                         implicitWidth: mKeyTxt.implicitWidth + 10
                                         radius: 4
-                                        color: theme.alpha(theme.bg, 0.75)
-                                        border.width: 1
-                                        border.color: theme.alpha(theme.border, 0.5)
+                                        color: theme.alpha(theme.bg, 0.55)
                                         anchors.verticalCenter: parent.verticalCenter
 
                                         Text {
