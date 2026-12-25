@@ -3,13 +3,14 @@
 use crate::secrets::SecretStore;
 use crate::tools::runner::{run_exec, which};
 use crate::voice::TranscriptResult;
-use champo_proto::{ChampoError, ErrorCode, SttMode};
+use champo_proto::{now_ms, ChampoError, ErrorCode, SttMode};
 use regex::Regex;
 use reqwest::{multipart, Client};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -81,7 +82,11 @@ pub struct SttManager {
     whisper_model_path: Option<PathBuf>,
     secrets: SecretStore,
     client: Client,
+    groq_cooldown_until_ms: AtomicI64,
+    groq_remaining_requests: AtomicI64,
 }
+
+const GROQ_PARTIAL_MIN_REMAINING: i64 = 15;
 
 impl SttManager {
     pub fn new(
@@ -98,6 +103,54 @@ impl SttManager {
             whisper_model_path,
             secrets,
             client,
+            groq_cooldown_until_ms: AtomicI64::new(0),
+            groq_remaining_requests: AtomicI64::new(-1),
+        }
+    }
+
+    /// True when STT will hit cloud Groq Whisper rather than local `whisper-cli`.
+    pub fn is_cloud_only(&self, mode: SttMode) -> bool {
+        match mode {
+            SttMode::Groq => true,
+            SttMode::Local => false,
+            SttMode::Auto => !self.local_available(),
+        }
+    }
+
+    /// Suppress non-essential live partials when Groq STT is rate-limited or running
+    /// low on daily quota so remaining requests are preserved for final turn STT.
+    pub fn should_suppress_cloud_partials(&self, mode: SttMode) -> bool {
+        if !self.is_cloud_only(mode) {
+            return false;
+        }
+        if now_ms() < self.groq_cooldown_until_ms.load(Ordering::SeqCst) {
+            return true;
+        }
+        let rem = self.groq_remaining_requests.load(Ordering::SeqCst);
+        (0..=GROQ_PARTIAL_MIN_REMAINING).contains(&rem)
+    }
+
+    /// Final turn transcription: retries once after a short `Retry-After` (<= 4s) on Groq 429.
+    pub async fn transcribe_final(
+        &self,
+        wav_bytes: &[u8],
+        mode: SttMode,
+    ) -> Result<TranscriptResult, ChampoError> {
+        match self.transcribe(wav_bytes, mode).await {
+            Ok(res) => Ok(res),
+            Err(err) if err.code == ErrorCode::RateLimit => {
+                let wait_ms = self
+                    .groq_cooldown_until_ms
+                    .load(Ordering::SeqCst)
+                    .saturating_sub(now_ms());
+                if wait_ms > 0 && wait_ms <= 4_000 {
+                    tokio::time::sleep(Duration::from_millis(wait_ms as u64)).await;
+                    self.transcribe(wav_bytes, mode).await
+                } else {
+                    Err(err)
+                }
+            }
+            Err(err) => Err(err),
         }
     }
 
@@ -263,8 +316,27 @@ impl SttManager {
             .await
             .map_err(|e| ChampoError::new(ErrorCode::Network, format!("Groq STT failed: {e}")))?;
 
+        if let Some(rem) = resp
+            .headers()
+            .get("x-ratelimit-remaining-requests")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<i64>().ok())
+        {
+            self.groq_remaining_requests.store(rem, Ordering::SeqCst);
+        }
+
         if !resp.status().is_success() {
             let status = resp.status();
+            let retry_after_sec = resp
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<f64>().ok());
+            if status.as_u16() == 429 {
+                let wait_ms = (retry_after_sec.unwrap_or(20.0).clamp(1.0, 300.0) * 1000.0) as i64;
+                self.groq_cooldown_until_ms
+                    .store(now_ms() + wait_ms, Ordering::SeqCst);
+            }
             let body = resp.text().await.unwrap_or_default();
             return Err(ChampoError::new(
                 if status.as_u16() == 429 {
@@ -312,5 +384,24 @@ mod tests {
             sanitize_transcript("open firefox please"),
             "open firefox please"
         );
+    }
+
+    #[test]
+    fn cloud_partials_suppress_on_cooldown_or_low_quota() {
+        let mgr = SttManager::new("nonexistent-whisper-bin".into(), None, SecretStore::env_only());
+        assert!(mgr.is_cloud_only(SttMode::Auto));
+        assert!(!mgr.should_suppress_cloud_partials(SttMode::Auto));
+
+        // Low daily remaining quota suppresses partials to save budget for final turn STT.
+        mgr.groq_remaining_requests.store(10, Ordering::SeqCst);
+        assert!(mgr.should_suppress_cloud_partials(SttMode::Auto));
+
+        // Healthy quota re-enables partials unless in active 429 cooldown.
+        mgr.groq_remaining_requests.store(40, Ordering::SeqCst);
+        assert!(!mgr.should_suppress_cloud_partials(SttMode::Auto));
+
+        mgr.groq_cooldown_until_ms
+            .store(now_ms() + 15_000, Ordering::SeqCst);
+        assert!(mgr.should_suppress_cloud_partials(SttMode::Auto));
     }
 }

@@ -125,6 +125,16 @@ impl Drop for AtomicFlagReset {
     }
 }
 
+const CLOUD_PARTIAL_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(2200);
+const MAX_CLOUD_PARTIALS_PER_CAPTURE: u32 = 4;
+
+#[derive(Default)]
+struct VoicePartialThrottle {
+    capture_id: u64,
+    last_cloud_partial_at: Option<std::time::Instant>,
+    cloud_partials_in_capture: u32,
+}
+
 pub struct Orchestrator {
     pub config: ChampoConfig,
     pub store: SqliteMemoryStore,
@@ -137,6 +147,8 @@ pub struct Orchestrator {
     fsm: Mutex<AssistantFsm>,
     active_turn: Mutex<Option<ActiveTurnHandle>>,
     speaking_turn_id: Mutex<Option<String>>,
+    voice_partial_throttle: Mutex<VoicePartialThrottle>,
+    ptt_auto_send: std::sync::atomic::AtomicBool,
     broadcaster: RwLock<Option<Arc<dyn EventBroadcaster>>>,
     pub tts_enabled: RwLock<bool>,
     pub stt_mode: RwLock<SttMode>,
@@ -168,6 +180,8 @@ impl Orchestrator {
             fsm: Mutex::new(AssistantFsm::default()),
             active_turn: Mutex::new(None),
             speaking_turn_id: Mutex::new(None),
+            voice_partial_throttle: Mutex::new(VoicePartialThrottle::default()),
+            ptt_auto_send: std::sync::atomic::AtomicBool::new(true),
             broadcaster: RwLock::new(None),
             tts_enabled: RwLock::new(tts_enabled),
             stt_mode: RwLock::new(stt_mode),
@@ -326,6 +340,13 @@ impl Orchestrator {
     }
 
     pub async fn start_ptt(self: &Arc<Self>) -> Result<Value, ChampoError> {
+        self.start_ptt_with_options(true).await
+    }
+
+    pub async fn start_ptt_with_options(
+        self: &Arc<Self>,
+        auto_send: bool,
+    ) -> Result<Value, ChampoError> {
         let Some(ref vc) = self.voice else {
             return Err(ChampoError::new(
                 ErrorCode::NotFound,
@@ -345,10 +366,17 @@ impl Orchestrator {
                 .transition_state(AssistantState::Idle, None, "ptt_barge_in")
                 .await;
         }
+        self.ptt_auto_send
+            .store(auto_send, std::sync::atomic::Ordering::SeqCst);
         self.sfx.play(SfxName::Listen);
+        {
+            let mut throttle = self.voice_partial_throttle.lock().await;
+            *throttle = VoicePartialThrottle::default();
+        }
         let orch = Arc::clone(self);
         let pause_check_busy = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        vc.recorder
+        let capture_id = vc
+            .recorder
             .start_with_vad(Some(Box::new(move |capture_id: u64, ev: PttPauseEvent| {
                 let o = Arc::clone(&orch);
                 let busy = Arc::clone(&pause_check_busy);
@@ -373,12 +401,18 @@ impl Orchestrator {
                     }
                     PttPauseEvent::HardStop => {
                         tokio::spawn(async move {
-                            let _ = o.stop_ptt_for_capture(Some(capture_id)).await;
+                            if let Err(err) = o.stop_ptt_for_capture(Some(capture_id)).await {
+                                warn!(capture_id, error = %err, "PTT auto-stop failed");
+                            }
                         });
                     }
                 }
             })))
             .await?;
+        {
+            let mut throttle = self.voice_partial_throttle.lock().await;
+            throttle.capture_id = capture_id;
+        }
         if let Err(err) = self
             .transition_state(AssistantState::Listening, None, "ptt_start")
             .await
@@ -386,12 +420,49 @@ impl Orchestrator {
             vc.recorder.cancel().await;
             return Err(err);
         }
-        Ok(json!({ "listening": true }))
+        info!(capture_id, auto_send, "PTT listening started");
+        Ok(json!({ "listening": true, "auto_send": auto_send }))
     }
 
-    /// Runs every ~1.15s during active PTT speech to show live heard captions in the HUD.
-    /// If the user already said a custom trigger phrase ("cook that", "please brother", etc.),
-    /// finalizes immediately without waiting for trailing silence.
+    async fn allow_partial_stt(&self, vc: &VoiceController, capture_id: u64) -> bool {
+        if !vc.is_cloud_stt().await {
+            return true;
+        }
+        if vc.should_suppress_cloud_partials().await {
+            return false;
+        }
+        let mut guard = self.voice_partial_throttle.lock().await;
+        if guard.capture_id != capture_id {
+            guard.capture_id = capture_id;
+            guard.last_cloud_partial_at = None;
+            guard.cloud_partials_in_capture = 0;
+        }
+        if guard.cloud_partials_in_capture >= MAX_CLOUD_PARTIALS_PER_CAPTURE {
+            return false;
+        }
+        if let Some(last) = guard.last_cloud_partial_at {
+            if last.elapsed() < CLOUD_PARTIAL_MIN_INTERVAL {
+                return false;
+            }
+        }
+        guard.last_cloud_partial_at = Some(std::time::Instant::now());
+        guard.cloud_partials_in_capture += 1;
+        true
+    }
+
+    async fn emit_voice_error(&self, err: &ChampoError, context: &str) {
+        warn!(code = ?err.code, error = %err.message, context, "Voice pipeline error");
+        let msg = if err.code == ErrorCode::RateLimit {
+            "Voice transcription rate-limited (Groq STT quota). Wait a moment or install local whisper-cli.".to_string()
+        } else {
+            format!("Voice {context} failed: {}", err.message)
+        };
+        let ev = make_error(err.code, &msg, false, Some("stt"), None, None);
+        self.emit(&ev).await;
+    }
+
+    /// Runs periodically during active PTT speech to show live heard captions in the HUD.
+    /// Automatically throttled on cloud Groq STT so long prompts never exhaust Groq RPM/RPD.
     async fn handle_ptt_live_partial(self: &Arc<Self>, capture_id: u64) {
         let Some(ref vc) = self.voice else {
             return;
@@ -399,11 +470,18 @@ impl Orchestrator {
         if self.current_state().await != AssistantState::Listening {
             return;
         }
+        if !self.allow_partial_stt(vc, capture_id).await {
+            return;
+        }
         let Some(wav) = vc.recorder.snapshot_wav_if_capture(capture_id).await else {
             return;
         };
-        let Ok(res) = vc.transcribe_wav(&wav).await else {
-            return;
+        let res = match vc.transcribe_wav(&wav).await {
+            Ok(r) => r,
+            Err(err) => {
+                warn!(capture_id, error = %err, "Live partial STT failed");
+                return;
+            }
         };
         if self.current_state().await != AssistantState::Listening {
             return;
@@ -412,6 +490,9 @@ impl Orchestrator {
         if trimmed.is_empty() {
             return;
         }
+        let auto_send = self
+            .ptt_auto_send
+            .load(std::sync::atomic::Ordering::SeqCst);
         if let Some((cleaned, _)) = strip_end_trigger(trimmed, &self.config.ptt_end_phrases) {
             if vc.recorder.stop_if_capture(capture_id).await.is_err() {
                 return;
@@ -425,18 +506,23 @@ impl Orchestrator {
                 "engine": res.engine,
                 "language": res.language,
                 "duration_ms": res.duration_ms,
+                "auto_send": auto_send,
             }))
             .await;
-            if cleaned.trim().is_empty() {
-                self.transition_idle_if_no_active_turn("empty_transcript")
-                    .await;
+            if cleaned.trim().is_empty() || !auto_send {
+                self.transition_idle_if_no_active_turn(if auto_send {
+                    "empty_transcript"
+                } else {
+                    "dictation_complete"
+                })
+                .await;
                 return;
             }
-            if self
+            if let Err(err) = self
                 .start_turn(cleaned, None, None, None, true, Vec::new(), None)
                 .await
-                .is_err()
             {
+                self.emit_voice_error(&err, "turn start").await;
                 self.transition_idle_if_no_active_turn("turn_start_error")
                     .await;
             }
@@ -465,21 +551,31 @@ impl Orchestrator {
         if self.current_state().await != AssistantState::Listening {
             return;
         }
+        if vc.should_suppress_cloud_partials().await {
+            return;
+        }
         let Some(wav) = vc.recorder.snapshot_wav_if_capture(capture_id).await else {
             return;
         };
-        let Ok(res) = vc.transcribe_wav(&wav).await else {
-            return;
+        let res = match vc.transcribe_wav(&wav).await {
+            Ok(r) => r,
+            Err(err) => {
+                warn!(capture_id, error = %err, "Brief-pause STT check failed");
+                return;
+            }
         };
         // User may have cancelled or manually stopped while STT was in flight.
         if self.current_state().await != AssistantState::Listening {
             return;
         }
+        let auto_send = self
+            .ptt_auto_send
+            .load(std::sync::atomic::Ordering::SeqCst);
         let decision = evaluate_pause_transcript(&res.text, &self.config.ptt_end_phrases);
         let final_text = match decision {
-            EndOfTurnDecision::TriggerPhrase { cleaned_prompt, .. }
-            | EndOfTurnDecision::Complete { cleaned_prompt } => cleaned_prompt,
-            EndOfTurnDecision::WaitForMore => {
+            EndOfTurnDecision::TriggerPhrase { cleaned_prompt, .. } => cleaned_prompt,
+            EndOfTurnDecision::Complete { cleaned_prompt } if auto_send => cleaned_prompt,
+            EndOfTurnDecision::Complete { .. } | EndOfTurnDecision::WaitForMore => {
                 if vc.recorder.snapshot_wav_if_capture(capture_id).await.is_none() {
                     return;
                 }
@@ -510,18 +606,23 @@ impl Orchestrator {
             "engine": res.engine,
             "language": res.language,
             "duration_ms": res.duration_ms,
+            "auto_send": auto_send,
         }))
         .await;
-        if final_text.trim().is_empty() {
-            self.transition_idle_if_no_active_turn("empty_transcript")
-                .await;
+        if final_text.trim().is_empty() || !auto_send {
+            self.transition_idle_if_no_active_turn(if auto_send {
+                "empty_transcript"
+            } else {
+                "dictation_complete"
+            })
+            .await;
             return;
         }
-        if self
+        if let Err(err) = self
             .start_turn(final_text, None, None, None, true, Vec::new(), None)
             .await
-            .is_err()
         {
+            self.emit_voice_error(&err, "turn start").await;
             self.transition_idle_if_no_active_turn("turn_start_error")
                 .await;
         }
@@ -559,33 +660,56 @@ impl Orchestrator {
                 return Err(e);
             }
         };
-        // Immediately leave LISTENING so the HUD switches to "Cooking…" during STT.
+        // Immediately leave LISTENING so the HUD switches to transcribing state during STT.
         let _ = self
             .transition_state(AssistantState::Processing, None, "transcribing")
             .await;
-        let res = match vc.transcribe_wav(&wav).await {
+        let res = match vc.transcribe_wav_final(&wav).await {
             Ok(r) => r,
             Err(e) => {
+                self.emit_voice_error(&e, "transcription").await;
                 self.transition_idle_if_no_active_turn("stt_error").await;
                 return Err(e);
             }
         };
+        let auto_send = self
+            .ptt_auto_send
+            .load(std::sync::atomic::Ordering::SeqCst);
         let cleaned_text = strip_end_trigger(&res.text, &self.config.ptt_end_phrases)
             .map(|(cleaned, _)| cleaned)
             .unwrap_or_else(|| res.text.trim().to_string());
+        info!(
+            engine = %res.engine,
+            wav_bytes = wav.len(),
+            transcript_chars = cleaned_text.chars().count(),
+            stt_ms = res.duration_ms,
+            auto_send,
+            "PTT transcription finished"
+        );
         self.emit(&json!({
             "type": "voice.transcript",
             "text": cleaned_text,
             "engine": res.engine,
             "language": res.language,
             "duration_ms": res.duration_ms,
+            "auto_send": auto_send,
         }))
         .await;
 
         if cleaned_text.trim().is_empty() {
+            warn!(wav_bytes = wav.len(), "PTT transcription produced empty text");
             self.transition_idle_if_no_active_turn("empty_transcript")
                 .await;
-            return Ok(json!({ "transcript": "", "started_turn": false }));
+            return Ok(json!({ "transcript": "", "started_turn": false, "auto_send": auto_send }));
+        }
+        if !auto_send {
+            self.transition_idle_if_no_active_turn("dictation_complete")
+                .await;
+            return Ok(json!({
+                "transcript": cleaned_text,
+                "started_turn": false,
+                "auto_send": false,
+            }));
         }
         let (turn_id, session_id) = match self
             .start_turn(cleaned_text.clone(), None, None, None, true, Vec::new(), None)
@@ -593,6 +717,7 @@ impl Orchestrator {
         {
             Ok(pair) => pair,
             Err(e) => {
+                self.emit_voice_error(&e, "turn start").await;
                 self.transition_idle_if_no_active_turn("turn_start_error")
                     .await;
                 return Err(e);
@@ -626,6 +751,10 @@ impl Orchestrator {
                 .transition_state(AssistantState::Idle, None, "wake_barge_in")
                 .await;
         }
+        {
+            let mut throttle = self.voice_partial_throttle.lock().await;
+            *throttle = VoicePartialThrottle::default();
+        }
         self.sfx.play(SfxName::Listen);
         self.transition_state(AssistantState::Listening, None, "wake_detected")
             .await?;
@@ -655,6 +784,7 @@ impl Orchestrator {
         {
             Ok(w) => w,
             Err(e) => {
+                self.emit_voice_error(&e, "audio decode").await;
                 self.transition_idle_if_no_active_turn("stt_error").await;
                 return Err(e);
             }
@@ -662,9 +792,10 @@ impl Orchestrator {
         let _ = self
             .transition_state(AssistantState::Processing, None, "transcribing")
             .await;
-        let res = match vc.transcribe_wav(&wav).await {
+        let res = match vc.transcribe_wav_final(&wav).await {
             Ok(r) => r,
             Err(e) => {
+                self.emit_voice_error(&e, "transcription").await;
                 self.transition_idle_if_no_active_turn("stt_error").await;
                 return Err(e);
             }
@@ -672,6 +803,13 @@ impl Orchestrator {
         let cleaned_text = strip_end_trigger(&res.text, &self.config.ptt_end_phrases)
             .map(|(cleaned, _)| cleaned)
             .unwrap_or_else(|| res.text.trim().to_string());
+        info!(
+            engine = %res.engine,
+            wav_bytes = wav.len(),
+            transcript_chars = cleaned_text.chars().count(),
+            stt_ms = res.duration_ms,
+            "Wake-word transcription finished"
+        );
         self.emit(&json!({
             "type": "voice.transcript",
             "text": cleaned_text,
@@ -681,6 +819,7 @@ impl Orchestrator {
         }))
         .await;
         if cleaned_text.trim().is_empty() {
+            warn!(wav_bytes = wav.len(), "Wake-word transcription produced empty text");
             self.transition_idle_if_no_active_turn("empty_transcript")
                 .await;
             return Ok(json!({ "transcript": "", "started_turn": false }));
@@ -691,6 +830,7 @@ impl Orchestrator {
         {
             Ok(pair) => pair,
             Err(e) => {
+                self.emit_voice_error(&e, "turn start").await;
                 self.transition_idle_if_no_active_turn("turn_start_error")
                     .await;
                 return Err(e);
@@ -711,6 +851,9 @@ impl Orchestrator {
         let Some(ref vc) = self.voice else {
             return Ok(json!({ "text": "" }));
         };
+        if !self.allow_partial_stt(vc, 0).await {
+            return Ok(json!({ "text": "" }));
+        }
         let wav = BASE64_STANDARD
             .decode(audio_wav_b64.trim())
             .map_err(|_| ChampoError::invalid_request("Invalid base64 audio_wav_b64 payload."))?;

@@ -55,6 +55,10 @@ where
     Deserialize::deserialize(deserializer).map(Some)
 }
 
+fn default_true() -> bool {
+    true
+}
+
 fn default_wake_word() -> String {
     "hey_champo".to_string()
 }
@@ -150,6 +154,8 @@ pub enum ClientRequest {
     VoicePttStart {
         #[serde(default)]
         req_id: Option<String>,
+        #[serde(default = "default_true")]
+        auto_send: bool,
     },
     #[serde(rename = "voice.ptt_stop")]
     VoicePttStop {
@@ -258,7 +264,7 @@ impl ClientRequest {
             | Self::ChatReset { req_id }
             | Self::ProviderSet { req_id, .. }
             | Self::ToolConfirm { req_id, .. }
-            | Self::VoicePttStart { req_id }
+            | Self::VoicePttStart { req_id, .. }
             | Self::VoicePttStop { req_id }
             | Self::VoiceWake { req_id, .. }
             | Self::VoiceSpeechEnd { req_id, .. }
@@ -522,6 +528,26 @@ mod tests {
         match req {
             ClientRequest::ChatSend { attachments, .. } => assert_eq!(attachments.len(), 2),
             _ => panic!("expected ChatSend"),
+        }
+    }
+
+    #[test]
+    fn parses_voice_ptt_start_auto_send_default_and_override() {
+        let omitted = parse_client_request(r#"{"op":"voice.ptt_start","req_id":"p1"}"#).unwrap();
+        assert_eq!(omitted.req_id(), Some("p1"));
+        match omitted {
+            ClientRequest::VoicePttStart { auto_send, .. } => assert!(auto_send),
+            _ => panic!("expected VoicePttStart"),
+        }
+
+        let dictation = parse_client_request(
+            r#"{"op":"voice.ptt_start","req_id":"p2","auto_send":false}"#,
+        )
+        .unwrap();
+        assert_eq!(dictation.req_id(), Some("p2"));
+        match dictation {
+            ClientRequest::VoicePttStart { auto_send, .. } => assert!(!auto_send),
+            _ => panic!("expected VoicePttStart"),
         }
     }
 }

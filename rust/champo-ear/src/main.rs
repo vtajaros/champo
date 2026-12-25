@@ -331,11 +331,11 @@ impl CaptureState {
             return CaptureOutcome::Finished(out);
         }
 
-        // Emit interim partial WAV snapshot every ~0.9s (28 frames) for live chatbox dictation
+        // Emit interim partial WAV snapshot every ~0.58s (18 frames) for snappier live captions
         self.partial_tick += 1;
         if self.saw_speech
-            && self.partial_tick >= 28
-            && self.samples.len() >= self.last_partial_samples + 4800
+            && self.partial_tick >= 18
+            && self.samples.len() >= self.last_partial_samples + 3200
         {
             self.partial_tick = 0;
             self.last_partial_samples = self.samples.len();

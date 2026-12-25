@@ -4,9 +4,9 @@
 use crate::tools::runner::{home_dir, run_exec, which};
 use crate::voice::capture::PipeWireRecorder;
 use crate::voice::ducking::PipeWireDucker;
-use crate::voice::sentence_buffer::SentenceBuffer;
+use crate::voice::sentence_buffer::{pause_after_chunk_ms, SentenceBuffer};
 use crate::voice::stt::SttManager;
-use crate::voice::tts::TtsEngine;
+use crate::voice::tts::{PersistentPcmPlayer, SynthesizedChunk, TtsEngine};
 use crate::voice::TranscriptResult;
 use champo_proto::{ChampoError, SttMode, VoiceStatus};
 use std::fs;
@@ -92,6 +92,24 @@ impl VoiceController {
         self.stt.transcribe(wav_bytes, mode).await
     }
 
+    pub async fn transcribe_wav_final(
+        &self,
+        wav_bytes: &[u8],
+    ) -> Result<TranscriptResult, ChampoError> {
+        let mode = *self.stt_mode.read().await;
+        self.stt.transcribe_final(wav_bytes, mode).await
+    }
+
+    pub async fn is_cloud_stt(&self) -> bool {
+        let mode = *self.stt_mode.read().await;
+        self.stt.is_cloud_only(mode)
+    }
+
+    pub async fn should_suppress_cloud_partials(&self) -> bool {
+        let mode = *self.stt_mode.read().await;
+        self.stt.should_suppress_cloud_partials(mode)
+    }
+
     /// Begin a spoken-reply streaming TTS session fed sentence-by-sentence.
     /// `on_speaking(speaking, sentence, duration_ms)` fires when playback starts (`true`)
     /// with the exact synthesized audio duration, and when finished (`false`, "", 0).
@@ -126,13 +144,22 @@ impl VoiceController {
         }));
         let on_level = Arc::new(on_level);
 
-        let handle = tokio::spawn(async move {
-            let mut buf = SentenceBuffer::new();
-            let mut started_speaking = false;
-            let duck = *vc.ducking_enabled.read().await;
+        struct AbortOnDrop(JoinHandle<()>);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
 
+        // 2-stage producer/consumer pipeline:
+        // Stage 1 synthesizes upcoming sentences ahead of time into a bounded queue while
+        // Stage 2 streams already-synthesized PCM continuously through a single `pw-play`.
+        let (synth_tx, mut synth_rx) = mpsc::channel::<(String, SynthesizedChunk)>(3);
+        let vc_synth = Arc::clone(&vc);
+        let synth_handle = tokio::spawn(async move {
+            let mut buf = SentenceBuffer::new();
             while let Some(chunk) = rx.recv().await {
-                if vc.tts_generation.load(Ordering::SeqCst) != gen {
+                if vc_synth.tts_generation.load(Ordering::SeqCst) != gen {
                     return;
                 }
                 let sentences = if chunk.is_empty() {
@@ -141,50 +168,59 @@ impl VoiceController {
                     buf.push(&chunk)
                 };
                 for sent in sentences {
-                    if vc.tts_generation.load(Ordering::SeqCst) != gen {
+                    if vc_synth.tts_generation.load(Ordering::SeqCst) != gen {
                         return;
                     }
-                    if !started_speaking {
-                        started_speaking = true;
-                        vc.speaking.store(true, Ordering::SeqCst);
-                        if duck {
-                            vc.ducker.duck(vc.duck_factor).await;
+                    match vc_synth.tts.synthesize_pcm(&sent).await {
+                        Ok(audio) if !audio.pcm.is_empty() => {
+                            if vc_synth.tts_generation.load(Ordering::SeqCst) != gen {
+                                return;
+                            }
+                            if synth_tx.send((sent, audio)).await.is_err() {
+                                return;
+                            }
                         }
-                    }
-                    let start_cb = Arc::clone(&on_speaking);
-                    let sent_for_cb = sent.clone();
-                    let lvl_cb = Arc::clone(&on_level);
-                    let vc_cb = Arc::clone(&vc);
-                    let vc_cancel = Arc::clone(&vc);
-                    if let Err(err) = vc
-                        .tts
-                        .speak_sentence(
-                            &sent,
-                            move || vc_cancel.tts_generation.load(Ordering::SeqCst) != gen,
-                            move |dur_ms| {
-                                let cb = Arc::clone(&start_cb);
-                                let vc_inner = Arc::clone(&vc_cb);
-                                async move {
-                                    if vc_inner.tts_generation.load(Ordering::SeqCst) == gen {
-                                        cb(true, sent_for_cb, dur_ms).await;
-                                    }
-                                }
-                            },
-                            move |lvl| {
-                                let cb = Arc::clone(&lvl_cb);
-                                async move { cb(lvl).await }
-                            },
-                        )
-                        .await
-                    {
-                        warn!(error = %err, "TTS sentence playback failed");
+                        Ok(_) => {}
+                        Err(err) => {
+                            warn!(error = %err, "TTS sentence synthesis failed");
+                        }
                     }
                 }
             }
 
-            // Flush any leftover text when channel closes
+            // Flush any remaining sentence after the text stream closes.
             for sent in buf.flush() {
-                if vc.tts_generation.load(Ordering::SeqCst) != gen {
+                if vc_synth.tts_generation.load(Ordering::SeqCst) != gen {
+                    return;
+                }
+                match vc_synth.tts.synthesize_pcm(&sent).await {
+                    Ok(audio) if !audio.pcm.is_empty() => {
+                        if vc_synth.tts_generation.load(Ordering::SeqCst) != gen {
+                            return;
+                        }
+                        if synth_tx.send((sent, audio)).await.is_err() {
+                            return;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        warn!(error = %err, "TTS final sentence synthesis failed");
+                    }
+                }
+            }
+        });
+
+        let handle = tokio::spawn(async move {
+            let _synth_guard = AbortOnDrop(synth_handle);
+            let mut started_speaking = false;
+            let mut prev_sentence: Option<String> = None;
+            let duck = *vc.ducking_enabled.read().await;
+            let mut player = PersistentPcmPlayer::new(Arc::clone(&vc.tts));
+            let is_cancelled = || vc.tts_generation.load(Ordering::SeqCst) != gen;
+
+            while let Some((sent, audio)) = synth_rx.recv().await {
+                if is_cancelled() {
+                    player.finish().await;
                     return;
                 }
                 if !started_speaking {
@@ -193,32 +229,34 @@ impl VoiceController {
                     if duck {
                         vc.ducker.duck(vc.duck_factor).await;
                     }
+                } else if let Some(ref prev) = prev_sentence {
+                    let gap_ms = pause_after_chunk_ms(prev);
+                    let _ = player.write_silence_ms(gap_ms, &is_cancelled).await;
+                    if is_cancelled() {
+                        player.finish().await;
+                        return;
+                    }
                 }
-                let start_cb = Arc::clone(&on_speaking);
-                let sent_for_cb = sent.clone();
+
+                if vc.tts_generation.load(Ordering::SeqCst) == gen {
+                    on_speaking(true, sent.clone(), audio.duration_ms).await;
+                }
                 let lvl_cb = Arc::clone(&on_level);
-                let vc_cb = Arc::clone(&vc);
-                let vc_cancel = Arc::clone(&vc);
-                let _ = vc
-                    .tts
-                    .speak_sentence(
-                        &sent,
-                        move || vc_cancel.tts_generation.load(Ordering::SeqCst) != gen,
-                        move |dur_ms| {
-                            let cb = Arc::clone(&start_cb);
-                            let vc_inner = Arc::clone(&vc_cb);
-                            async move {
-                                if vc_inner.tts_generation.load(Ordering::SeqCst) == gen {
-                                    cb(true, sent_for_cb, dur_ms).await;
-                                }
-                            }
-                        },
-                        move |lvl| {
-                            let cb = Arc::clone(&lvl_cb);
-                            async move { cb(lvl).await }
-                        },
-                    )
-                    .await;
+                if let Err(err) = player
+                    .write_pcm(&audio.pcm, audio.sample_rate, &is_cancelled, &move |lvl| {
+                        let cb = Arc::clone(&lvl_cb);
+                        async move { cb(lvl).await }
+                    })
+                    .await
+                {
+                    warn!(error = %err, "TTS stream playback failed");
+                }
+                prev_sentence = Some(sent);
+            }
+
+            if started_speaking {
+                on_level(0.0).await;
+                player.finish().await;
             }
 
             let _finish_guard = vc.tts_lifecycle.lock().await;

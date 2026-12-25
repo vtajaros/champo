@@ -464,14 +464,16 @@ impl IpcHub {
                 ))),
                 Err(err) => Err(err),
             },
-            ClientRequest::VoicePttStart { req_id } => match self.orchestrator.start_ptt().await {
-                Ok(data) => {
-                    let resp = make_response(req_id.as_deref(), true, Some(data), None, None);
-                    self.send_to_client(client_id, &resp).await;
-                    Ok(())
+            ClientRequest::VoicePttStart { req_id, auto_send } => {
+                match self.orchestrator.start_ptt_with_options(auto_send).await {
+                    Ok(data) => {
+                        let resp = make_response(req_id.as_deref(), true, Some(data), None, None);
+                        self.send_to_client(client_id, &resp).await;
+                        Ok(())
+                    }
+                    Err(err) => Err(err),
                 }
-                Err(err) => Err(err),
-            },
+            }
             ClientRequest::VoicePttStop { req_id } => {
                 let hub = Arc::clone(self);
                 let cid = client_id.to_string();

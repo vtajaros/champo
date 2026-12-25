@@ -492,19 +492,53 @@ impl TtsEngine {
         }
         pcm_res
     }
+}
 
-    async fn play_pcm_streaming<F, Fut>(&self, pcm: &[u8], sample_rate: u32, on_level: F) -> Result<(), ChampoError>
-    where
-        F: Fn(f32) -> Fut,
-        Fut: std::future::Future<Output = ()>,
-    {
-        if pcm.is_empty() {
+/// Pre-synthesized s16le mono PCM audio ready for gapless streaming playback.
+#[derive(Debug, Clone)]
+pub struct SynthesizedChunk {
+    pub pcm: Vec<u8>,
+    pub sample_rate: u32,
+    pub duration_ms: u64,
+}
+
+/// Persistent `pw-play` stream keeping a single PipeWire playback node alive
+/// across all sentences of a spoken reply for zero-gap transitions.
+pub struct PersistentPcmPlayer {
+    engine: Arc<TtsEngine>,
+    play_id: u64,
+    sample_rate: u32,
+    stdin: Option<tokio::process::ChildStdin>,
+    stream_origin: Instant,
+    written_ms: f64,
+}
+
+const STREAM_LEAD_BUFFER_MS: f64 = 100.0;
+
+impl PersistentPcmPlayer {
+    pub fn new(engine: Arc<TtsEngine>) -> Self {
+        Self {
+            engine,
+            play_id: 0,
+            sample_rate: 0,
+            stdin: None,
+            stream_origin: Instant::now(),
+            written_ms: 0.0,
+        }
+    }
+
+    async fn ensure_rate(&mut self, sample_rate: u32) -> Result<(), ChampoError> {
+        if self.stdin.is_some()
+            && self.sample_rate == sample_rate
+            && self.engine.is_player_active(self.play_id).await
+        {
             return Ok(());
         }
+        self.finish().await;
+
         let Some(pw_play) = which("pw-play") else {
             return Err(ChampoError::not_found("pw-play not found on PATH."));
         };
-
         let mut child = Command::new(pw_play)
             .args([
                 "--raw",
@@ -523,46 +557,122 @@ impl TtsEngine {
             .spawn()
             .map_err(|e| ChampoError::unknown(format!("Failed to start pw-play: {e}")))?;
 
-        let mut stdin = child
+        let stdin = child
             .stdin
             .take()
             .ok_or_else(|| ChampoError::unknown("pw-play stdin missing"))?;
 
         let play_id = self
+            .engine
             .next_player_id
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
             + 1;
         {
-            let mut guard = self.active_player.lock().await;
+            let mut guard = self.engine.active_player.lock().await;
             if let Some((_, mut prev)) = guard.replace((play_id, child)) {
                 let _ = prev.kill().await;
                 let _ = prev.wait().await;
             }
         }
 
-        // Stream in 40ms frames so live RMS level events stay smooth and barge-in is instant
-        let frame_bytes = ((sample_rate as usize) * 2 * 40 / 1000).max(960);
+        self.play_id = play_id;
+        self.sample_rate = sample_rate;
+        self.stdin = Some(stdin);
+        self.stream_origin = Instant::now();
+        self.written_ms = 0.0;
+        Ok(())
+    }
+
+    /// Rebase the pacing clock if synthesis stalled longer than the buffered audio.
+    fn sync_clock_if_underran(&mut self) {
+        let elapsed_ms = self.stream_origin.elapsed().as_secs_f64() * 1000.0;
+        if elapsed_ms > self.written_ms {
+            self.stream_origin = Instant::now();
+            self.written_ms = 0.0;
+        }
+    }
+
+    /// Write raw PCM bytes into the persistent `pw-play` stream in paced 40ms frames.
+    pub async fn write_pcm<FCancel, FLevel, FutLevel>(
+        &mut self,
+        pcm: &[u8],
+        sample_rate: u32,
+        is_cancelled: &FCancel,
+        on_level: &FLevel,
+    ) -> Result<(), ChampoError>
+    where
+        FCancel: Fn() -> bool,
+        FLevel: Fn(f32) -> FutLevel,
+        FutLevel: std::future::Future<Output = ()>,
+    {
+        if pcm.is_empty() || is_cancelled() {
+            return Ok(());
+        }
+        self.ensure_rate(sample_rate).await?;
+        self.sync_clock_if_underran();
+
+        let bytes_per_ms = (sample_rate as f64) * 2.0 / 1000.0;
+        let frame_bytes = (((sample_rate as usize) * 2 * 40 / 1000).max(960)) & !1;
+        let play_id = self.play_id;
+
         for chunk in pcm.chunks(frame_bytes) {
-            let still_active = self
-                .active_player
-                .lock()
-                .await
-                .as_ref()
-                .is_some_and(|(id, _)| *id == play_id);
-            if !still_active {
+            if is_cancelled() || !self.engine.is_player_active(play_id).await {
                 break;
             }
             let rms = compute_pcm16_rms(chunk);
             on_level(rms).await;
+            let Some(ref mut stdin) = self.stdin else {
+                break;
+            };
             if stdin.write_all(chunk).await.is_err() {
+                self.stdin = None;
                 break;
             }
-        }
-        drop(stdin);
-        on_level(0.0).await;
+            self.written_ms += (chunk.len() as f64) / bytes_per_ms;
 
+            // Keep PipeWire ~100ms ahead of real time so audio never underruns while
+            // karaoke transitions and level meters stay tightly locked to speakers.
+            let pace_target_ms = (self.written_ms - STREAM_LEAD_BUFFER_MS).max(0.0);
+            let target = self.stream_origin + Duration::from_secs_f64(pace_target_ms / 1000.0);
+            let now = Instant::now();
+            if target > now {
+                tokio::time::sleep(target - now).await;
+            }
+        }
+        Ok(())
+    }
+
+    /// Inject a controlled, sample-accurate breath pause directly into the active stream.
+    pub async fn write_silence_ms<FCancel>(
+        &mut self,
+        ms: u64,
+        is_cancelled: &FCancel,
+    ) -> Result<(), ChampoError>
+    where
+        FCancel: Fn() -> bool,
+    {
+        if ms == 0 || self.stdin.is_none() || self.sample_rate == 0 || is_cancelled() {
+            return Ok(());
+        }
+        let sr = self.sample_rate;
+        let total_bytes = (((sr as usize) * 2 * (ms as usize)) / 1000) & !1;
+        if total_bytes == 0 {
+            return Ok(());
+        }
+        let silence = vec![0u8; total_bytes];
+        self.write_pcm(&silence, sr, is_cancelled, &|_| async {})
+            .await
+    }
+
+    /// Close stdin and wait for the final buffered ~100ms to drain cleanly.
+    pub async fn finish(&mut self) {
+        self.stdin = None;
+        let play_id = self.play_id;
+        if play_id == 0 {
+            return;
+        }
         let child_opt = {
-            let mut guard = self.active_player.lock().await;
+            let mut guard = self.engine.active_player.lock().await;
             if guard.as_ref().is_some_and(|(id, _)| *id == play_id) {
                 guard.take().map(|(_, c)| c)
             } else {
@@ -572,26 +682,19 @@ impl TtsEngine {
         if let Some(mut c) = child_opt {
             let _ = c.wait().await;
         }
-        Ok(())
+    }
+}
+
+impl TtsEngine {
+    async fn is_player_active(&self, play_id: u64) -> bool {
+        self.active_player
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|(id, _)| *id == play_id)
     }
 
-    async fn speak_piper<FCancel, FStart, FutStart, FLevel, FutLevel>(
-        &self,
-        text: &str,
-        is_cancelled: FCancel,
-        on_start: FStart,
-        on_level: FLevel,
-    ) -> Result<(), ChampoError>
-    where
-        FCancel: Fn() -> bool,
-        FStart: FnOnce(u64) -> FutStart,
-        FutStart: std::future::Future<Output = ()>,
-        FLevel: Fn(f32) -> FutLevel,
-        FutLevel: std::future::Future<Output = ()>,
-    {
-        if is_cancelled() {
-            return Ok(());
-        }
+    async fn synthesize_piper_pcm(&self, text: &str) -> Result<(Vec<u8>, u32), ChampoError> {
         let piper = which("piper")
             .or_else(|| which("piper-tts"))
             .ok_or_else(|| ChampoError::not_found("piper binary not found"))?;
@@ -620,19 +723,38 @@ impl TtsEngine {
         if !out.status.success() {
             return Err(ChampoError::unknown("Piper synthesis failed"));
         }
-        if is_cancelled() {
-            return Ok(());
-        }
-        let dur_ms = pcm16_duration_ms(out.stdout.len(), sr);
-        on_start(dur_ms).await;
-        self.play_pcm_streaming(&out.stdout, sr, on_level).await
+        Ok((out.stdout, sr))
+    }
+
+    /// Synthesize a single cleaned sentence to silence-trimmed PCM without playing it,
+    /// enabling lookahead synthesis while the previous sentence is streaming to speakers.
+    pub async fn synthesize_pcm(&self, text: &str) -> Result<SynthesizedChunk, ChampoError> {
+        let (raw_pcm, sample_rate) = if self.kokoro_available() {
+            match self.synthesize_kokoro_pcm(text).await {
+                Ok(pcm) => (pcm, KOKORO_SAMPLE_RATE),
+                Err(err) => {
+                    warn!(error = %err, "Kokoro TTS failed; falling back to Piper");
+                    self.synthesize_piper_pcm(text).await?
+                }
+            }
+        } else {
+            self.synthesize_piper_pcm(text).await?
+        };
+
+        let trimmed = trim_pcm16_silence(&raw_pcm, sample_rate).to_vec();
+        let duration_ms = pcm16_duration_ms(trimmed.len(), sample_rate);
+        Ok(SynthesizedChunk {
+            pcm: trimmed,
+            sample_rate,
+            duration_ms,
+        })
     }
 
     /// Speak a single cleaned sentence via Kokoro primary with Piper fallback.
     /// Drops synthesized PCM without spawning `pw-play` if `is_cancelled()` became true during synthesis.
     /// Invokes `on_start(duration_ms)` right as synthesized PCM playback begins.
     pub async fn speak_sentence<FCancel, FStart, FutStart, FLevel, FutLevel>(
-        &self,
+        self: &Arc<Self>,
         text: &str,
         is_cancelled: FCancel,
         on_start: FStart,
@@ -648,25 +770,18 @@ impl TtsEngine {
         if is_cancelled() {
             return Ok(());
         }
-        if self.kokoro_available() {
-            match self.synthesize_kokoro_pcm(text).await {
-                Ok(pcm) => {
-                    if is_cancelled() {
-                        return Ok(());
-                    }
-                    let dur_ms = pcm16_duration_ms(pcm.len(), KOKORO_SAMPLE_RATE);
-                    on_start(dur_ms).await;
-                    return self
-                        .play_pcm_streaming(&pcm, KOKORO_SAMPLE_RATE, on_level)
-                        .await;
-                }
-                Err(err) => {
-                    warn!(error = %err, "Kokoro TTS failed; falling back to Piper");
-                }
-            }
+        let chunk = self.synthesize_pcm(text).await?;
+        if is_cancelled() || chunk.pcm.is_empty() {
+            return Ok(());
         }
-        self.speak_piper(text, is_cancelled, on_start, on_level)
-            .await
+        on_start(chunk.duration_ms).await;
+        let mut player = PersistentPcmPlayer::new(Arc::clone(self));
+        player
+            .write_pcm(&chunk.pcm, chunk.sample_rate, &is_cancelled, &on_level)
+            .await?;
+        on_level(0.0).await;
+        player.finish().await;
+        Ok(())
     }
 
     pub async fn stop(&self) {
@@ -674,6 +789,52 @@ impl TtsEngine {
             let _ = child.kill().await;
             let _ = child.wait().await;
         }
+    }
+}
+
+/// Trim excessive leading/trailing near-silence from synthesized s16le PCM while
+/// preserving small 20ms/25ms safety margins so consonants and tails are never clipped.
+pub fn trim_pcm16_silence(pcm: &[u8], sample_rate: u32) -> &[u8] {
+    if pcm.len() < 4 || sample_rate == 0 {
+        return pcm;
+    }
+    let aligned_len = pcm.len() & !1;
+    let pcm = &pcm[..aligned_len];
+    let win_bytes = (((sample_rate as usize) * 2 / 100) & !1).max(2); // 10ms window
+    let n_wins = pcm.len() / win_bytes;
+    if n_wins < 4 {
+        return pcm;
+    }
+    const PEAK_THRESH: i32 = 200; // ~ -44 dBFS (above Kokoro padding noise, below quiet fricatives)
+
+    let mut first_active: Option<usize> = None;
+    let mut last_active: Option<usize> = None;
+    for w in 0..n_wins {
+        let slice = &pcm[w * win_bytes..(w + 1) * win_bytes];
+        let mut peak = 0i32;
+        for pair in slice.as_chunks::<2>().0 {
+            let v = (i16::from_le_bytes(*pair) as i32).abs();
+            if v > peak {
+                peak = v;
+            }
+        }
+        if peak >= PEAK_THRESH {
+            if first_active.is_none() {
+                first_active = Some(w);
+            }
+            last_active = Some(w);
+        }
+    }
+
+    match (first_active, last_active) {
+        (Some(first), Some(last)) => {
+            let start_w = first.saturating_sub(2); // 20ms lead margin
+            let end_w = (last + 3).min(n_wins); // 25–30ms tail margin
+            let start_b = start_w * win_bytes;
+            let end_b = (end_w * win_bytes).min(pcm.len());
+            &pcm[start_b..end_b]
+        }
+        _ => &[],
     }
 }
 
@@ -716,5 +877,31 @@ mod tests {
             .await
             .unwrap();
         assert!(pcm.len() > 20_000, "expected substantial 24kHz PCM audio, got {} bytes", pcm.len());
+        let trimmed = trim_pcm16_silence(&pcm, KOKORO_SAMPLE_RATE);
+        assert!(trimmed.len() <= pcm.len() && !trimmed.is_empty());
+    }
+
+    #[test]
+    fn trim_pcm16_silence_removes_outer_padding_and_keeps_margin() {
+        // 200ms silence + 100ms tone + 200ms silence at 24kHz mono s16le (48 bytes/ms)
+        let sr = KOKORO_SAMPLE_RATE;
+        let bytes_per_ms = (sr as usize) * 2 / 1000;
+        let mut pcm = vec![0u8; 500 * bytes_per_ms];
+        for i in (200 * 24)..(300 * 24) {
+            let sample: i16 = 4000;
+            let b = sample.to_le_bytes();
+            pcm[i * 2] = b[0];
+            pcm[i * 2 + 1] = b[1];
+        }
+        let trimmed = trim_pcm16_silence(&pcm, sr);
+        // Should trim most of the 400ms dead silence while retaining ~145–150ms (100ms tone + 20ms lead + 25–30ms tail).
+        assert!(
+            trimmed.len() >= 130 * bytes_per_ms && trimmed.len() <= 165 * bytes_per_ms,
+            "unexpected trimmed len: {} ms",
+            trimmed.len() / bytes_per_ms
+        );
+
+        let all_silent = vec![0u8; 200 * bytes_per_ms];
+        assert!(trim_pcm16_silence(&all_silent, sr).is_empty());
     }
 }

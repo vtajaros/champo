@@ -55,6 +55,7 @@ Item {
     property real speakingStartedMs: 0
     property int speakingSeq: 0
     property string liveTranscript: ""
+    property string committedTranscript: ""
     property string lastAssistantText: ""
 
     // Live streaming state (bound separately from messages to avoid ListView thrash)
@@ -136,7 +137,11 @@ Item {
     signal turnCompleted(var payload)
     signal wakeDetected(var payload)
     signal transcriptCommitted()
+    signal dictationCommitted(string text)
     signal errorReceived(var err)
+
+    // false = dictation mode: transcript lands in the input box for manual send
+    property bool pttAutoSend: true
 
     Timer {
         id: reconnectTimer
@@ -254,6 +259,7 @@ Item {
                 root.speakingDurationMs = 0;
                 root.speakingStartedMs = 0;
                 root.liveTranscript = "";
+                root.committedTranscript = "";
                 root.state = "IDLE";
                 root.activeTurnId = "";
                 root._resetTurnTimer();
@@ -329,6 +335,7 @@ Item {
                 root.streamingModel = "";
                 root.lastStreamSeq = 0;
                 root.activeTools = [];
+                root.committedTranscript = "";
                 root._resetTurnTimer();
             }
             return;
@@ -353,8 +360,12 @@ Item {
             root.state = String(msg.state || "IDLE");
             root.stateReason = String(msg.reason || "");
             root.listening = (root.state === "LISTENING");
+            if (root.listening) {
+                root.committedTranscript = "";
+            }
             if (root.state === "IDLE" || root.state === "ERROR") {
                 root.activeTurnId = "";
+                root.committedTranscript = "";
                 root.speaking = false;
                 root.speakingSentence = "";
                 root.speakingDurationMs = 0;
@@ -419,6 +430,7 @@ Item {
             streamFlushTimer.stop();
             var pendingDelta = root._pendingStreamDelta;
             root._pendingStreamDelta = "";
+            root.committedTranscript = "";
             var nowMs = Date.now();
             var finalElapsedMs = root.turnStartedMs > 0 ? Math.max(0, nowMs - root.turnStartedMs) : 0;
             var finalTtftMs = (root.turnStartedMs > 0 && root.turnFirstTokenMs >= root.turnStartedMs)
@@ -578,6 +590,8 @@ Item {
 
         if (msg.type === "voice.wake") {
             root.listening = true;
+            root.liveTranscript = "";
+            root.committedTranscript = "";
             root.lastToast = "Wake word detected (" + String(msg.wake_word || "hey_champo") + ")";
             toastClearTimer.restart();
             root.wakeDetected(msg);
@@ -595,13 +609,21 @@ Item {
         }
 
         if (msg.type === "voice.transcript") {
+            var autoSend = (msg.auto_send === undefined) ? true : Boolean(msg.auto_send);
             root.listening = false;
             root.liveTranscript = "";
-            root.lastAssistantText = "";
             root.lastError = "";
             root._pendingTurnError = "";
-            root.transcriptCommitted();
             var txt = String(msg.text || "").trim();
+            if (!autoSend) {
+                // Dictation: hand the text to the input box; nothing is sent yet.
+                root.committedTranscript = "";
+                root.dictationCommitted(txt);
+                return;
+            }
+            root.lastAssistantText = "";
+            root.transcriptCommitted();
+            root.committedTranscript = txt;
             if (txt.length > 0) {
                 root._startTurnTimer();
                 var nextM = root.messages.slice(0);
@@ -627,6 +649,7 @@ Item {
             root.speakingDurationMs = root.speaking ? Number(msg.duration_ms || 0) : 0;
             root.speakingStartedMs = root.speaking ? Date.now() : 0;
             if (root.speaking) {
+                root.committedTranscript = "";
                 root.speakingSeq += 1;
             } else {
                 root.ttsLevel = 0.0;
@@ -841,18 +864,20 @@ Item {
         if (v.stt_engines && typeof v.stt_engines === "object") root.sttEngines = v.stt_engines;
     }
 
-    function startPtt(callback) {
+    function startPtt(callback, autoSend) {
+        var auto = (autoSend === undefined || autoSend === null) ? true : Boolean(autoSend);
         root.lastError = "";
         root._pendingTurnError = "";
         root.liveTranscript = "";
-        return send("voice.ptt_start", {}, callback);
+        root.pttAutoSend = auto;
+        return send("voice.ptt_start", { auto_send: auto }, callback);
     }
 
     function stopPtt(callback) {
         return send("voice.ptt_stop", {}, callback);
     }
 
-    function togglePtt(callback) {
+    function togglePtt(callback, autoSend) {
         if (root.speaking || root.state === "SPEAKING") {
             if (root.busy) return cancelTurn(callback);
             return stopTts(callback);
@@ -863,7 +888,7 @@ Item {
         if (root.busy) {
             return cancelTurn(callback);
         }
-        return startPtt(callback);
+        return startPtt(callback, autoSend);
     }
 
     function stopTts(callback) {

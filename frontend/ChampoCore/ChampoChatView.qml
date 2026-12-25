@@ -336,23 +336,51 @@ Item {
     }
 
     property bool dictatedInput: false
+    // Text the user had typed before dictation started; live/final transcript is appended to it.
+    property string dictationBaseText: ""
+
+    function _joinDictation(t) {
+        var base = root.dictationBaseText;
+        if (!t) return base;
+        return base.length > 0 ? base + " " + t : t;
+    }
+
+    function _endDictation(finalText) {
+        promptInput.text = root._joinDictation(String(finalText || "").trim());
+        root.dictatedInput = false;
+        root.dictationBaseText = "";
+        promptInput.cursorPosition = promptInput.text.length;
+    }
 
     Connections {
         target: client
         function onLiveTranscriptChanged() {
-            if (client.listening && client.liveTranscript.length > 0) {
+            if (client.liveTranscript.length === 0) return;
+            if (!root.dictatedInput) {
+                root.dictationBaseText = promptInput.text.trim();
                 root.dictatedInput = true;
-                promptInput.text = client.liveTranscript;
             }
+            promptInput.text = root._joinDictation(client.liveTranscript);
+            promptInput.cursorPosition = promptInput.text.length;
+        }
+        function onDictationCommitted(text) {
+            // Manual-send mode: leave the transcript in the box so the user can review/edit, then press Enter.
+            if (!root.dictatedInput) {
+                root.dictationBaseText = promptInput.text.trim();
+            }
+            root._endDictation(text);
+            root.focusInput();
         }
         function onTranscriptCommitted() {
-            root.dictatedInput = false;
-            promptInput.text = "";
+            // Auto-send mode: the turn was submitted by the daemon; restore any pre-dictation draft.
+            if (root.dictatedInput) root._endDictation("");
         }
         function onListeningChanged() {
-            if (!client.listening && root.dictatedInput) {
-                root.dictatedInput = false;
-                promptInput.text = "";
+            // Listening cancelled (Esc / mic toggle) without a transcript: revert to the draft.
+            // While transcribing the state is PROCESSING, so keep the live text visible.
+            if (!client.listening && root.dictatedInput
+                    && (client.state === "IDLE" || client.state === "ERROR")) {
+                root._endDictation("");
             }
         }
     }
@@ -1847,7 +1875,9 @@ Item {
                     visible: promptInput.text.length === 0
                     text: root.modelPickerOpen
                         ? "Filter models…"
-                        : (client.connected ? "Ask Champo…" : "Waiting for champo-daemon…")
+                        : (!client.connected ? "Waiting for champo-daemon…"
+                            : (client.listening ? "Listening… speak, then click the mic to finish"
+                                : (client.stateReason === "transcribing" && client.busy ? "Transcribing…" : "Ask Champo…")))
                     color: theme.muted
                     opacity: 0.68
                     font.family: theme.fontFamily
@@ -2210,7 +2240,8 @@ Item {
                         hoverEnabled: true
                         enabled: client.connected && (!client.busy || client.listening)
                         cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
-                        onClicked: client.togglePtt()
+                        // Drawer/window mic = dictation: transcript fills the box, you press Enter to send.
+                        onClicked: client.togglePtt(null, false)
                     }
                 }
 

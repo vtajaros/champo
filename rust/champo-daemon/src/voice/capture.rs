@@ -24,7 +24,7 @@ const PTT_BRIEF_PAUSE_MS: u64 = 640;
 const PTT_HARD_SILENCE_MS: u64 = 1600;
 const PTT_NO_SPEECH_TIMEOUT_MS: u64 = 7500;
 const PTT_MIN_SPEECH_MS: u64 = 128;
-const PTT_PARTIAL_INTERVAL_MS: u64 = 1150;
+const PTT_PARTIAL_INTERVAL_MS: u64 = 650;
 
 /// Pause / speech-progress events emitted by the FFT adaptive VAD during PTT capture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

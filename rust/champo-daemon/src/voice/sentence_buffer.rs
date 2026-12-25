@@ -216,13 +216,30 @@ pub fn clean_for_speech(text: &str) -> String {
     ws.replace_all(&s, " ").trim().to_string()
 }
 
-const CLAUSE_SPLIT_MIN_BYTES: usize = 160;
-const HARD_CHUNK_MAX_BYTES: usize = 240;
+const FIRST_CLAUSE_SPLIT_MIN_BYTES: usize = 120;
+const FIRST_HARD_CHUNK_MAX_BYTES: usize = 200;
+const LATER_CLAUSE_SPLIT_MIN_BYTES: usize = 240;
+const LATER_HARD_CHUNK_MAX_BYTES: usize = 320;
+
+/// Natural inter-chunk breath pause (ms) inserted in the persistent PCM stream
+/// between adjacent spoken chunks: short breath for mid-sentence comma/clause
+/// splits, normal cadence pause for sentence-ending punctuation.
+pub fn pause_after_chunk_ms(chunk: &str) -> u64 {
+    let trimmed = chunk.trim_end();
+    if trimmed.ends_with([',', ';', ':', '—', '–']) {
+        60
+    } else if trimmed.ends_with(['.', '!', '?']) {
+        165
+    } else {
+        110
+    }
+}
 
 /// Incremental sentence chunker buffering streamed LLM deltas into speakable sentences.
 pub struct SentenceBuffer {
     buf: String,
     in_code_fence: bool,
+    emitted_any: bool,
 }
 
 impl Default for SentenceBuffer {
@@ -236,6 +253,7 @@ impl SentenceBuffer {
         Self {
             buf: String::new(),
             in_code_fence: false,
+            emitted_any: false,
         }
     }
 
@@ -250,6 +268,7 @@ impl SentenceBuffer {
                 self.in_code_fence = true;
                 let cleaned = clean_for_speech(&prefix);
                 if !cleaned.is_empty() {
+                    self.emitted_any = true;
                     emitted.push(cleaned);
                 }
             }
@@ -284,6 +303,7 @@ impl SentenceBuffer {
         emitted.extend(self.extract_ready_sentences());
         let cleaned = clean_for_speech(&std::mem::take(&mut self.buf));
         if !cleaned.is_empty() {
+            self.emitted_any = true;
             emitted.push(cleaned);
         }
         emitted
@@ -292,7 +312,12 @@ impl SentenceBuffer {
     fn extract_ready_sentences(&mut self) -> Vec<String> {
         let mut out = Vec::new();
         loop {
-            let split_at = find_sentence_boundary(&self.buf);
+            let (clause_min, hard_max) = if self.emitted_any {
+                (LATER_CLAUSE_SPLIT_MIN_BYTES, LATER_HARD_CHUNK_MAX_BYTES)
+            } else {
+                (FIRST_CLAUSE_SPLIT_MIN_BYTES, FIRST_HARD_CHUNK_MAX_BYTES)
+            };
+            let split_at = find_sentence_boundary(&self.buf, clause_min, hard_max);
             let Some(end_idx) = split_at else {
                 break;
             };
@@ -300,6 +325,7 @@ impl SentenceBuffer {
             self.buf.drain(..end_idx);
             let cleaned = clean_for_speech(&raw_sent);
             if !cleaned.is_empty() {
+                self.emitted_any = true;
                 out.push(cleaned);
             }
         }
@@ -307,7 +333,11 @@ impl SentenceBuffer {
     }
 }
 
-fn find_sentence_boundary(s: &str) -> Option<usize> {
+fn find_sentence_boundary(
+    s: &str,
+    clause_split_min_bytes: usize,
+    hard_chunk_max_bytes: usize,
+) -> Option<usize> {
     let bytes = s.as_bytes();
     let mut clause_split: Option<usize> = None;
     let mut space_split: Option<usize> = None;
@@ -340,7 +370,7 @@ fn find_sentence_boundary(s: &str) -> Option<usize> {
             }
         } else if ch == '\n' && i >= 20 {
             return Some(end);
-        } else if i >= CLAUSE_SPLIT_MIN_BYTES
+        } else if i >= clause_split_min_bytes
             && clause_split.is_none()
             && ((matches!(ch, ',' | ';' | ':')
                 && end < bytes.len()
@@ -348,15 +378,15 @@ fn find_sentence_boundary(s: &str) -> Option<usize> {
                 || matches!(ch, '—' | '–'))
         {
             clause_split = Some(end);
-        } else if i >= HARD_CHUNK_MAX_BYTES && ch.is_ascii_whitespace() {
+        } else if i >= hard_chunk_max_bytes && ch.is_ascii_whitespace() {
             space_split = Some(end);
             break;
         }
     }
 
-    if s.len() >= HARD_CHUNK_MAX_BYTES {
+    if s.len() >= hard_chunk_max_bytes {
         clause_split.or(space_split)
-    } else if s.len() >= CLAUSE_SPLIT_MIN_BYTES + 24 {
+    } else if s.len() >= clause_split_min_bytes + 24 {
         clause_split
     } else {
         None
@@ -419,5 +449,16 @@ mod tests {
             chunks.len() >= 2,
             "expected long sentence to split on clause boundary, got: {chunks:?}"
         );
+        assert_eq!(pause_after_chunk_ms("First clause,"), 60);
+        assert_eq!(pause_after_chunk_ms("Complete sentence."), 165);
+
+        // Subsequent medium sentences (<240 bytes) keep commas intact in one Kokoro pass.
+        let mut sb2 = SentenceBuffer::new();
+        let mut out2 = sb2.push("Short intro. ");
+        out2.extend(sb2.push(
+            "When you use a persistent audio stream, the pauses between clauses stay completely natural without extra process spawns.",
+        ));
+        out2.extend(sb2.flush());
+        assert_eq!(out2.len(), 2, "expected 2 natural sentences, got: {out2:?}");
     }
 }

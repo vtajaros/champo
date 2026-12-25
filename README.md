@@ -13,6 +13,7 @@
 
   <p>
     <a href="#features">Features</a> •
+    <a href="#context-aware-harness--voice-pipeline">Harness</a> •
     <a href="#hotkeys--voice-cheatsheet">Hotkeys &amp; Voice</a> •
     <a href="#getting-started">Getting Started</a> •
     <a href="#architecture">Architecture</a> •
@@ -48,7 +49,7 @@
 - **Provider, Quota & Model Controls**: The drawer shows provider readiness, groups models by provider, and exposes Auto/Manual routing, supported thinking levels, and a live quota headroom & reset-countdown dashboard alongside per-provider input/output token usage. Provider switches can ask whether to carry the conversation over or start with isolated context.
 - **Hands-Free Always Auto; Manual in Drawer**: Voice turns always use Auto routing, while the drawer provides the same provider, model, route, and thinking controls.
 
-- **Context Harness (`core/context.py`)**: Assembles each request's history within a token budget (`context_max_tokens`, default 24k; `context_recent_messages` = 12), prunes oversized tool output (`context_tool_output_max_chars` = 1200, head/tail truncation), and rolls older turns into a persisted thread summary once usage passes ~75% of the budget. Summaries are stored per session in SQLite, and the router and provider manager recover from mid-stream failures within the privacy route.
+- **Context Harness (`rust/champo-daemon/src/context.rs`)**: Assembles each request's history within a token budget (`context_max_tokens`, default 24k; `context_recent_messages` = 12), prunes oversized tool output (`context_tool_output_max_chars` = 1200, head/tail truncation), and rolls older turns into a persisted thread summary once usage passes ~75% of the budget. Summaries are stored per session in SQLite, and the router and provider manager recover from mid-stream failures within the privacy route.
 
 ### 🎙️ Native Rust Hands-Free Voice & Local Neural TTS
 
@@ -91,6 +92,50 @@
   - **1-Image Paste & Vision**: Paste screenshots (`Ctrl+V` via `wl-paste`) or attach via `+` (auto-downscaled with `magick`) to analyze images with Gemini Vision.
 - **Rich Structured Output**: Styled Markdown tables (`MarkdownTableCard`), accent-bordered callout blockquotes, hairline dividers, syntax-highlighted `CodeBlockCard`s with one-click copy, inline/display Unicode LaTeX math, expandable tool output cards with **Open Folder**, and a hover **Copy** button on replies.
 - **Clean Layout & Mascot Easter Egg**: Time-aware empty-state hero with a minimalist **2×2 Bento Quick-Action Grid** (`Emails`, `Weather`, `Reminders`, `System`), interactive `/commands` menu, and clicking Champo's avatar 3× / 5× for a synthesized **`meow`** or **`purr`**!
+
+---
+
+## Context-Aware Harness & Voice Pipeline
+
+Before calling any LLM provider, CHAMPO runs a zero-latency, deterministic Rust harness across the turn's prompt, recent context, saved preferences, and input modality (typed vs. voice) so replies match what you actually asked—without an extra classifier LLM call.
+
+### 1. Turn-Intent Classification & Verbosity Shaping (`rust/champo-daemon/src/intent.rs`)
+
+Every user turn is classified fresh by `classify_turn()` into a `TurnStylePlan`:
+
+- **`TurnIntent` Tiers**:
+  - `YesNo` — polar, confirmation, or either-or questions. Leads sentence 1 with **Yes**, **No**, or **Depends** in 1–3 concise sentences (no headings, tables, or multi-section breakdowns).
+  - `QuickLookup` — short factual, syntax, shortcut, or quick how-to questions. Gives the direct answer or single best snippet immediately.
+  - `Casual` — greetings, banter, or quick reactions. Keeps the tone brief and natural.
+  - `Deep` — multi-part, analytical, comparative, debugging, code-review, or explicitly detailed requests.
+- **Voice Mode Overlay (`voice_mode: true`)**: Forces 1–3 plain spoken sentences with zero Markdown tables, headings, lists, or code fences, and lowers reasoning effort for faster TTS time-to-first-audio.
+- **Preferences & Explicit Overrides**: Reads the persistent `response_style` preference (`concise` / `balanced` / `detailed`) from SQLite via `ResponseStylePref::from_preferences()`, while letting explicit per-turn cues (e.g., *"in detail"*, *"briefly"*, *"yes or no"*) override it.
+- **Dynamic Prompt Injection & Reasoning Effort**:
+  - `TurnStylePlan::prompt_directive()` appends a `[Turn Response Guidance]` block directly to the system prompt for that turn.
+  - `TurnStylePlan::groq_reasoning_effort()` maps `Deep` → `Medium` and `YesNo` / `QuickLookup` / `Casual` / voice turns → `Low` on Groq `openai/gpt-oss-*` models.
+
+### 2. Context-Aware Routing, Privacy Locks & Sticky Threads (`providers/router.rs`)
+
+- **Coding & Depth Escalation**: Quick lookups route to fast, low-latency models (e.g., `gemini-3.5-flash-lite` with Groq fallback). Deep coding or debugging turns escalate up to stronger coding models even inside a sticky thread, while quick follow-ups keep the current model for conversational continuity.
+- **Privacy & Capability Locks**:
+  - **Images / Vision**: Auto-routes pasted screenshots and attachments to **Gemini Vision** and never falls back to a non-vision provider.
+  - **Gmail**: Strictly locked to **Google Gemini** with zero third-party provider fallback.
+- **Token-Budgeted Memory (`context.rs`)**: Combines user preferences, persisted rolling thread summaries, relevant local caches (weather, calendar, AI quotas when asked), recent messages, and head/tail-truncated tool output.
+
+### 3. Shared Audio, Dictation & End-of-Turn Pipeline
+
+- **Shared DSP Crate (`rust/champo-audio`)**: Single source of truth for adaptive FFT VAD (`VadThresholds::DAEMON_PTT` / `EAR_WAKE`) and PipeWire internal-mic resolution (skips monitors and `bluez` sources).
+- **STT with Cloud Quota Guard & Local Fallback (`voice/stt.rs`)**: Supports local **`whisper.cpp`** (`whisper-cli` + `ggml-base.bin`) as well as Groq Whisper. When using cloud-only STT, partial transcriptions are throttled (`2.2s` minimum interval, max 4 per capture) and suppressed during `429` cooldowns or low remaining daily quota so long prompts never burn through rate limits and silently drop. `sanitize_transcript()` strips isolated non-Latin glitches and drops heavy non-Latin hallucinations.
+- **End-of-Turn Detection (`voice/end_of_turn.rs`)**: `evaluate_pause_transcript()` distinguishes complete questions from mid-thought pauses, while `strip_end_trigger()` supports polite/custom submit cues (*"please"*, *"thanks"*, *"thank you"*).
+- **Docked Dictation vs. Hands-Free Auto-Send (`auto_send`)**:
+  - `voice.ptt_start` accepts an optional `auto_send` boolean (defaults to `true` in `champo-proto`).
+  - **Drawer / Detached Window Open (`auto_send: false`)**: Voice acts like Claude/ChatGPT dictation—live partials and the final transcript populate the composer input box (preserving any existing draft) and wait for manual review/Enter.
+  - **Hands-Free / HUD (`auto_send: true`)**: Finalizes on silence or trigger phrases and immediately runs the turn with spoken TTS output.
+
+### 4. Seamless Pipelined TTS (`voice/sentence_buffer.rs`, `tts.rs`, `manager.rs`)
+
+- **Speech Cleaning & Chunking**: `SentenceBuffer` strips fenced code blocks, URLs, Markdown formatting, and coding symbols via `clean_for_speech()`, and splits overly long sentences cleanly on clause boundaries.
+- **2-Stage Lookahead Synthesis & Persistent Playback**: Synthesizes upcoming chunks ahead of playback over a single `PersistentPcmPlayer` (`pw-play` stream per turn with lead-buffer pacing), trims leading/trailing silence (`trim_pcm16_silence()`), and inserts natural breath pauses (`pause_after_chunk_ms()` — short for commas, longer for sentence endings).
 
 ---
 
@@ -169,7 +214,7 @@ Open the Champo drawer (`Super+Shift+C`), click **`󰒓` Settings**, and record 
 |---|---|---|
 | `cargo run --release -p champo-daemon` | `rust/` | Run native Rust backend daemon in foreground |
 | `cargo run --release -p champo-ctl -- repl` | `rust/` | Headless interactive IPC CLI REPL |
-| `cargo test` | `rust/` | Run full Rust unit & Unix socket integration suite (36 tests) |
+| `cargo test` | `rust/` | Run full Rust unit & Unix socket integration suite (65 tests) |
 | `cargo build --release` | `rust/` | Build optimized native Rust binaries (`champo-daemon`, `champo-ear`, `champo-ctl`) |
 | `cargo run --release --example bench_daemon` | `rust/` | Run repeatable cold-start, RSS, IPC, FTS5 & Kokoro TTS benchmarks |
 
@@ -188,7 +233,7 @@ flowchart LR
         Ear[champo-ear · 3.5 MB<br/>MFCC+DTW &amp; FFT VAD]
         Ctl[champo-ctl · sub-5ms CLI]
     end
-    subgraph Daemon [Python asyncio — champo-daemon]
+    subgraph Daemon [Native Rust tokio — champo-daemon]
         IPC[NDJSON Unix Socket] --> Orch[Orchestrator &amp; FSM]
         Orch --> PM[ProviderManager<br/>Groq · Gemini · OpenRouter · NVIDIA · Cloudflare · Ollama]
         Orch --> Tools[3-Tier ToolRegistry<br/>Hyprland / Weather / Calendar / AI usage / Tether / MCP]
@@ -205,8 +250,9 @@ flowchart LR
 ```text
 champo/
 ├── rust/
+│   ├── champo-audio/    # Shared zero-dep FFT VAD, adaptive thresholds & internal mic resolver
 │   ├── champo-proto/    # Shared zero-async NDJSON v1 protocol, models & error taxonomy
-│   ├── champo-daemon/   # Native Rust tokio daemon (providers, 41 tools, SQLite+FTS5, MCP, Gmail, Kokoro ONNX TTS)
+│   ├── champo-daemon/   # Native Rust tokio daemon (intent harness, router, 41 tools, SQLite+FTS5, MCP, Gmail, STT/Kokoro TTS)
 │   ├── champo-ear/      # Pure-Rust always-on voiceprint wake + FFT VAD + follow-up listener
 │   └── champo-ctl/      # Sub-5ms native CLI client & interactive REPL
 ├── frontend/ChampoCore/ # Reusable QML components (ChampoChatView, CodeBlockCard, UsageStrip, math renderer)
