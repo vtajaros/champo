@@ -166,11 +166,23 @@ impl Tool for AddReminderTool {
         let Some(text) = arg_str(args, "text").map(str::trim).filter(|s| !s.is_empty()) else {
             return err_result(self.name(), "Missing required 'text' argument.");
         };
-        let due_at_ms = arg_str(args, "due_iso")
+        let due_at_ms = match arg_str(args, "due_iso")
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .and_then(|iso| DateTime::parse_from_rfc3339(iso).ok())
-            .map(|dt| dt.timestamp_millis());
+        {
+            Some(iso) => match DateTime::parse_from_rfc3339(iso) {
+                Ok(dt) => Some(dt.timestamp_millis()),
+                Err(_) => {
+                    return err_result(
+                        self.name(),
+                        format!(
+                            "Invalid 'due_iso' timestamp '{iso}'. Expected RFC3339 / ISO-8601 format (e.g. 2026-12-25T15:00:00Z)."
+                        ),
+                    );
+                }
+            },
+            None => None,
+        };
         match self.store.add_reminder(text, due_at_ms).await {
             Ok(rec) => ok_result(
                 self.name(),
@@ -261,5 +273,32 @@ impl Tool for CompleteReminderTool {
             Ok(None) => err_result(self.name(), format!("Reminder not found: '{rid}'.")),
             Err(e) => err_result(self.name(), format!("Failed to complete reminder: {e}")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn add_reminder_rejects_invalid_due_iso_instead_of_dropping_it() {
+        let dir = tempdir().unwrap();
+        let store = SqliteMemoryStore::open(dir.path().join("rem.db")).unwrap();
+        let tool = AddReminderTool { store: store.clone() };
+
+        let mut args = Map::new();
+        args.insert("text".into(), json!("Buy milk"));
+        args.insert("due_iso".into(), json!("not-a-timestamp"));
+        let res = tool.execute(&args).await;
+        assert!(!res.ok, "invalid due_iso must return a tool error");
+        assert!(store.list_reminders("all").await.unwrap().is_empty());
+
+        args.insert("due_iso".into(), json!("2026-12-25T15:00:00Z"));
+        let ok_res = tool.execute(&args).await;
+        assert!(ok_res.ok);
+        let items = store.list_reminders("all").await.unwrap();
+        assert_eq!(items.len(), 1);
+        assert!(items[0].due_at_ms.is_some());
     }
 }

@@ -1,3 +1,4 @@
+use crate::intent::TurnIntent;
 use champo_proto::RoutingMode;
 use regex::Regex;
 use std::collections::{BTreeMap, HashSet};
@@ -76,7 +77,7 @@ fn coding_word_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)\b(python|py|javascript|typescript|tsx|jsx|rust|golang|java|kotlin|swift|ruby|php|perl|lua|zig|elixir|haskell|scala|dart|bash|zsh|powershell|qml|qtquick|sql|sqlite|postgres|postgresql|mysql|mongodb|graphql|html|css|scss|tailwind|react|vue|svelte|nextjs|django|fastapi|flask|regex|regexp|dockerfile|docker|kubernetes|terraform|cmake|makefile|pytest|unittest|mypy|ruff|eslint|cargo|npm|pnpm|pip|uv|git|code|coding|program|programming|script|scripting|function|method|class|struct|enum|interface|algorithm|leetcode|snippet|boilerplate|debug|debugging|traceback|stacktrace|exception|segfault|syntax\s+error|compile|compiler|linker|refactor|refactoring|unit\s+test|api\s+endpoint|json|yaml|toml|xml|csv|cli|cron|systemd|hyprland)\b",
+            r"(?i)\b(python|py|javascript|typescript|tsx|jsx|rust|golang|java|kotlin|swift|ruby|php|perl|lua|zig|elixir|haskell|scala|dart|bash|zsh|powershell|qml|qtquick|sql|sqlite|postgres|postgresql|mysql|mongodb|graphql|html|css|scss|tailwind|react|vue|svelte|nextjs|django|fastapi|flask|regex|regexp|dockerfile|docker|kubernetes|terraform|cmake|makefile|pytest|unittest|mypy|ruff|eslint|cargo|npm|pnpm|pip|uv|git|code|coding|program|programming|script|scripting|function|method|class|struct|enum|interface|algorithm|leetcode|snippet|boilerplate|debug|debugging|traceback|stacktrace|exception|segfault|syntax\s+error|compile|compiler|linker|refactor|refactoring|unit\s+test|api\s+endpoint|json|yaml|toml|xml|csv|cli|cron|systemd|hyprland|dict|tuple|vim|nvim|neovim|lazyvim)\b",
         )
         .unwrap()
     })
@@ -123,13 +124,69 @@ pub struct RouteInputs<'a> {
     pub default_groq_model: &'a str,
     pub default_gemini_model: &'a str,
     pub has_attachments: bool,
-    pub force_local_only: bool,
+    pub privacy_google_only: bool,
     pub available_keys: Option<&'a BTreeMap<String, bool>>,
     pub balance_turn_index: Option<usize>,
     pub balanced_pool: &'a [(String, String)],
     pub previous_turn_had_code: bool,
     pub sticky_provider: Option<&'a str>,
     pub sticky_model: Option<&'a str>,
+    pub turn_intent: TurnIntent,
+}
+
+fn is_deep_coding_model(provider_id: Option<&str>, model: Option<&str>) -> bool {
+    matches!(
+        (provider_id, model),
+        (Some("groq"), Some("openai/gpt-oss-120b"))
+            | (Some("gemini"), Some(GEMINI_DEEP_REASONING_MODEL))
+    )
+}
+
+fn build_deep_coding_route(
+    input: &RouteInputs<'_>,
+    ready_pool: &[(String, String)],
+    reason: &str,
+) -> Option<RouteDecision> {
+    let allowed: HashSet<&str> = match input.available_keys {
+        Some(map) => map
+            .iter()
+            .filter(|(_, &ok)| ok)
+            .map(|(k, _)| k.as_str())
+            .collect(),
+        None if !input.balanced_pool.is_empty() => {
+            input.balanced_pool.iter().map(|(k, _)| k.as_str()).collect()
+        }
+        None => ["groq", "gemini"].into_iter().collect(),
+    };
+    let coding_candidates: Vec<(String, String)> = CODING_MODEL_RANKING
+        .iter()
+        .filter(|(pid, _)| allowed.contains(*pid))
+        .map(|(pid, m)| ((*pid).to_string(), (*m).to_string()))
+        .collect();
+    if coding_candidates.is_empty() {
+        return None;
+    }
+    let (pid, pmodel) = coding_candidates[0].clone();
+    let mut fb_list = Vec::new();
+    if input.fallback_enabled {
+        fb_list.extend(coding_candidates[1..].iter().cloned());
+        for (rpid, rm) in ready_pool {
+            if (rpid.as_str(), rm.as_str()) != (pid.as_str(), pmodel.as_str())
+                && fb_list.iter().all(|(e1, e2)| (e1, e2) != (rpid, rm))
+            {
+                fb_list.push((rpid.clone(), rm.clone()));
+            }
+        }
+    }
+    let first = fb_list.first().cloned();
+    Some(RouteDecision {
+        provider_id: pid,
+        model: pmodel,
+        fallback_provider_id: first.as_ref().map(|x| x.0.clone()),
+        fallback_model: first.map(|x| x.1),
+        reason: reason.to_string(),
+        fallback_chain: fb_list,
+    })
 }
 
 fn is_fast_primary(pid: &str) -> bool {
@@ -194,7 +251,7 @@ fn fallback_chain_for(
 
 pub fn decide_route(input: &RouteInputs<'_>) -> RouteDecision {
     // Hard privacy lock: email turns stay strictly on Google Gemini.
-    if input.force_local_only || is_email_privacy_prompt(input.user_text) {
+    if input.privacy_google_only || is_email_privacy_prompt(input.user_text) {
         return RouteDecision {
             provider_id: "gemini".to_string(),
             model: input.default_gemini_model.to_string(),
@@ -266,18 +323,50 @@ pub fn decide_route(input: &RouteInputs<'_>) -> RouteDecision {
     let lower_text = input.user_text.to_lowercase();
     let is_coding = is_programming_prompt(input.user_text);
 
-    let (primary_id, primary_model, reason): (String, String, String) = if input.has_attachments {
+    if input.has_attachments {
         let model = if DEEP_REASONING_CUES.iter().any(|c| lower_text.contains(c)) {
             GEMINI_DEEP_REASONING_MODEL.to_string()
         } else {
             input.default_gemini_model.to_string()
         };
-        ("gemini".to_string(), model, "auto_attachments".to_string())
-    } else if DEEP_REASONING_CUES.iter().any(|c| lower_text.contains(c)) {
+        // Never silently fall back to non-vision providers (e.g. Groq) when images are attached.
+        return RouteDecision {
+            provider_id: "gemini".to_string(),
+            model,
+            fallback_provider_id: None,
+            fallback_model: None,
+            reason: "auto_attachments".to_string(),
+            fallback_chain: Vec::new(),
+        };
+    }
+
+    let (primary_id, primary_model, reason): (String, String, String) = if DEEP_REASONING_CUES
+        .iter()
+        .any(|c| lower_text.contains(c))
+    {
         (
             "gemini".to_string(),
             GEMINI_DEEP_REASONING_MODEL.to_string(),
             "auto_deep_reasoning".to_string(),
+        )
+    } else if (is_coding || input.previous_turn_had_code)
+        && input.turn_intent == TurnIntent::Deep
+        && !is_deep_coding_model(input.sticky_provider, input.sticky_model)
+    {
+        let reason = if input.sticky_provider.is_some() {
+            "auto_coding_deep_escalate"
+        } else if is_coding {
+            "auto_coding_deep"
+        } else {
+            "auto_coding_sticky"
+        };
+        if let Some(dec) = build_deep_coding_route(input, &ready_pool, reason) {
+            return dec;
+        }
+        (
+            "groq".to_string(),
+            input.default_groq_model.to_string(),
+            "auto_fast_default".to_string(),
         )
     } else if let Some(sticky_pid) = input
         .sticky_provider
@@ -298,54 +387,27 @@ pub fn decide_route(input: &RouteInputs<'_>) -> RouteDecision {
             "auto_thread_sticky".to_string(),
         )
     } else if is_coding || input.previous_turn_had_code {
-        let allowed: HashSet<&str> = match input.available_keys {
-            Some(map) => map
-                .iter()
-                .filter(|(_, &ok)| ok)
-                .map(|(k, _)| k.as_str())
-                .collect(),
-            None if !input.balanced_pool.is_empty() => {
-                input.balanced_pool.iter().map(|(k, _)| k.as_str()).collect()
-            }
-            None => ["groq", "gemini"].into_iter().collect(),
-        };
-        let coding_candidates: Vec<(String, String)> = CODING_MODEL_RANKING
-            .iter()
-            .filter(|(pid, _)| allowed.contains(*pid))
-            .map(|(pid, m)| ((*pid).to_string(), (*m).to_string()))
-            .collect();
-        if !coding_candidates.is_empty() {
-            let (pid, pmodel) = coding_candidates[0].clone();
-            let mut fb_list = Vec::new();
-            if input.fallback_enabled {
-                fb_list.extend(coding_candidates[1..].iter().cloned());
-                for (rpid, rm) in &ready_pool {
-                    if (rpid.as_str(), rm.as_str()) != (pid.as_str(), pmodel.as_str())
-                        && fb_list.iter().all(|(e1, e2)| (e1, e2) != (rpid, rm))
-                    {
-                        fb_list.push((rpid.clone(), rm.clone()));
-                    }
-                }
-            }
-            let first = fb_list.first().cloned();
-            return RouteDecision {
-                provider_id: pid,
-                model: pmodel,
-                fallback_provider_id: first.as_ref().map(|x| x.0.clone()),
-                fallback_model: first.map(|x| x.1),
-                reason: if is_coding {
-                    "auto_coding".to_string()
-                } else {
-                    "auto_coding_sticky".to_string()
-                },
-                fallback_chain: fb_list,
+        if input.turn_intent != TurnIntent::Deep && key_available(input.available_keys, "gemini") {
+            (
+                "gemini".to_string(),
+                input.default_gemini_model.to_string(),
+                "auto_coding_quick".to_string(),
+            )
+        } else {
+            let reason = if is_coding {
+                "auto_coding_deep"
+            } else {
+                "auto_coding_sticky"
             };
+            if let Some(dec) = build_deep_coding_route(input, &ready_pool, reason) {
+                return dec;
+            }
+            (
+                "groq".to_string(),
+                input.default_groq_model.to_string(),
+                "auto_fast_default".to_string(),
+            )
         }
-        (
-            "groq".to_string(),
-            input.default_groq_model.to_string(),
-            "auto_fast_default".to_string(),
-        )
     } else if input.user_text.chars().count() >= LONG_PROMPT_THRESHOLD_CHARS {
         (
             "gemini".to_string(),
@@ -471,13 +533,14 @@ mod tests {
             default_groq_model: "openai/gpt-oss-120b",
             default_gemini_model: "gemini-3.5-flash-lite",
             has_attachments: false,
-            force_local_only: false,
+            privacy_google_only: false,
             available_keys: Some(&keys),
             balance_turn_index: Some(0),
             balanced_pool: &pool,
             previous_turn_had_code: false,
             sticky_provider: None,
             sticky_model: None,
+            turn_intent: TurnIntent::QuickLookup,
         });
         assert_eq!(dec.provider_id, "gemini");
         assert_eq!(dec.reason, "privacy_google_only");
@@ -485,14 +548,14 @@ mod tests {
     }
 
     #[test]
-    fn routes_coding_prompts_to_coding_ranking() {
+    fn routes_deep_coding_prompts_to_coding_ranking() {
         let keys = BTreeMap::from([("groq".into(), true), ("gemini".into(), true)]);
         let pool = vec![
             ("groq".into(), "openai/gpt-oss-120b".into()),
             ("gemini".into(), "gemini-3.5-flash-lite".into()),
         ];
         let dec = decide_route(&RouteInputs {
-            user_text: "Write a Rust function to parse JSON",
+            user_text: "Review and refactor this Rust JSON parser in detail",
             active_provider: "groq",
             active_model: "openai/gpt-oss-120b",
             routing_mode: RoutingMode::Auto,
@@ -500,17 +563,137 @@ mod tests {
             default_groq_model: "openai/gpt-oss-120b",
             default_gemini_model: "gemini-3.5-flash-lite",
             has_attachments: false,
-            force_local_only: false,
+            privacy_google_only: false,
             available_keys: Some(&keys),
             balance_turn_index: Some(0),
             balanced_pool: &pool,
             previous_turn_had_code: false,
             sticky_provider: None,
             sticky_model: None,
+            turn_intent: TurnIntent::Deep,
         });
         assert_eq!(dec.provider_id, "groq");
         assert_eq!(dec.model, "openai/gpt-oss-120b");
-        assert_eq!(dec.reason, "auto_coding");
+        assert_eq!(dec.reason, "auto_coding_deep");
         assert!(!dec.fallback_chain.is_empty());
+    }
+
+    #[test]
+    fn routes_quick_coding_qa_to_flash_lite_with_groq_fallback() {
+        let keys = BTreeMap::from([("groq".into(), true), ("gemini".into(), true)]);
+        let pool = vec![
+            ("groq".into(), "openai/gpt-oss-120b".into()),
+            ("gemini".into(), "gemini-3.5-flash-lite".into()),
+        ];
+        let dec = decide_route(&RouteInputs {
+            user_text: "can you edit values in a dict",
+            active_provider: "groq",
+            active_model: "openai/gpt-oss-120b",
+            routing_mode: RoutingMode::Auto,
+            fallback_enabled: true,
+            default_groq_model: "openai/gpt-oss-120b",
+            default_gemini_model: "gemini-3.5-flash-lite",
+            has_attachments: false,
+            privacy_google_only: false,
+            available_keys: Some(&keys),
+            balance_turn_index: Some(0),
+            balanced_pool: &pool,
+            previous_turn_had_code: false,
+            sticky_provider: None,
+            sticky_model: None,
+            turn_intent: TurnIntent::YesNo,
+        });
+        assert_eq!(dec.provider_id, "gemini");
+        assert_eq!(dec.model, "gemini-3.5-flash-lite");
+        assert_eq!(dec.reason, "auto_coding_quick");
+        assert_eq!(dec.fallback_provider_id.as_deref(), Some("groq"));
+    }
+
+    #[test]
+    fn escalates_sticky_flash_lite_up_on_deep_coding_but_keeps_sticky_120b_on_quick_followup() {
+        let keys = BTreeMap::from([("groq".into(), true), ("gemini".into(), true)]);
+        let pool = vec![
+            ("groq".into(), "openai/gpt-oss-120b".into()),
+            ("gemini".into(), "gemini-3.5-flash-lite".into()),
+        ];
+
+        // Sticky flash-lite -> Deep coding escalates UP to gpt-oss-120b
+        let escalated = decide_route(&RouteInputs {
+            user_text: "rate this python code that i wrote",
+            active_provider: "groq",
+            active_model: "openai/gpt-oss-120b",
+            routing_mode: RoutingMode::Auto,
+            fallback_enabled: true,
+            default_groq_model: "openai/gpt-oss-120b",
+            default_gemini_model: "gemini-3.5-flash-lite",
+            has_attachments: false,
+            privacy_google_only: false,
+            available_keys: Some(&keys),
+            balance_turn_index: None,
+            balanced_pool: &pool,
+            previous_turn_had_code: true,
+            sticky_provider: Some("gemini"),
+            sticky_model: Some("gemini-3.5-flash-lite"),
+            turn_intent: TurnIntent::Deep,
+        });
+        assert_eq!(escalated.provider_id, "groq");
+        assert_eq!(escalated.model, "openai/gpt-oss-120b");
+        assert_eq!(escalated.reason, "auto_coding_deep_escalate");
+
+        // Sticky gpt-oss-120b -> Quick yes/no follow-up stays on 120b (tamed via prompt + reasoning_effort)
+        let kept_sticky = decide_route(&RouteInputs {
+            user_text: "does the word is mean the == operator?",
+            active_provider: "groq",
+            active_model: "openai/gpt-oss-120b",
+            routing_mode: RoutingMode::Auto,
+            fallback_enabled: true,
+            default_groq_model: "openai/gpt-oss-120b",
+            default_gemini_model: "gemini-3.5-flash-lite",
+            has_attachments: false,
+            privacy_google_only: false,
+            available_keys: Some(&keys),
+            balance_turn_index: None,
+            balanced_pool: &pool,
+            previous_turn_had_code: true,
+            sticky_provider: Some("groq"),
+            sticky_model: Some("openai/gpt-oss-120b"),
+            turn_intent: TurnIntent::YesNo,
+        });
+        assert_eq!(kept_sticky.provider_id, "groq");
+        assert_eq!(kept_sticky.model, "openai/gpt-oss-120b");
+        assert_eq!(kept_sticky.reason, "auto_thread_sticky");
+    }
+
+    #[test]
+    fn auto_mode_attachments_never_fallback_to_non_vision_provider() {
+        let mut keys = BTreeMap::new();
+        keys.insert("groq".into(), true);
+        keys.insert("gemini".into(), false);
+        let pool = vec![
+            ("groq".into(), "openai/gpt-oss-120b".into()),
+            ("gemini".into(), "gemini-3.5-flash-lite".into()),
+        ];
+
+        let dec = decide_route(&RouteInputs {
+            user_text: "what is in this screenshot?",
+            active_provider: "groq",
+            active_model: "openai/gpt-oss-120b",
+            routing_mode: RoutingMode::Auto,
+            fallback_enabled: true,
+            default_groq_model: "openai/gpt-oss-120b",
+            default_gemini_model: "gemini-3.5-flash-lite",
+            has_attachments: true,
+            privacy_google_only: false,
+            available_keys: Some(&keys),
+            balance_turn_index: None,
+            balanced_pool: &pool,
+            previous_turn_had_code: false,
+            sticky_provider: None,
+            sticky_model: None,
+            turn_intent: TurnIntent::QuickLookup,
+        });
+        assert_eq!(dec.provider_id, "gemini");
+        assert!(dec.fallback_provider_id.is_none());
+        assert!(dec.fallback_chain.is_empty());
     }
 }

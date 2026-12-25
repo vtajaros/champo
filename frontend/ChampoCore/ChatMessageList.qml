@@ -53,6 +53,12 @@ Item {
         scrollBottomTimer.restart();
     }
 
+    function followBottomIfNeeded() {
+        if (root.autoFollow) {
+            scrollBottomTimer.restart();
+        }
+    }
+
     function copyTextToClipboard(text) {
         Quickshell.execDetached(["sh", "-c", "printf '%s' \"$1\" | wl-copy", "_", String(text || "")]);
     }
@@ -65,9 +71,9 @@ Item {
 
     Connections {
         target: client
-        function onMessagesChanged() { root.scrollToBottom(); }
-        function onStreamingTextChanged() { root.scrollToBottom(); }
-        function onActiveToolsChanged() { root.scrollToBottom(); }
+        function onMessagesChanged() { root.followBottomIfNeeded(); }
+        function onStreamingTextChanged() { root.followBottomIfNeeded(); }
+        function onActiveToolsChanged() { root.followBottomIfNeeded(); }
     }
 
     property string petReactionText: ""

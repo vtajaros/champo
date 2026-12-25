@@ -350,7 +350,7 @@ Item {
             promptInput.text = "";
         }
         function onListeningChanged() {
-            if (!client.listening) {
+            if (!client.listening && root.dictatedInput) {
                 root.dictatedInput = false;
                 promptInput.text = "";
             }
@@ -555,8 +555,7 @@ Item {
     }
 
     function _showToast(msg) {
-        client.lastError = "";
-        client.lastToast = String(msg || "");
+        client.showToast(msg);
     }
 
     function _switchModelByQuery(query) {

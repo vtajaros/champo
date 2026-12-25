@@ -225,11 +225,16 @@ impl<R: BufRead, W: Write> NdjsonClient<R, W> {
                             );
                             false
                         };
-                        let mut confirm_fields = Map::new();
-                        confirm_fields
-                            .insert("confirm_id".to_string(), Value::String(confirm_id.to_string()));
-                        confirm_fields.insert("approved".to_string(), Value::Bool(approved));
-                        let _ = self.call_op("tool.confirm", Some(confirm_fields));
+                        let confirm_req_id = self.next_req_id();
+                        let confirm_payload = json!({
+                            "op": "tool.confirm",
+                            "req_id": confirm_req_id,
+                            "confirm_id": confirm_id,
+                            "approved": approved,
+                        });
+                        // Send without draining via call_op() so interleaved chat.chunk /
+                        // chat.done / error frames are handled by this loop instead of dropped.
+                        let _ = self.send_raw(&confirm_payload);
                     }
                 }
                 "chat.done" if frame_turn == Some(turn_id.as_str()) => {

@@ -25,16 +25,45 @@ const BOILERPLATE: &[&str] = &[
     "subtitles by amara.org",
     "subtitles by the amara.org community",
     "you",
+    "[blank_audio]",
+    "(blank audio)",
+    "[silence]",
+    "(silence)",
+    "[music]",
+    "(music)",
+    "[inaudible]",
 ];
 
 /// Reject non-Latin Whisper hallucinations (Cyrillic/CJK/Arabic) and silence boilerplate.
+/// Drops the entire transcript when >30% of alphabetic characters are non-Latin;
+/// below that threshold, strips isolated stray non-Latin characters cleanly.
 pub fn sanitize_transcript(text: &str) -> String {
     static NON_LATIN_RE: OnceLock<Regex> = OnceLock::new();
+    static WS_RE: OnceLock<Regex> = OnceLock::new();
     let re = NON_LATIN_RE.get_or_init(|| {
         Regex::new(r"[\u{0400}-\u{052F}\u{0600}-\u{06FF}\u{3040}-\u{30FF}\u{4E00}-\u{9FFF}\u{AC00}-\u{D7AF}]").unwrap()
     });
-    let cleaned = text.trim();
-    if cleaned.is_empty() || re.is_match(cleaned) {
+    let ws_re = WS_RE.get_or_init(|| Regex::new(r"\s{2,}").unwrap());
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    let non_latin_count = re.find_iter(trimmed).count();
+    let cleaned_owned: String;
+    let cleaned: &str = if non_latin_count > 0 {
+        let alpha_count = trimmed.chars().filter(|c| c.is_alphabetic()).count().max(1);
+        if (non_latin_count as f32) / (alpha_count as f32) > 0.30 {
+            return String::new();
+        }
+        let stripped = re.replace_all(trimmed, "");
+        cleaned_owned = ws_re.replace_all(stripped.trim(), " ").into_owned();
+        &cleaned_owned
+    } else {
+        trimmed
+    };
+
+    if cleaned.is_empty() {
         return String::new();
     }
     let lowered = cleaned
@@ -104,12 +133,26 @@ impl SttManager {
             SttMode::Local => self.transcribe_local(wav_bytes).await,
             SttMode::Groq => self.transcribe_groq(wav_bytes).await,
             SttMode::Auto => {
+                let mut local_err: Option<ChampoError> = None;
                 if self.local_available() {
-                    if let Ok(res) = self.transcribe_local(wav_bytes).await {
-                        return Ok(res);
+                    match self.transcribe_local(wav_bytes).await {
+                        Ok(res) => return Ok(res),
+                        Err(err) => local_err = Some(err),
                     }
                 }
-                self.transcribe_groq(wav_bytes).await
+                match self.transcribe_groq(wav_bytes).await {
+                    Ok(res) => Ok(res),
+                    Err(groq_err) => {
+                        if let Some(le) = local_err {
+                            Err(ChampoError::new(
+                                groq_err.code,
+                                format!("Local STT failed ({}); Groq fallback failed: {}", le.message, groq_err.message),
+                            ))
+                        } else {
+                            Err(groq_err)
+                        }
+                    }
+                }
             }
         }
     }
@@ -133,7 +176,13 @@ impl SttManager {
             "champo_stt_{}.wav",
             uuid::Uuid::new_v4().simple()
         ));
-        {
+        struct TempFileGuard(PathBuf);
+        impl Drop for TempFileGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+        let _tmp_guard = {
             use std::io::Write;
             use std::os::unix::fs::OpenOptionsExt;
             let mut f = fs::OpenOptions::new()
@@ -142,16 +191,11 @@ impl SttManager {
                 .mode(0o600)
                 .open(&tmp)
                 .map_err(|e| ChampoError::unknown(format!("Failed creating temp wav: {e}")))?;
+            let guard = TempFileGuard(tmp.clone());
             f.write_all(wav_bytes)
                 .map_err(|e| ChampoError::unknown(format!("Failed writing temp wav: {e}")))?;
-        }
-        struct TempFileGuard(PathBuf);
-        impl Drop for TempFileGuard {
-            fn drop(&mut self) {
-                let _ = fs::remove_file(&self.0);
-            }
-        }
-        let _tmp_guard = TempFileGuard(tmp.clone());
+            guard
+        };
 
         let t0 = Instant::now();
         let bin_s = bin.to_string_lossy().into_owned();
@@ -249,5 +293,24 @@ impl SttManager {
             language: lang,
             duration_ms: t0.elapsed().as_millis() as u64,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_transcript_drops_heavy_non_latin_but_strips_isolated_strays() {
+        assert_eq!(sanitize_transcript("Спасибо за просмотр"), "");
+        assert_eq!(sanitize_transcript("[BLANK_AUDIO]"), "");
+        assert_eq!(
+            sanitize_transcript("check the weather in 東京 please"),
+            "check the weather in please"
+        );
+        assert_eq!(
+            sanitize_transcript("open firefox please"),
+            "open firefox please"
+        );
     }
 }

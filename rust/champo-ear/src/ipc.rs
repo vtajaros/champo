@@ -59,6 +59,10 @@ struct ChatCancel {
     req_id: String,
 }
 
+type TaggedStream = (u64, UnixStream);
+type SharedWriter = Arc<Mutex<Option<TaggedStream>>>;
+type ReaderHandoff = Arc<(Mutex<Option<TaggedStream>>, Condvar)>;
+
 /// Persistent NDJSON IPC client for `champo-ear`.
 /// Runs a background reader/reconnect thread that keeps `assistant_state` synchronized
 /// for echo-guard suppression while never subscribing to `chat.chunk`.
@@ -68,8 +72,9 @@ pub struct EarIpcClient {
     assistant_state: Arc<Mutex<AssistantState>>,
     awaiting_followup: Arc<AtomicBool>,
     followup_ready_at: Arc<Mutex<Option<Instant>>>,
-    writer: Arc<Mutex<Option<UnixStream>>>,
-    reader_handoff: Arc<(Mutex<Option<UnixStream>>, Condvar)>,
+    next_conn_id: AtomicU64,
+    writer: SharedWriter,
+    reader_handoff: ReaderHandoff,
     shutdown: Arc<AtomicBool>,
     req_seq: AtomicU64,
     worker: Option<JoinHandle<()>>,
@@ -133,6 +138,7 @@ impl EarIpcClient {
             assistant_state,
             awaiting_followup,
             followup_ready_at,
+            next_conn_id: AtomicU64::new(0),
             writer,
             reader_handoff,
             shutdown,
@@ -216,14 +222,15 @@ impl EarIpcClient {
             .and_then(|()| write_half.flush())
             .map_err(|e| format!("handshake write error: {e}"))?;
 
+        let conn_id = self.next_conn_id.fetch_add(1, Ordering::SeqCst) + 1;
         {
             let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-            *guard = Some(write_half);
+            *guard = Some((conn_id, write_half));
         }
         {
             let (lock, cvar) = &*self.reader_handoff;
             let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
-            *slot = Some(stream);
+            *slot = Some((conn_id, stream));
             cvar.notify_one();
         }
         Ok(())
@@ -239,7 +246,7 @@ impl EarIpcClient {
         }
 
         let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(stream) = guard.as_mut() else {
+        let Some((_, stream)) = guard.as_mut() else {
             return Err("not connected to champo.sock".to_string());
         };
         if let Err(err) = stream.write_all(line.as_bytes()).and_then(|()| stream.flush()) {
@@ -248,7 +255,7 @@ impl EarIpcClient {
             if self.on_demand {
                 self.connect_on_demand()?;
                 let mut guard2 = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-                let Some(stream2) = guard2.as_mut() else {
+                let Some((_, stream2)) = guard2.as_mut() else {
                     return Err("not connected to champo.sock".to_string());
                 };
                 if let Err(err2) = stream2.write_all(line.as_bytes()).and_then(|()| stream2.flush()) {
@@ -350,11 +357,14 @@ fn apply_server_event(
             .get("state")
             .and_then(Value::as_str)
             .and_then(AssistantState::from_wire),
-        "tts.speaking" => frame.get("speaking").and_then(Value::as_bool).map(|s| {
+        "tts.speaking" => frame.get("speaking").and_then(Value::as_bool).and_then(|s| {
             if s {
-                AssistantState::Speaking
+                Some(AssistantState::Speaking)
             } else {
-                AssistantState::Idle
+                // Only transition SPEAKING -> IDLE on tts.speaking:false so an interleaved
+                // stale stop never clobbers PROCESSING/EXECUTING.
+                let cur = *state_lock.lock().unwrap_or_else(|e| e.into_inner());
+                (cur == AssistantState::Speaking).then_some(AssistantState::Idle)
             }
         }),
         _ => None,
@@ -382,23 +392,23 @@ fn apply_server_event(
 }
 
 fn on_demand_reader_loop(
-    handoff: Arc<(Mutex<Option<UnixStream>>, Condvar)>,
+    handoff: ReaderHandoff,
     state_lock: Arc<Mutex<AssistantState>>,
     awaiting_followup: Arc<AtomicBool>,
     followup_ready_at: Arc<Mutex<Option<Instant>>>,
-    writer_lock: Arc<Mutex<Option<UnixStream>>>,
+    writer_lock: SharedWriter,
     shutdown: Arc<AtomicBool>,
 ) {
     let (lock, cvar) = &*handoff;
     while !shutdown.load(Ordering::Relaxed) {
-        let stream = {
+        let entry = {
             let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
             while slot.is_none() && !shutdown.load(Ordering::Relaxed) {
                 slot = cvar.wait(slot).unwrap_or_else(|e| e.into_inner());
             }
             slot.take()
         };
-        let Some(stream) = stream else {
+        let Some((conn_id, stream)) = entry else {
             break;
         };
 
@@ -434,13 +444,21 @@ fn on_demand_reader_loop(
             }
         }
 
-        {
+        // Only clear writer & reset state if a newer reconnect hasn't already replaced us.
+        let cleared_current = {
             let mut guard = writer_lock.lock().unwrap_or_else(|e| e.into_inner());
-            *guard = None;
+            if guard.as_ref().is_some_and(|(id, _)| *id == conn_id) {
+                *guard = None;
+                true
+            } else {
+                guard.is_none()
+            }
+        };
+        if cleared_current {
+            *state_lock.lock().unwrap_or_else(|e| e.into_inner()) = AssistantState::Idle;
+            awaiting_followup.store(false, Ordering::SeqCst);
+            *followup_ready_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
-        *state_lock.lock().unwrap_or_else(|e| e.into_inner()) = AssistantState::Idle;
-        awaiting_followup.store(false, Ordering::SeqCst);
-        *followup_ready_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 
@@ -449,15 +467,17 @@ fn connection_loop(
     state_lock: Arc<Mutex<AssistantState>>,
     awaiting_followup: Arc<AtomicBool>,
     followup_ready_at: Arc<Mutex<Option<Instant>>>,
-    writer_lock: Arc<Mutex<Option<UnixStream>>>,
+    writer_lock: SharedWriter,
     shutdown: Arc<AtomicBool>,
 ) {
     let mut backoff = Duration::from_secs(1);
+    let mut conn_seq: u64 = 0;
 
     while !shutdown.load(Ordering::Relaxed) {
         match UnixStream::connect(&socket_path) {
             Ok(stream) => {
                 backoff = Duration::from_secs(1);
+                conn_seq += 1;
                 let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
 
                 let Ok(mut write_half) = stream.try_clone() else {
@@ -490,7 +510,7 @@ fn connection_loop(
 
                 {
                     let mut guard = writer_lock.lock().unwrap_or_else(|e| e.into_inner());
-                    *guard = Some(write_half);
+                    *guard = Some((conn_seq, write_half));
                 }
 
                 let mut reader = BufReader::new(stream);
@@ -532,6 +552,9 @@ fn connection_loop(
                     let mut guard = writer_lock.lock().unwrap_or_else(|e| e.into_inner());
                     *guard = None;
                 }
+                *state_lock.lock().unwrap_or_else(|e| e.into_inner()) = AssistantState::Idle;
+                awaiting_followup.store(false, Ordering::SeqCst);
+                *followup_ready_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
             }
             Err(_) => {
                 sleep_interruptible(backoff, &shutdown);
@@ -645,5 +668,19 @@ mod tests {
             received[2]["audio_wav_b64"],
             BASE64_STANDARD.encode(b"RIFFtest")
         );
+    }
+
+    #[test]
+    fn tts_speaking_false_does_not_override_processing_state() {
+        let state = Mutex::new(AssistantState::Processing);
+        let awaiting = AtomicBool::new(false);
+        let ready = Mutex::new(None);
+        let frame = json!({ "type": "tts.speaking", "speaking": false });
+        apply_server_event(&frame, &state, &awaiting, &ready);
+        assert_eq!(*state.lock().unwrap(), AssistantState::Processing);
+
+        *state.lock().unwrap() = AssistantState::Speaking;
+        apply_server_event(&frame, &state, &awaiting, &ready);
+        assert_eq!(*state.lock().unwrap(), AssistantState::Idle);
     }
 }

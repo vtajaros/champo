@@ -120,6 +120,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "champo-audio"
+version = "0.1.0"
+
+[[package]]
 name = "champo-ctl"
 version = "0.1.0"
 dependencies = [
@@ -133,6 +137,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
+ "champo-audio",
  "champo-proto",
  "chrono",
  "chrono-tz",
@@ -160,6 +165,7 @@ name = "champo-ear"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "champo-audio",
  "champo-proto",
  "libc",
  "serde",

@@ -20,7 +20,6 @@ use champo_daemon::voice::manager::VoiceController;
 use champo_daemon::voice::sfx::SoundEffectsPlayer;
 use champo_daemon::voice::stt::SttManager;
 use champo_daemon::voice::tts::TtsEngine;
-use champo_proto::AssistantState;
 use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -280,9 +279,7 @@ async fn async_main(
                 if hub_idle.idle_seconds() < idle_timeout_sec {
                     continue;
                 }
-                if hub_idle.orchestrator.current_state().await != AssistantState::Idle
-                    || hub_idle.orchestrator.has_pending_confirmations()
-                {
+                if hub_idle.orchestrator.is_busy_for_idle_shutdown().await {
                     hub_idle.touch_activity();
                     continue;
                 }

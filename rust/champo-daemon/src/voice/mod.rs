@@ -1,5 +1,6 @@
 pub mod capture;
 pub mod ducking;
+pub mod end_of_turn;
 pub mod manager;
 pub mod sentence_buffer;
 pub mod sfx;

@@ -52,11 +52,7 @@ impl TriggerWakeDetector {
         let Some(path) = &self.trigger_file else {
             return false;
         };
-        if path.exists() {
-            let _ = fs::remove_file(path);
-            return true;
-        }
-        false
+        fs::remove_file(path).is_ok()
     }
 }
 
@@ -70,7 +66,7 @@ impl WakeDetector for TriggerWakeDetector {
         }
 
         if self.trigger_file.is_some() {
-            let should_poll = self.frame_counter % self.poll_divider == 0;
+            let should_poll = self.frame_counter.is_multiple_of(self.poll_divider);
             self.frame_counter = self.frame_counter.wrapping_add(1);
             if should_poll && self.check_trigger_file() {
                 return Some(WakeHit {

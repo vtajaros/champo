@@ -1,14 +1,13 @@
 //! Pure-Rust 3–5 sample personal wake-word matcher (MFCC + cosine DTW)
 //! and FFT speech-band adaptive VAD (zero ML runtime overhead).
 
+use champo_audio::{fft_in_place, AdaptiveSpeechVad, VadThresholds, N_BINS, N_FFT};
 use std::f32::consts::PI;
 use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 pub const SAMPLE_RATE: usize = 16_000;
-const N_FFT: usize = 512;
-const N_BINS: usize = N_FFT / 2 + 1;
 const N_MELS: usize = 26;
 const N_MFCC: usize = 13;
 const FRAME_LEN: usize = 400; // 25ms @ 16kHz
@@ -22,51 +21,6 @@ fn hz_to_mel(hz: f32) -> f32 {
 
 fn mel_to_hz(mel: f32) -> f32 {
     700.0 * (10.0_f32.powf(mel / 2595.0) - 1.0)
-}
-
-/// In-place radix-2 Cooley-Tukey FFT for power-of-two lengths (N=512).
-fn fft_in_place(re: &mut [f32; N_FFT], im: &mut [f32; N_FFT]) {
-    let mut j = 0usize;
-    for i in 1..N_FFT {
-        let mut bit = N_FFT >> 1;
-        while (j & bit) != 0 {
-            j ^= bit;
-            bit >>= 1;
-        }
-        j ^= bit;
-        if i < j {
-            re.swap(i, j);
-            im.swap(i, j);
-        }
-    }
-
-    let mut len = 2usize;
-    while len <= N_FFT {
-        let half = len >> 1;
-        let angle = -2.0 * PI / (len as f32);
-        let wlen_re = angle.cos();
-        let wlen_im = angle.sin();
-        let mut i = 0usize;
-        while i < N_FFT {
-            let mut w_re = 1.0_f32;
-            let mut w_im = 0.0_f32;
-            for k in 0..half {
-                let u_re = re[i + k];
-                let u_im = im[i + k];
-                let v_re = re[i + k + half] * w_re - im[i + k + half] * w_im;
-                let v_im = re[i + k + half] * w_im + im[i + k + half] * w_re;
-                re[i + k] = u_re + v_re;
-                im[i + k] = u_im + v_im;
-                re[i + k + half] = u_re - v_re;
-                im[i + k + half] = u_im - v_im;
-                let next_re = w_re * wlen_re - w_im * wlen_im;
-                w_im = w_re * wlen_im + w_im * wlen_re;
-                w_re = next_re;
-            }
-            i += len;
-        }
-        len <<= 1;
-    }
 }
 
 struct MfccTables {
@@ -99,14 +53,24 @@ impl MfccTables {
             let right = bins[m + 1];
             if center > left {
                 let span = (center - left) as f32;
-                for k in left..center {
-                    mel_fb[m - 1][k] = ((k - left) as f32) / span;
+                for (k, slot) in mel_fb[m - 1]
+                    .iter_mut()
+                    .enumerate()
+                    .take(center)
+                    .skip(left)
+                {
+                    *slot = ((k - left) as f32) / span;
                 }
             }
             if right > center {
                 let span = (right - center) as f32;
-                for k in center..right {
-                    mel_fb[m - 1][k] = ((right - k) as f32) / span;
+                for (k, slot) in mel_fb[m - 1]
+                    .iter_mut()
+                    .enumerate()
+                    .take(right)
+                    .skip(center)
+                {
+                    *slot = ((right - k) as f32) / span;
                 }
             }
         }
@@ -137,8 +101,8 @@ pub fn wav_bytes_to_pcm16(wav: &[u8]) -> Option<Vec<i16>> {
             let end = (pos + size).min(wav.len());
             let data = &wav[pos..end];
             let mut samples = Vec::with_capacity(data.len() / 2);
-            for chunk in data.chunks_exact(2) {
-                samples.push(i16::from_le_bytes([chunk[0], chunk[1]]));
+            for chunk in data.as_chunks::<2>().0 {
+                samples.push(i16::from_le_bytes(*chunk));
             }
             return Some(samples);
         }
@@ -188,11 +152,12 @@ pub fn trim_silence(samples: &[i16]) -> &[i16] {
 }
 
 pub fn extract_mfcc(samples: &[i16]) -> Vec<[f32; N_MFCC]> {
+    static TABLES: std::sync::OnceLock<MfccTables> = std::sync::OnceLock::new();
     let trimmed = trim_silence(samples);
     if trimmed.len() < FRAME_LEN {
         return Vec::new();
     }
-    let tables = MfccTables::new();
+    let tables = TABLES.get_or_init(MfccTables::new);
 
     // Pre-emphasis
     let mut emp = Vec::with_capacity(trimmed.len());
@@ -434,75 +399,21 @@ impl VoiceprintMatcher {
 }
 
 /// Pure-Rust adaptive voice-band VAD (300–3400 Hz spectral energy vs adaptive room/fan floor).
-/// Uses ~0.2% CPU and 0 KB of ONNX runtime RAM while rejecting steady laptop fan noise.
-pub struct AdaptiveVoiceVad {
-    noise_floor: f32,
-    initialized: bool,
-    hangover_frames: usize,
-}
+/// Backed by `champo_audio::AdaptiveSpeechVad` with `VadThresholds::EAR_WAKE`.
+pub struct AdaptiveVoiceVad(AdaptiveSpeechVad);
 
 impl AdaptiveVoiceVad {
     pub fn new() -> Self {
-        Self {
-            noise_floor: 0.02,
-            initialized: false,
-            hangover_frames: 0,
-        }
+        Self(AdaptiveSpeechVad::new(VadThresholds::EAR_WAKE))
     }
 
     pub fn reset(&mut self) {
-        self.hangover_frames = 0;
+        self.0.reset();
     }
 
     /// Returns `true` when the 512-sample (32ms) frame contains human speech above room/fan noise.
     pub fn is_speech(&mut self, frame: &[i16; N_FFT]) -> bool {
-        let mut re = [0.0_f32; N_FFT];
-        let mut im = [0.0_f32; N_FFT];
-        for (i, &s) in frame.iter().enumerate() {
-            let hann = 0.5 * (1.0 - (2.0 * PI * (i as f32) / ((N_FFT - 1) as f32)).cos());
-            re[i] = ((s as f32) / 32768.0) * hann;
-        }
-        fft_in_place(&mut re, &mut im);
-
-        // Bin spacing = 16000 / 512 = 31.25 Hz
-        // Speech band: 300 Hz..3400 Hz -> bins 10..109
-        // Total band: bins 1..256
-        let mut speech_e = 0.0_f32;
-        let mut total_e = 1e-10_f32;
-        for k in 1..N_BINS {
-            let p = re[k] * re[k] + im[k] * im[k];
-            total_e += p;
-            if (10..=109).contains(&k) {
-                speech_e += p;
-            }
-        }
-        let speech_rms = (speech_e / (N_FFT as f32)).sqrt();
-        let speech_ratio = speech_e / total_e;
-
-        if !self.initialized {
-            self.noise_floor = speech_rms.max(0.004);
-            self.initialized = true;
-            return false;
-        }
-
-        let trigger_thresh = (self.noise_floor * 2.4).max(0.014);
-        let is_active = speech_rms >= trigger_thresh && speech_ratio >= 0.28;
-
-        if is_active {
-            // Very slow noise-floor drift while speaking
-            self.noise_floor = self.noise_floor * 0.998 + speech_rms * 0.002;
-            self.hangover_frames = 5; // ~160ms smooth hangover
-            true
-        } else {
-            // Adapt smoothly to steady room/fan noise when quiet
-            self.noise_floor = self.noise_floor * 0.96 + speech_rms * 0.04;
-            if self.hangover_frames > 0 {
-                self.hangover_frames -= 1;
-                true
-            } else {
-                false
-            }
-        }
+        self.0.is_speech(frame)
     }
 }
 

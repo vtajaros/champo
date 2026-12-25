@@ -382,6 +382,71 @@ struct PendingToolCall {
     arguments: String,
 }
 
+impl OpenAiCompatProvider {
+    fn build_request_body(
+        &self,
+        messages: &[Message],
+        system_prompt: &str,
+        model: &str,
+        tools: &[ToolDefinition],
+        options: Option<&GenerationOptions>,
+    ) -> Map<String, Value> {
+        let mut body = Map::new();
+        body.insert("model".to_string(), json!(model));
+        body.insert(
+            "messages".to_string(),
+            Value::Array(self.serialize_messages(messages, system_prompt)),
+        );
+        body.insert("stream".to_string(), json!(true));
+        if self.kind == OpenAiCompatKind::Groq {
+            body.insert(
+                "stream_options".to_string(),
+                json!({"include_usage": true}),
+            );
+            if model.starts_with("openai/gpt-oss-") {
+                if let Some(effort) = options.and_then(|o| o.reasoning_effort) {
+                    body.insert("reasoning_effort".to_string(), json!(effort.as_str()));
+                }
+            }
+        }
+        if let Some(opts) = options {
+            if let Some(temp) = opts.temperature {
+                body.insert("temperature".to_string(), json!(temp));
+            }
+        }
+        if self.capabilities.tool_calling && !tools.is_empty() {
+            let serialized_tools: Vec<Value> = tools
+                .iter()
+                .map(|t| {
+                    json!({
+                        "type": "function",
+                        "function": {
+                            "name": t.name,
+                            "description": t.description,
+                            "parameters": t.parameters_schema,
+                        }
+                    })
+                })
+                .collect();
+            body.insert("tools".to_string(), Value::Array(serialized_tools));
+            body.insert("tool_choice".to_string(), json!("auto"));
+        }
+        if self.kind == OpenAiCompatKind::Nvidia
+            && matches!(
+                model,
+                "nvidia/nemotron-3.5-bolt-e4b" | "nvidia/nemotron-3.5-lightning-30b-a3b"
+            )
+        {
+            body.insert("parallel_tool_calls".to_string(), json!(true));
+            body.insert(
+                "chat_template_kwargs".to_string(),
+                json!({"enable_thinking": true}),
+            );
+        }
+        body
+    }
+}
+
 #[async_trait]
 impl AiProvider for OpenAiCompatProvider {
     fn provider_id(&self) -> &'static str {
@@ -434,54 +499,7 @@ impl AiProvider for OpenAiCompatProvider {
     ) -> Result<(), ChampoError> {
         let api_key = self.resolve_api_key().await?;
         let url = self.completions_url()?;
-
-        let mut body = Map::new();
-        body.insert("model".to_string(), json!(model));
-        body.insert(
-            "messages".to_string(),
-            Value::Array(self.serialize_messages(messages, system_prompt)),
-        );
-        body.insert("stream".to_string(), json!(true));
-        if self.kind == OpenAiCompatKind::Groq {
-            body.insert(
-                "stream_options".to_string(),
-                json!({"include_usage": true}),
-            );
-        }
-        if let Some(opts) = options {
-            if let Some(temp) = opts.temperature {
-                body.insert("temperature".to_string(), json!(temp));
-            }
-        }
-        if self.capabilities.tool_calling && !tools.is_empty() {
-            let serialized_tools: Vec<Value> = tools
-                .iter()
-                .map(|t| {
-                    json!({
-                        "type": "function",
-                        "function": {
-                            "name": t.name,
-                            "description": t.description,
-                            "parameters": t.parameters_schema,
-                        }
-                    })
-                })
-                .collect();
-            body.insert("tools".to_string(), Value::Array(serialized_tools));
-            body.insert("tool_choice".to_string(), json!("auto"));
-        }
-        if self.kind == OpenAiCompatKind::Nvidia
-            && matches!(
-                model,
-                "nvidia/nemotron-3.5-bolt-e4b" | "nvidia/nemotron-3.5-lightning-30b-a3b"
-            )
-        {
-            body.insert("parallel_tool_calls".to_string(), json!(true));
-            body.insert(
-                "chat_template_kwargs".to_string(),
-                json!({"enable_thinking": true}),
-            );
-        }
+        let body = self.build_request_body(messages, system_prompt, model, tools, options);
 
         let mut req = self
             .client
@@ -559,8 +577,12 @@ impl AiProvider for OpenAiCompatProvider {
             if data == "[DONE]" {
                 return Ok((LineAction::Done, None));
             }
-            let Ok(val) = serde_json::from_str::<Value>(data) else {
-                return Ok((LineAction::Continue, None));
+            let val = match serde_json::from_str::<Value>(data) {
+                Ok(v) => v,
+                Err(err) => {
+                    tracing::debug!(provider = self.provider_id, error = %err, "Skipping malformed SSE JSON line");
+                    return Ok((LineAction::Continue, None));
+                }
             };
 
             if let Some(err_obj) = val.get("error").filter(|v| !v.is_null()) {
@@ -606,6 +628,16 @@ impl AiProvider for OpenAiCompatProvider {
                         text_to_emit = Some(n.to_string());
                     }
                     _ => {}
+                }
+                if matches!(
+                    delta
+                        .get("reasoning")
+                        .or_else(|| delta.get("reasoning_content")),
+                    Some(Value::String(s)) if !s.is_empty()
+                ) {
+                    // Reasoning models actively emit thinking tokens before answer text;
+                    // treat them as stream liveness so the 12s TTFT guard doesn't abort them.
+                    *got_first_content = true;
                 }
                 if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
                     if !tcs.is_empty() {
@@ -764,5 +796,83 @@ impl AiProvider for OpenAiCompatProvider {
             .await;
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::providers::ReasoningEffort;
+    use champo_proto::Role;
+
+    fn sample_user_msg() -> Message {
+        Message {
+            id: "msg_1".into(),
+            session_id: "sess_1".into(),
+            seq: 1,
+            role: Role::User,
+            content: "does is mean ==?".into(),
+            tool_calls: Vec::new(),
+            tool_result: None,
+            provider: None,
+            model: None,
+            created_at_ms: 0,
+            attachments: Vec::new(),
+            provider_metadata: Map::new(),
+        }
+    }
+
+    #[test]
+    fn groq_gpt_oss_sets_reasoning_effort_without_max_tokens() {
+        let provider = OpenAiCompatProvider::groq(
+            SecretStore::new(),
+            "openai/gpt-oss-120b".to_string(),
+        );
+        let opts = GenerationOptions {
+            temperature: None,
+            thinking_level: None,
+            reasoning_effort: Some(ReasoningEffort::Low),
+        };
+        let body = provider.build_request_body(
+            &[sample_user_msg()],
+            "sys",
+            "openai/gpt-oss-120b",
+            &[],
+            Some(&opts),
+        );
+        assert_eq!(body.get("reasoning_effort"), Some(&json!("low")));
+        assert!(!body.contains_key("max_tokens"));
+        assert!(!body.contains_key("max_completion_tokens"));
+
+        // Non-gpt-oss Groq models must not receive reasoning_effort
+        let qwen_body = provider.build_request_body(
+            &[sample_user_msg()],
+            "sys",
+            "qwen/qwen3.8-27b",
+            &[],
+            Some(&opts),
+        );
+        assert!(!qwen_body.contains_key("reasoning_effort"));
+    }
+
+    #[test]
+    fn non_groq_providers_omit_reasoning_effort() {
+        let provider = OpenAiCompatProvider::openrouter(
+            SecretStore::new(),
+            "openrouter/free".to_string(),
+        );
+        let opts = GenerationOptions {
+            temperature: None,
+            thinking_level: None,
+            reasoning_effort: Some(ReasoningEffort::Low),
+        };
+        let body = provider.build_request_body(
+            &[sample_user_msg()],
+            "sys",
+            "openrouter/free",
+            &[],
+            Some(&opts),
+        );
+        assert!(!body.contains_key("reasoning_effort"));
     }
 }

@@ -51,7 +51,11 @@ Item {
     property bool ttsAvailable: false
     property var sttEngines: ({ local: false, groq: false })
     property string speakingSentence: ""
+    property int speakingDurationMs: 0
+    property real speakingStartedMs: 0
+    property int speakingSeq: 0
     property string liveTranscript: ""
+    property string lastAssistantText: ""
 
     // Live streaming state (bound separately from messages to avoid ListView thrash)
     property string streamingText: ""
@@ -187,12 +191,40 @@ Item {
         root._reconnectDelayMs = Math.min(10000, root._reconnectDelayMs * 2);
     }
 
+    Timer {
+        id: callbackSweepTimer
+        interval: 10000
+        repeat: true
+        running: false
+        onTriggered: {
+            var now = Date.now();
+            var remaining = 0;
+            for (var k in root._callbacks) {
+                var entry = root._callbacks[k];
+                if (!entry || (now - entry.ts) >= 30000) {
+                    delete root._callbacks[k];
+                    if (entry && typeof entry.fn === "function") {
+                        try { entry.fn(false, null, "Request timed out", "TIMEOUT"); } catch (e) {}
+                    }
+                } else {
+                    remaining += 1;
+                }
+            }
+            if (remaining === 0) {
+                callbackSweepTimer.stop();
+            }
+        }
+    }
+
     function _failPendingCallbacks(reason) {
+        callbackSweepTimer.stop();
         var cbs = root._callbacks;
         root._callbacks = ({});
         for (var k in cbs) {
-            if (typeof cbs[k] === "function") {
-                try { cbs[k](false, null, reason, "NETWORK"); } catch (e) {}
+            var entry = cbs[k];
+            var fn = (entry && typeof entry.fn === "function") ? entry.fn : entry;
+            if (typeof fn === "function") {
+                try { fn(false, null, reason, "NETWORK"); } catch (e) {}
             }
         }
     }
@@ -212,7 +244,19 @@ Item {
                 root.send("client.hello", { role: "ui", subscribe: null });
                 root._flushPendingSends();
             } else {
+                streamFlushTimer.stop();
+                root._pendingStreamDelta = "";
+                root._pendingTurnError = "";
                 root.ttsLevel = 0.0;
+                root.listening = false;
+                root.speaking = false;
+                root.speakingSentence = "";
+                root.speakingDurationMs = 0;
+                root.speakingStartedMs = 0;
+                root.liveTranscript = "";
+                root.state = "IDLE";
+                root.activeTurnId = "";
+                root._resetTurnTimer();
                 root._failPendingCallbacks("Disconnected from champo-daemon");
                 if (root._wantConnected) {
                     root._scheduleReconnect();
@@ -246,6 +290,9 @@ Item {
         if (!msg || !msg.type) return;
 
         if (msg.type === "snapshot") {
+            streamFlushTimer.stop();
+            root._pendingStreamDelta = "";
+            root._pendingTurnError = "";
             var now = Date.now();
             if (msg.server_time_ms) {
                 root.serverClockOffsetMs = Number(msg.server_time_ms) - now;
@@ -282,6 +329,7 @@ Item {
                 root.streamingModel = "";
                 root.lastStreamSeq = 0;
                 root.activeTools = [];
+                root._resetTurnTimer();
             }
             return;
         }
@@ -305,12 +353,17 @@ Item {
             root.state = String(msg.state || "IDLE");
             root.stateReason = String(msg.reason || "");
             root.listening = (root.state === "LISTENING");
-            if (root.state === "IDLE") {
+            if (root.state === "IDLE" || root.state === "ERROR") {
                 root.activeTurnId = "";
+                root.speaking = false;
+                root.speakingSentence = "";
+                root.speakingDurationMs = 0;
+                root.speakingStartedMs = 0;
+                root.ttsLevel = 0.0;
                 if (root.streamingText.length === 0) {
                     root._resetTurnTimer();
                 }
-            } else {
+            } else if (root.state === "PROCESSING" || root.state === "EXECUTING") {
                 if (msg.turn_id) {
                     root.activeTurnId = String(msg.turn_id);
                 }
@@ -375,6 +428,7 @@ Item {
 
             if (msg.message && typeof msg.message === "object") {
                 var enriched = Object.assign({}, msg.message);
+                root.lastAssistantText = String(msg.message.content || "").trim();
                 if (finalElapsedMs > 0) {
                     enriched.elapsed_ms = finalElapsedMs;
                 }
@@ -543,6 +597,7 @@ Item {
         if (msg.type === "voice.transcript") {
             root.listening = false;
             root.liveTranscript = "";
+            root.lastAssistantText = "";
             root.lastError = "";
             root._pendingTurnError = "";
             root.transcriptCommitted();
@@ -569,7 +624,11 @@ Item {
         if (msg.type === "tts.speaking") {
             root.speaking = Boolean(msg.speaking);
             root.speakingSentence = root.speaking ? String(msg.sentence || "") : "";
-            if (!root.speaking) {
+            root.speakingDurationMs = root.speaking ? Number(msg.duration_ms || 0) : 0;
+            root.speakingStartedMs = root.speaking ? Date.now() : 0;
+            if (root.speaking) {
+                root.speakingSeq += 1;
+            } else {
                 root.ttsLevel = 0.0;
             }
             return;
@@ -603,14 +662,30 @@ Item {
             var errCode = msg.error_code ? String(msg.error_code) : "";
             if (!ok && err.length > 0) {
                 root.lastError = err;
-            } else if (ok) {
-                root.lastError = "";
+                errorAutoClearTimer.restart();
             }
             if (rid && root._callbacks[rid]) {
-                var cb = root._callbacks[rid];
+                var entry = root._callbacks[rid];
                 delete root._callbacks[rid];
-                try { cb(ok, msg.data || null, err, errCode); } catch (e) {}
+                if (Object.keys(root._callbacks).length === 0) {
+                    callbackSweepTimer.stop();
+                }
+                var cb = (entry && typeof entry.fn === "function") ? entry.fn : entry;
+                if (typeof cb === "function") {
+                    try { cb(ok, msg.data || null, err, errCode); } catch (e) {}
+                }
             }
+        }
+    }
+
+    function showToast(msg) {
+        var text = String(msg || "");
+        root.lastError = "";
+        root.lastToast = text;
+        if (text.length > 0) {
+            toastClearTimer.restart();
+        } else {
+            toastClearTimer.stop();
         }
     }
 
@@ -627,7 +702,10 @@ Item {
         root._reqSeq += 1;
         var reqId = "qs-" + root._reqSeq;
         if (typeof callback === "function") {
-            root._callbacks[reqId] = callback;
+            root._callbacks[reqId] = { fn: callback, ts: Date.now() };
+            if (!callbackSweepTimer.running) {
+                callbackSweepTimer.start();
+            }
         }
         var payload = Object.assign({ op: op, req_id: reqId }, fields || {});
         champoSocket.write(JSON.stringify(payload) + "\n");
@@ -780,7 +858,7 @@ Item {
             return stopTts(callback);
         }
         if (root.listening || root.state === "LISTENING") {
-            return cancelTurn(callback);
+            return stopPtt(callback);
         }
         if (root.busy) {
             return cancelTurn(callback);

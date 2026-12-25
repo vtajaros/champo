@@ -1,3 +1,4 @@
+use champo_audio::resolve_internal_mic_source;
 use champo_ear::ipc::{resolve_socket_path, AssistantState, EarIpcClient};
 use champo_ear::voiceprint::{default_enroll_dir, AdaptiveVoiceVad, VoiceprintMatcher};
 use champo_ear::wav::pcm16_to_wav;
@@ -165,39 +166,6 @@ where
     Ok(cfg)
 }
 
-/// Auto-detect the laptop's built-in internal microphone via `pactl list short sources`.
-fn resolve_internal_mic_source() -> Option<String> {
-    let output = Command::new("pactl")
-        .args(["list", "short", "sources"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut fallback: Option<String> = None;
-    for line in stdout.lines() {
-        let mut cols = line.split_whitespace();
-        let _idx = cols.next();
-        let Some(name) = cols.next() else {
-            continue;
-        };
-        if name.contains(".monitor") || name.contains("bluez") {
-            continue;
-        }
-        let lower = name.to_ascii_lowercase();
-        if lower.contains("mic1") || lower.contains("internal") || lower.contains("digital") {
-            return Some(name.to_string());
-        }
-        if fallback.is_none() && lower.starts_with("alsa_input.pci-") {
-            fallback = Some(name.to_string());
-        }
-    }
-    fallback
-}
-
 /// Ensures `pw-record` is always terminated and reaped on drop.
 struct ChildGuard {
     child: Child,
@@ -259,9 +227,15 @@ fn read_frame_exact(
 }
 
 fn decode_s16le_frame(raw: &[u8; FRAME_BYTES], out: &mut [i16; FRAME_SAMPLES]) {
-    for (i, chunk) in raw.chunks_exact(2).enumerate() {
-        out[i] = i16::from_le_bytes([chunk[0], chunk[1]]);
+    for (dst, chunk) in out.iter_mut().zip(raw.as_chunks::<2>().0.iter()) {
+        *dst = i16::from_le_bytes(*chunk);
     }
+}
+
+enum CaptureOutcome {
+    Finished(Option<(Vec<u8>, u64)>),
+    Partial(Vec<u8>),
+    Continue,
 }
 
 struct CaptureState {
@@ -317,15 +291,11 @@ impl CaptureState {
         self.last_partial_samples = 0;
     }
 
-    /// Feed one 32ms frame. Returns `Some(Option<(wav_bytes, duration_ms)>)` when capture ends.
-    fn feed(
-        &mut self,
-        frame: &[i16; FRAME_SAMPLES],
-        is_speech: bool,
-    ) -> (Option<Option<(Vec<u8>, u64)>>, Option<Vec<u8>>) {
+    /// Feed one 32ms frame. Returns capture completion or an interim partial WAV snapshot.
+    fn feed(&mut self, frame: &[i16; FRAME_SAMPLES], is_speech: bool) -> CaptureOutcome {
         self.total_frames += 1;
         if self.total_frames <= self.ignore_frames {
-            return (None, None);
+            return CaptureOutcome::Continue;
         }
 
         self.samples.extend_from_slice(frame);
@@ -338,43 +308,41 @@ impl CaptureState {
 
         if self.saw_speech && self.silence_frames >= self.silence_end_frames {
             let wav = pcm16_to_wav(&self.samples, SAMPLE_RATE);
-            let dur = self.total_frames * FRAME_MS;
+            let dur = (self.samples.len() as u64 * 1000) / (SAMPLE_RATE as u64);
             self.reset();
-            return (Some(Some((wav, dur))), None);
+            return CaptureOutcome::Finished(Some((wav, dur)));
         }
 
         if !self.saw_speech && self.total_frames >= self.no_speech_frames {
             self.reset();
-            return (Some(None), None);
+            return CaptureOutcome::Finished(None);
         }
 
         if self.total_frames >= self.max_frames {
             let out = if self.saw_speech {
                 Some((
                     pcm16_to_wav(&self.samples, SAMPLE_RATE),
-                    self.total_frames * FRAME_MS,
+                    (self.samples.len() as u64 * 1000) / (SAMPLE_RATE as u64),
                 ))
             } else {
                 None
             };
             self.reset();
-            return (Some(out), None);
+            return CaptureOutcome::Finished(out);
         }
 
         // Emit interim partial WAV snapshot every ~0.9s (28 frames) for live chatbox dictation
         self.partial_tick += 1;
-        let partial = if self.saw_speech
+        if self.saw_speech
             && self.partial_tick >= 28
             && self.samples.len() >= self.last_partial_samples + 4800
         {
             self.partial_tick = 0;
             self.last_partial_samples = self.samples.len();
-            Some(pcm16_to_wav(&self.samples, SAMPLE_RATE))
-        } else {
-            None
-        };
+            return CaptureOutcome::Partial(pcm16_to_wav(&self.samples, SAMPLE_RATE));
+        }
 
-        (None, partial)
+        CaptureOutcome::Continue
     }
 }
 
@@ -422,7 +390,12 @@ fn run(cfg: EarConfig) -> Result<(), String> {
     let mut vp_quiet_frames: usize = 0;
 
     while !SHUTDOWN_REQUESTED.load(Ordering::Relaxed) {
-        let mut pw = match spawn_pw_record(mic_target.as_deref()) {
+        let current_mic_target: Option<String> = match cfg.audio_target.as_str() {
+            "auto_internal" => resolve_internal_mic_source(),
+            "default" => None,
+            other => Some(other.to_string()),
+        };
+        let mut pw = match spawn_pw_record(current_mic_target.as_deref()) {
             Ok(guard) => guard,
             Err(err) => {
                 eprintln!("champo-ear: {err}; retrying in 2s");
@@ -453,6 +426,20 @@ fn run(cfg: EarConfig) -> Result<(), String> {
             }
 
             decode_s16le_frame(&raw_buf, &mut pcm_frame);
+
+            // Manual SIGUSR1 / trigger-file wake always barges in (even during Speaking/Processing/Executing).
+            if !capture.active {
+                if let Some(hit) = manual_trigger.feed(&pcm_frame) {
+                    vp_buf.clear();
+                    vp_in_speech = false;
+                    vp_quiet_frames = 0;
+                    vad.reset();
+                    if ipc.send_wake(&hit.wake_word, hit.confidence).is_ok() {
+                        capture.begin(6000, 6);
+                    }
+                    continue;
+                }
+            }
 
             let remote_state = ipc.assistant_state();
 
@@ -494,36 +481,30 @@ fn run(cfg: EarConfig) -> Result<(), String> {
             let is_speech = vad.is_speech(&pcm_frame);
 
             if capture.active {
-                let (finished, partial_wav) = capture.feed(&pcm_frame, is_speech);
-                if let Some(wav) = partial_wav {
-                    let _ = ipc.send_speech_partial(&wav);
-                }
-                if let Some(result) = finished {
-                    vad.reset();
-                    match result {
-                        Some((wav_bytes, duration_ms)) => {
-                            ipc.set_awaiting_followup(cfg.followup_timeout_ms > 0);
-                            eprintln!(
-                                "champo-ear: speech ended ({duration_ms} ms, {} bytes WAV)",
-                                wav_bytes.len()
-                            );
-                            if let Err(err) = ipc.send_speech_end(&wav_bytes, duration_ms) {
-                                eprintln!("champo-ear: failed to send voice.speech_end: {err}");
+                match capture.feed(&pcm_frame, is_speech) {
+                    CaptureOutcome::Partial(wav) => {
+                        let _ = ipc.send_speech_partial(&wav);
+                    }
+                    CaptureOutcome::Finished(result) => {
+                        vad.reset();
+                        match result {
+                            Some((wav_bytes, duration_ms)) => {
+                                ipc.set_awaiting_followup(cfg.followup_timeout_ms > 0);
+                                eprintln!(
+                                    "champo-ear: speech ended ({duration_ms} ms, {} bytes WAV)",
+                                    wav_bytes.len()
+                                );
+                                if let Err(err) = ipc.send_speech_end(&wav_bytes, duration_ms) {
+                                    eprintln!("champo-ear: failed to send voice.speech_end: {err}");
+                                }
+                            }
+                            None => {
+                                ipc.set_awaiting_followup(false);
+                                let _ = ipc.send_cancel();
                             }
                         }
-                        None => {
-                            ipc.set_awaiting_followup(false);
-                            let _ = ipc.send_cancel();
-                        }
                     }
-                }
-                continue;
-            }
-
-            // Manual SIGUSR1 / trigger-file wake support
-            if let Some(hit) = manual_trigger.feed(&pcm_frame) {
-                if ipc.send_wake(&hit.wake_word, hit.confidence).is_ok() {
-                    capture.begin(6000, 6);
+                    CaptureOutcome::Continue => {}
                 }
                 continue;
             }
@@ -548,6 +529,7 @@ fn run(cfg: EarConfig) -> Result<(), String> {
                                 eprintln!(
                                     "champo-ear: personal voiceprint wake matched (conf={conf:.2})"
                                 );
+                                vad.reset();
                                 if ipc.send_wake(&cfg.wake_word, conf).is_ok() {
                                     capture.begin(6000, 6);
                                 }

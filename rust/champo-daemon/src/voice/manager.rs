@@ -10,12 +10,17 @@ use crate::voice::tts::TtsEngine;
 use crate::voice::TranscriptResult;
 use champo_proto::{ChampoError, SttMode, VoiceStatus};
 use std::fs;
+use std::future::Future;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::{mpsc, Mutex, RwLock};
 use tokio::task::JoinHandle;
 use tracing::warn;
+
+type StopSpeakingCallback =
+    Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
 pub struct VoiceController {
     pub recorder: PipeWireRecorder,
@@ -27,9 +32,10 @@ pub struct VoiceController {
     pub ducking_enabled: RwLock<bool>,
     pub duck_factor: f64,
     speaking: AtomicBool,
-    tts_tx: Mutex<Option<mpsc::UnboundedSender<String>>>,
+    tts_generation: AtomicU64,
+    tts_lifecycle: Mutex<()>,
     tts_task: Mutex<Option<JoinHandle<()>>>,
-    on_stop_speaking: Mutex<Option<Arc<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync>>>,
+    on_stop_speaking: Mutex<Option<StopSpeakingCallback>>,
 }
 
 impl VoiceController {
@@ -54,7 +60,8 @@ impl VoiceController {
             ducking_enabled: RwLock::new(ducking_enabled),
             duck_factor,
             speaking: AtomicBool::new(false),
-            tts_tx: Mutex::new(None),
+            tts_generation: AtomicU64::new(0),
+            tts_lifecycle: Mutex::new(()),
             tts_task: Mutex::new(None),
             on_stop_speaking: Mutex::new(None),
         })
@@ -86,13 +93,15 @@ impl VoiceController {
     }
 
     /// Begin a spoken-reply streaming TTS session fed sentence-by-sentence.
+    /// `on_speaking(speaking, sentence, duration_ms)` fires when playback starts (`true`)
+    /// with the exact synthesized audio duration, and when finished (`false`, "", 0).
     pub async fn start_tts_stream<FState, FLevel, FutS, FutL>(
         self: &Arc<Self>,
         on_speaking: FState,
         on_level: FLevel,
     ) -> Option<mpsc::UnboundedSender<String>>
     where
-        FState: Fn(bool, String) -> FutS + Send + Sync + 'static,
+        FState: Fn(bool, String, u64) -> FutS + Send + Sync + 'static,
         FutS: std::future::Future<Output = ()> + Send,
         FLevel: Fn(f32) -> FutL + Send + Sync + 'static,
         FutL: std::future::Future<Output = ()> + Send,
@@ -100,10 +109,11 @@ impl VoiceController {
         if !*self.tts_enabled.read().await || !self.tts.is_available() {
             return None;
         }
-        self.stop_tts().await;
+        let _lifecycle_guard = self.tts_lifecycle.lock().await;
+        self.stop_tts_locked().await;
+        let gen = self.tts_generation.fetch_add(1, Ordering::SeqCst) + 1;
 
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-        *self.tts_tx.lock().await = Some(tx.clone());
 
         let vc = Arc::clone(self);
         let on_speaking = Arc::new(on_speaking);
@@ -111,7 +121,7 @@ impl VoiceController {
         *self.on_stop_speaking.lock().await = Some(Arc::new(move || {
             let cb = Arc::clone(&on_speaking_stop_cb);
             Box::pin(async move {
-                cb(false, String::new()).await;
+                cb(false, String::new(), 0).await;
             })
         }));
         let on_level = Arc::new(on_level);
@@ -122,12 +132,18 @@ impl VoiceController {
             let duck = *vc.ducking_enabled.read().await;
 
             while let Some(chunk) = rx.recv().await {
+                if vc.tts_generation.load(Ordering::SeqCst) != gen {
+                    return;
+                }
                 let sentences = if chunk.is_empty() {
                     buf.flush()
                 } else {
                     buf.push(&chunk)
                 };
                 for sent in sentences {
+                    if vc.tts_generation.load(Ordering::SeqCst) != gen {
+                        return;
+                    }
                     if !started_speaking {
                         started_speaking = true;
                         vc.speaking.store(true, Ordering::SeqCst);
@@ -135,14 +151,30 @@ impl VoiceController {
                             vc.ducker.duck(vc.duck_factor).await;
                         }
                     }
-                    on_speaking(true, sent.clone()).await;
+                    let start_cb = Arc::clone(&on_speaking);
+                    let sent_for_cb = sent.clone();
                     let lvl_cb = Arc::clone(&on_level);
+                    let vc_cb = Arc::clone(&vc);
+                    let vc_cancel = Arc::clone(&vc);
                     if let Err(err) = vc
                         .tts
-                        .speak_sentence(&sent, move |lvl| {
-                            let cb = Arc::clone(&lvl_cb);
-                            async move { cb(lvl).await }
-                        })
+                        .speak_sentence(
+                            &sent,
+                            move || vc_cancel.tts_generation.load(Ordering::SeqCst) != gen,
+                            move |dur_ms| {
+                                let cb = Arc::clone(&start_cb);
+                                let vc_inner = Arc::clone(&vc_cb);
+                                async move {
+                                    if vc_inner.tts_generation.load(Ordering::SeqCst) == gen {
+                                        cb(true, sent_for_cb, dur_ms).await;
+                                    }
+                                }
+                            },
+                            move |lvl| {
+                                let cb = Arc::clone(&lvl_cb);
+                                async move { cb(lvl).await }
+                            },
+                        )
                         .await
                     {
                         warn!(error = %err, "TTS sentence playback failed");
@@ -152,6 +184,9 @@ impl VoiceController {
 
             // Flush any leftover text when channel closes
             for sent in buf.flush() {
+                if vc.tts_generation.load(Ordering::SeqCst) != gen {
+                    return;
+                }
                 if !started_speaking {
                     started_speaking = true;
                     vc.speaking.store(true, Ordering::SeqCst);
@@ -159,25 +194,43 @@ impl VoiceController {
                         vc.ducker.duck(vc.duck_factor).await;
                     }
                 }
-                on_speaking(true, sent.clone()).await;
+                let start_cb = Arc::clone(&on_speaking);
+                let sent_for_cb = sent.clone();
                 let lvl_cb = Arc::clone(&on_level);
+                let vc_cb = Arc::clone(&vc);
+                let vc_cancel = Arc::clone(&vc);
                 let _ = vc
                     .tts
-                    .speak_sentence(&sent, move |lvl| {
-                        let cb = Arc::clone(&lvl_cb);
-                        async move { cb(lvl).await }
-                    })
+                    .speak_sentence(
+                        &sent,
+                        move || vc_cancel.tts_generation.load(Ordering::SeqCst) != gen,
+                        move |dur_ms| {
+                            let cb = Arc::clone(&start_cb);
+                            let vc_inner = Arc::clone(&vc_cb);
+                            async move {
+                                if vc_inner.tts_generation.load(Ordering::SeqCst) == gen {
+                                    cb(true, sent_for_cb, dur_ms).await;
+                                }
+                            }
+                        },
+                        move |lvl| {
+                            let cb = Arc::clone(&lvl_cb);
+                            async move { cb(lvl).await }
+                        },
+                    )
                     .await;
             }
 
-            if started_speaking {
-                vc.speaking.store(false, Ordering::SeqCst);
-                let _ = vc.on_stop_speaking.lock().await.take();
-                if duck {
-                    vc.ducker.restore().await;
-                }
-                on_speaking(false, String::new()).await;
+            let _finish_guard = vc.tts_lifecycle.lock().await;
+            if vc.tts_generation.load(Ordering::SeqCst) != gen {
+                return;
             }
+            vc.speaking.store(false, Ordering::SeqCst);
+            let _ = vc.on_stop_speaking.lock().await.take();
+            if started_speaking && duck {
+                vc.ducker.restore().await;
+            }
+            on_speaking(false, String::new(), 0).await;
         });
 
         *self.tts_task.lock().await = Some(handle);
@@ -185,18 +238,21 @@ impl VoiceController {
     }
 
     pub async fn stop_tts(&self) {
-        self.tts_tx.lock().await.take();
+        let _lifecycle_guard = self.tts_lifecycle.lock().await;
+        self.stop_tts_locked().await;
+    }
+
+    async fn stop_tts_locked(&self) {
+        self.tts_generation.fetch_add(1, Ordering::SeqCst);
         if let Some(h) = self.tts_task.lock().await.take() {
             h.abort();
             let _ = h.await;
         }
         self.tts.stop().await;
-        let was_speaking = self.speaking.swap(false, Ordering::SeqCst);
+        self.speaking.store(false, Ordering::SeqCst);
         self.ducker.restore().await;
         if let Some(cb) = self.on_stop_speaking.lock().await.take() {
-            if was_speaking {
-                cb().await;
-            }
+            cb().await;
         }
     }
 
@@ -232,5 +288,135 @@ impl VoiceController {
             }
         }
         Ok(removed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::secrets::SecretStore;
+    use std::sync::atomic::AtomicUsize;
+    use tokio::time::{timeout, Duration};
+
+    #[tokio::test]
+    async fn tts_stream_terminates_and_notifies_when_sender_dropped() {
+        let tts = Arc::new(TtsEngine::new("am_puck".into(), 1.05, None, 60));
+        if !tts.is_available() {
+            // Skip if local TTS binaries/models are absent in CI environment.
+            return;
+        }
+        let vc = VoiceController::new(
+            PipeWireRecorder::new("auto_internal".into()),
+            SttManager::new("whisper-cli".into(), None, SecretStore::env_only()),
+            tts,
+            Arc::new(PipeWireDucker::new()),
+            true,
+            SttMode::Auto,
+            false,
+            0.45,
+        );
+
+        let finished_count = Arc::new(AtomicUsize::new(0));
+        let finished_notify = Arc::new(tokio::sync::Notify::new());
+        let fc = Arc::clone(&finished_count);
+        let fn_clone = Arc::clone(&finished_notify);
+
+        let tx = vc
+            .start_tts_stream(
+                move |speaking, _sentence, _dur_ms| {
+                    let fc = Arc::clone(&fc);
+                    let n = Arc::clone(&fn_clone);
+                    async move {
+                        if !speaking {
+                            fc.fetch_add(1, Ordering::SeqCst);
+                            n.notify_one();
+                        }
+                    }
+                },
+                |_lvl| async {},
+            )
+            .await
+            .expect("tts stream should start when TTS is available");
+
+        // Send whitespace-only text so no audio device playback is needed, then drop sole sender.
+        tx.send("   ".to_string()).unwrap();
+        drop(tx);
+
+        timeout(Duration::from_secs(2), finished_notify.notified())
+            .await
+            .expect("TTS stream must terminate and call on_speaking(false) after sender drop");
+        assert_eq!(finished_count.load(Ordering::SeqCst), 1);
+        assert!(!vc.is_speaking());
+    }
+
+    #[tokio::test]
+    async fn replacing_tts_stream_invokes_previous_stop_once_and_does_not_clobber_new_stream() {
+        let tts = Arc::new(TtsEngine::new("am_puck".into(), 1.05, None, 60));
+        if !tts.is_available() {
+            return;
+        }
+        let vc = VoiceController::new(
+            PipeWireRecorder::new("auto_internal".into()),
+            SttManager::new("whisper-cli".into(), None, SecretStore::env_only()),
+            tts,
+            Arc::new(PipeWireDucker::new()),
+            true,
+            SttMode::Auto,
+            false,
+            0.45,
+        );
+
+        let gen1_stops = Arc::new(AtomicUsize::new(0));
+        let gen2_stops = Arc::new(AtomicUsize::new(0));
+        let gen2_done = Arc::new(tokio::sync::Notify::new());
+
+        let g1 = Arc::clone(&gen1_stops);
+        let tx1 = vc
+            .start_tts_stream(
+                move |speaking, _, _| {
+                    let g1 = Arc::clone(&g1);
+                    async move {
+                        if !speaking {
+                            g1.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                },
+                |_| async {},
+            )
+            .await
+            .unwrap();
+
+        let g2 = Arc::clone(&gen2_stops);
+        let g2n = Arc::clone(&gen2_done);
+        let tx2 = vc
+            .start_tts_stream(
+                move |speaking, _, _| {
+                    let g2 = Arc::clone(&g2);
+                    let g2n = Arc::clone(&g2n);
+                    async move {
+                        if !speaking {
+                            g2.fetch_add(1, Ordering::SeqCst);
+                            g2n.notify_one();
+                        }
+                    }
+                },
+                |_| async {},
+            )
+            .await
+            .unwrap();
+
+        // Dropping superseded tx1 must not trigger a second gen1 stop or disturb gen2.
+        drop(tx1);
+        assert_eq!(gen1_stops.load(Ordering::SeqCst), 1);
+        assert_eq!(gen2_stops.load(Ordering::SeqCst), 0);
+
+        tx2.send("   ".to_string()).unwrap();
+        drop(tx2);
+
+        timeout(Duration::from_secs(2), gen2_done.notified())
+            .await
+            .expect("second TTS stream must complete cleanly");
+        assert_eq!(gen1_stops.load(Ordering::SeqCst), 1);
+        assert_eq!(gen2_stops.load(Ordering::SeqCst), 1);
     }
 }

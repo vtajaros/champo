@@ -1,6 +1,7 @@
+use crate::providers::quota::parse_rate_limit_headers;
 use crate::providers::{
-    AiProvider, FinishReason, GenerationOptions, ModelSpec, ProviderCapabilities, StreamEvent,
-    ToolDefinition,
+    AiProvider, FinishReason, GenerationOptions, ModelSpec, ProviderCapabilities,
+    RateLimitSnapshot, StreamEvent, ToolDefinition,
 };
 use crate::secrets::SecretStore;
 use async_trait::async_trait;
@@ -10,9 +11,10 @@ use champo_proto::{ChampoError, ErrorCode, Message, Role, ThinkingLevel, ToolCal
 use futures_util::StreamExt;
 use reqwest::Client;
 use serde_json::{json, Map, Value};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, RwLock};
 use uuid::Uuid;
 
 const GEMINI_API_BASE: &str = "https://generativelanguage.googleapis.com/v1beta";
@@ -163,6 +165,7 @@ pub struct GeminiProvider {
     specs: Vec<ModelSpec>,
     secrets: SecretStore,
     client: Client,
+    last_rate_limit: Arc<RwLock<Option<RateLimitSnapshot>>>,
 }
 
 impl GeminiProvider {
@@ -207,6 +210,7 @@ impl GeminiProvider {
             specs,
             secrets,
             client,
+            last_rate_limit: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -398,8 +402,12 @@ impl GeminiProvider {
         if data.is_empty() || data == "[DONE]" {
             return Ok(true);
         }
-        let Ok(val) = serde_json::from_str::<Value>(data) else {
-            return Ok(true);
+        let val = match serde_json::from_str::<Value>(data) {
+            Ok(v) => v,
+            Err(err) => {
+                tracing::debug!(provider = "gemini", error = %err, "Skipping malformed SSE JSON line");
+                return Ok(true);
+            }
         };
 
         if let Some(err_obj) = val.get("error").filter(|v| !v.is_null()) {
@@ -562,6 +570,10 @@ impl AiProvider for GeminiProvider {
         self.secrets.has_key("gemini").await
     }
 
+    async fn last_rate_limit(&self) -> Option<RateLimitSnapshot> {
+        self.last_rate_limit.read().await.clone()
+    }
+
     async fn stream_turn(
         &self,
         messages: &[Message],
@@ -658,6 +670,16 @@ impl AiProvider for GeminiProvider {
                 }
             })?;
 
+        let mut lower_headers = BTreeMap::new();
+        for (k, v) in resp.headers() {
+            if let Ok(vs) = v.to_str() {
+                lower_headers.insert(k.as_str().to_ascii_lowercase(), vs.to_string());
+            }
+        }
+        if let Some(rl) = parse_rate_limit_headers(&lower_headers, None) {
+            *self.last_rate_limit.write().await = Some(rl);
+        }
+
         let status = resp.status().as_u16();
         if status >= 400 {
             let err_body = resp.text().await.unwrap_or_default();
@@ -671,8 +693,29 @@ impl AiProvider for GeminiProvider {
 
         let mut sse_bytes: Vec<u8> = Vec::new();
         let mut stream = resp.bytes_stream();
+        let first_chunk_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        let mut got_first_chunk = false;
 
-        'stream: while let Some(chunk_res) = stream.next().await {
+        'stream: loop {
+            let next_chunk = if !got_first_chunk {
+                match tokio::time::timeout_at(first_chunk_deadline, stream.next()).await {
+                    Ok(item) => item,
+                    Err(_) => {
+                        return Err(self.make_err(
+                            ErrorCode::Timeout,
+                            "Gemini timed out waiting for first stream chunk.",
+                            true,
+                            None,
+                        ));
+                    }
+                }
+            } else {
+                stream.next().await
+            };
+            let Some(chunk_res) = next_chunk else {
+                break;
+            };
+            got_first_chunk = true;
             let bytes = chunk_res.map_err(|err| {
                 self.make_err(
                     ErrorCode::Network,

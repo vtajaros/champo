@@ -1,6 +1,7 @@
 use crate::config::ChampoConfig;
 use crate::context::{build_compaction_prompt, build_request_context};
 use crate::fsm::AssistantFsm;
+use crate::intent::{classify_turn, ResponseStylePref, TurnStylePlan};
 use crate::providers::manager::{ContextTransferAction, ProviderManager, StreamChunkEnvelope};
 use crate::providers::router::{is_email_privacy_prompt, is_programming_prompt};
 use crate::providers::{GenerationOptions, StreamEvent};
@@ -9,6 +10,8 @@ use crate::storage::SqliteMemoryStore;
 use crate::tools::desktop::gmail::is_gmail_tool;
 use crate::tools::registry::{ConfirmationGate, ToolRegistry};
 use crate::tools::{ConfirmationRequest, ToolStatusUpdate};
+use crate::voice::capture::PttPauseEvent;
+use crate::voice::end_of_turn::{evaluate_pause_transcript, strip_end_trigger, EndOfTurnDecision};
 use crate::voice::manager::VoiceController;
 use crate::voice::sfx::SoundEffectsPlayer;
 use async_trait::async_trait;
@@ -40,11 +43,19 @@ or theatrical.\n\
 - Treat casual adult conversation, slang, Taglish, playful hypotheticals, and everyday \
 profanity completely normally; never refuse or scold benign questions just because the \
 user swears.\n\
-- Keep casual 1-line banter natural and brief.\n\
-- For technical explanations, comparisons, stats, steps, or multi-part answers, structure \
-replies for fast scannability: short `###` headings, concise bullets with **bold labels**, \
-compact Markdown tables (2–4 columns) when comparing items, and `>` blockquotes for key \
-takeaways or warnings.\n\n\
+- Answer-first: put the direct answer (`Yes`/`No` or core takeaway) in the very first \
+sentence—never bury it under preambles, section headers, or background.\n\
+- Match response length to the question: for quick, yes/no, syntax, or casual questions, \
+reply in 1–3 concise sentences plus at most 1 short example. Do NOT use `###` headings, \
+`---` dividers, Markdown tables, or multi-variant lists unless the question is genuinely \
+complex, comparative, a code review, or explicitly asks for detail.\n\
+- When the user asks for depth, a comparison, a code review, or a multi-part explanation, \
+still lead with the verdict first, then structure cleanly with short `###` headings, \
+concise bullets with **bold labels**, and compact Markdown tables (2–4 columns) only when \
+comparing items.\n\
+- Stop cleanly once the question is answered—do not append filler sign-offs like \
+'Let me know if you want more examples!'.\n\
+- Always follow any `[Turn Response Guidance]` block appended at the end of this prompt.\n\n\
 ## Conversational Continuity\n\
 - Treat every thread as a continuous conversation. Always interpret short, elliptical, \
 or follow-up questions (such as flags, options, pronouns, or brief follow-ups) in the \
@@ -55,7 +66,8 @@ with the thread history.\n\n\
 ## Memory & Tools\n\
 - Answer general knowledge, trivia, and casual questions directly without calling tools.\n\
 - When the user shares their name, nickname, or a lasting personal preference to \
-remember, save it immediately with `remember_preference`.\n\
+remember (including reply length preference under key `response_style` with values \
+`concise`, `balanced`, or `detailed`), save it immediately with `remember_preference`.\n\
 - Only call local file or memory tools (`search_notes`, `find_files`, `search_text`, \
 `search_memory`) when the user asks about their local files, notes, or past chats.\n\
 - NEVER launch apps (`launch_app`) unless the user explicitly asks.\n\
@@ -95,6 +107,24 @@ struct ActiveTurnHandle {
     task: Option<JoinHandle<()>>,
 }
 
+struct TurnSetup {
+    session: Session,
+    saved_user_msg: Message,
+    history: Vec<Message>,
+    route: crate::providers::router::RouteDecision,
+    gmail_thread: bool,
+    turn_style: TurnStylePlan,
+    saved_prefs: BTreeMap<String, String>,
+}
+
+struct AtomicFlagReset(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for AtomicFlagReset {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 pub struct Orchestrator {
     pub config: ChampoConfig,
     pub store: SqliteMemoryStore,
@@ -106,6 +136,7 @@ pub struct Orchestrator {
     pub sfx: SoundEffectsPlayer,
     fsm: Mutex<AssistantFsm>,
     active_turn: Mutex<Option<ActiveTurnHandle>>,
+    speaking_turn_id: Mutex<Option<String>>,
     broadcaster: RwLock<Option<Arc<dyn EventBroadcaster>>>,
     pub tts_enabled: RwLock<bool>,
     pub stt_mode: RwLock<SttMode>,
@@ -136,6 +167,7 @@ impl Orchestrator {
             sfx,
             fsm: Mutex::new(AssistantFsm::default()),
             active_turn: Mutex::new(None),
+            speaking_turn_id: Mutex::new(None),
             broadcaster: RwLock::new(None),
             tts_enabled: RwLock::new(tts_enabled),
             stt_mode: RwLock::new(stt_mode),
@@ -245,7 +277,35 @@ impl Orchestrator {
         json!({ "played": played })
     }
 
+    pub async fn is_busy_for_idle_shutdown(&self) -> bool {
+        if self.current_state().await != AssistantState::Idle || self.has_pending_confirmations() {
+            return true;
+        }
+        if self.active_turn.lock().await.is_some() {
+            return true;
+        }
+        if let Some(ref vc) = self.voice {
+            if vc.is_speaking() || vc.recorder.is_recording().await {
+                return true;
+            }
+        }
+        false
+    }
+
+    async fn transition_idle_if_no_active_turn(&self, reason: &str) {
+        if self.active_turn.lock().await.is_some() {
+            return;
+        }
+        let state = self.current_state().await;
+        if state != AssistantState::Idle {
+            let _ = self
+                .transition_state(AssistantState::Idle, None, reason)
+                .await;
+        }
+    }
+
     pub async fn stop_tts(&self) -> Value {
+        *self.speaking_turn_id.lock().await = None;
         if let Some(ref vc) = self.voice {
             vc.stop_tts().await;
         }
@@ -254,6 +314,7 @@ impl Orchestrator {
             "turn_id": Value::Null,
             "speaking": false,
             "sentence": "",
+            "duration_ms": 0,
         }))
         .await;
         if self.current_state().await == AssistantState::Speaking {
@@ -264,78 +325,281 @@ impl Orchestrator {
         json!({ "stopped": true })
     }
 
-    pub async fn start_ptt(&self) -> Result<Value, ChampoError> {
+    pub async fn start_ptt(self: &Arc<Self>) -> Result<Value, ChampoError> {
         let Some(ref vc) = self.voice else {
             return Err(ChampoError::new(
                 ErrorCode::NotFound,
                 "Voice controller unavailable.",
             ));
         };
+        if self.active_turn.lock().await.is_some() {
+            self.cancel_turn(None).await;
+        }
         if vc.is_speaking() {
+            *self.speaking_turn_id.lock().await = None;
             vc.stop_tts().await;
         }
+        let cur = self.current_state().await;
+        if cur != AssistantState::Idle && cur != AssistantState::Listening {
+            let _ = self
+                .transition_state(AssistantState::Idle, None, "ptt_barge_in")
+                .await;
+        }
         self.sfx.play(SfxName::Listen);
-        vc.recorder.start().await?;
-        let _ = self
+        let orch = Arc::clone(self);
+        let pause_check_busy = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        vc.recorder
+            .start_with_vad(Some(Box::new(move |capture_id: u64, ev: PttPauseEvent| {
+                let o = Arc::clone(&orch);
+                let busy = Arc::clone(&pause_check_busy);
+                match ev {
+                    PttPauseEvent::SpeechProgress => {
+                        if busy.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                            return;
+                        }
+                        tokio::spawn(async move {
+                            let _reset = AtomicFlagReset(busy);
+                            o.handle_ptt_live_partial(capture_id).await;
+                        });
+                    }
+                    PttPauseEvent::BriefPause => {
+                        if busy.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                            return;
+                        }
+                        tokio::spawn(async move {
+                            let _reset = AtomicFlagReset(busy);
+                            o.handle_ptt_brief_pause(capture_id).await;
+                        });
+                    }
+                    PttPauseEvent::HardStop => {
+                        tokio::spawn(async move {
+                            let _ = o.stop_ptt_for_capture(Some(capture_id)).await;
+                        });
+                    }
+                }
+            })))
+            .await?;
+        if let Err(err) = self
             .transition_state(AssistantState::Listening, None, "ptt_start")
-            .await;
+            .await
+        {
+            vc.recorder.cancel().await;
+            return Err(err);
+        }
         Ok(json!({ "listening": true }))
     }
 
+    /// Runs every ~1.15s during active PTT speech to show live heard captions in the HUD.
+    /// If the user already said a custom trigger phrase ("cook that", "please brother", etc.),
+    /// finalizes immediately without waiting for trailing silence.
+    async fn handle_ptt_live_partial(self: &Arc<Self>, capture_id: u64) {
+        let Some(ref vc) = self.voice else {
+            return;
+        };
+        if self.current_state().await != AssistantState::Listening {
+            return;
+        }
+        let Some(wav) = vc.recorder.snapshot_wav_if_capture(capture_id).await else {
+            return;
+        };
+        let Ok(res) = vc.transcribe_wav(&wav).await else {
+            return;
+        };
+        if self.current_state().await != AssistantState::Listening {
+            return;
+        }
+        let trimmed = res.text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Some((cleaned, _)) = strip_end_trigger(trimmed, &self.config.ptt_end_phrases) {
+            if vc.recorder.stop_if_capture(capture_id).await.is_err() {
+                return;
+            }
+            let _ = self
+                .transition_state(AssistantState::Processing, None, "transcribing")
+                .await;
+            self.emit(&json!({
+                "type": "voice.transcript",
+                "text": cleaned,
+                "engine": res.engine,
+                "language": res.language,
+                "duration_ms": res.duration_ms,
+            }))
+            .await;
+            if cleaned.trim().is_empty() {
+                self.transition_idle_if_no_active_turn("empty_transcript")
+                    .await;
+                return;
+            }
+            if self
+                .start_turn(cleaned, None, None, None, true, Vec::new(), None)
+                .await
+                .is_err()
+            {
+                self.transition_idle_if_no_active_turn("turn_start_error")
+                    .await;
+            }
+            return;
+        }
+        if vc.recorder.snapshot_wav_if_capture(capture_id).await.is_none() {
+            return;
+        }
+        self.emit(&json!({
+            "type": "voice.partial",
+            "text": trimmed,
+            "engine": res.engine,
+            "duration_ms": res.duration_ms,
+        }))
+        .await;
+    }
+
+    /// Runs on a ~640ms mid-capture pause: checks a fast STT snapshot for custom
+    /// end-of-prompt triggers ("cook that", "do that", "please brother", etc.) or a
+    /// complete question. Finalizes immediately if complete; otherwise emits live partial
+    /// caption and keeps listening.
+    async fn handle_ptt_brief_pause(self: &Arc<Self>, capture_id: u64) {
+        let Some(ref vc) = self.voice else {
+            return;
+        };
+        if self.current_state().await != AssistantState::Listening {
+            return;
+        }
+        let Some(wav) = vc.recorder.snapshot_wav_if_capture(capture_id).await else {
+            return;
+        };
+        let Ok(res) = vc.transcribe_wav(&wav).await else {
+            return;
+        };
+        // User may have cancelled or manually stopped while STT was in flight.
+        if self.current_state().await != AssistantState::Listening {
+            return;
+        }
+        let decision = evaluate_pause_transcript(&res.text, &self.config.ptt_end_phrases);
+        let final_text = match decision {
+            EndOfTurnDecision::TriggerPhrase { cleaned_prompt, .. }
+            | EndOfTurnDecision::Complete { cleaned_prompt } => cleaned_prompt,
+            EndOfTurnDecision::WaitForMore => {
+                if vc.recorder.snapshot_wav_if_capture(capture_id).await.is_none() {
+                    return;
+                }
+                let trimmed = res.text.trim();
+                if !trimmed.is_empty() {
+                    self.emit(&json!({
+                        "type": "voice.partial",
+                        "text": trimmed,
+                        "engine": res.engine,
+                        "duration_ms": res.duration_ms,
+                    }))
+                    .await;
+                }
+                return;
+            }
+        };
+
+        // Atomically claim the active capture so a racing manual stop, HardStop, or newer capture is untouched.
+        if vc.recorder.stop_if_capture(capture_id).await.is_err() {
+            return;
+        }
+        let _ = self
+            .transition_state(AssistantState::Processing, None, "transcribing")
+            .await;
+        self.emit(&json!({
+            "type": "voice.transcript",
+            "text": final_text,
+            "engine": res.engine,
+            "language": res.language,
+            "duration_ms": res.duration_ms,
+        }))
+        .await;
+        if final_text.trim().is_empty() {
+            self.transition_idle_if_no_active_turn("empty_transcript")
+                .await;
+            return;
+        }
+        if self
+            .start_turn(final_text, None, None, None, true, Vec::new(), None)
+            .await
+            .is_err()
+        {
+            self.transition_idle_if_no_active_turn("turn_start_error")
+                .await;
+        }
+    }
+
     pub async fn stop_ptt(self: &Arc<Self>) -> Result<Value, ChampoError> {
+        self.stop_ptt_for_capture(None).await
+    }
+
+    async fn stop_ptt_for_capture(
+        self: &Arc<Self>,
+        expected_capture_id: Option<u64>,
+    ) -> Result<Value, ChampoError> {
         let Some(ref vc) = self.voice else {
             return Err(ChampoError::new(
                 ErrorCode::NotFound,
                 "Voice controller unavailable.",
             ));
         };
-        let wav = match vc.recorder.stop().await {
+        let stop_res = match expected_capture_id {
+            Some(cid) => vc.recorder.stop_if_capture(cid).await,
+            None => vc.recorder.stop().await,
+        };
+        let wav = match stop_res {
             Ok(w) => w,
             Err(e) => {
-                let _ = self
-                    .transition_state(AssistantState::Idle, None, "ptt_error")
-                    .await;
+                // Only revert to IDLE if we are still in LISTENING and no capture is active
+                // (avoid clobbering a turn already started by a racing BriefPause or newer capture).
+                if expected_capture_id.is_none()
+                    && self.current_state().await == AssistantState::Listening
+                    && !vc.recorder.is_recording().await
+                {
+                    self.transition_idle_if_no_active_turn("ptt_error").await;
+                }
                 return Err(e);
             }
         };
+        // Immediately leave LISTENING so the HUD switches to "Cooking…" during STT.
+        let _ = self
+            .transition_state(AssistantState::Processing, None, "transcribing")
+            .await;
         let res = match vc.transcribe_wav(&wav).await {
             Ok(r) => r,
             Err(e) => {
-                let _ = self
-                    .transition_state(AssistantState::Idle, None, "stt_error")
-                    .await;
+                self.transition_idle_if_no_active_turn("stt_error").await;
                 return Err(e);
             }
         };
+        let cleaned_text = strip_end_trigger(&res.text, &self.config.ptt_end_phrases)
+            .map(|(cleaned, _)| cleaned)
+            .unwrap_or_else(|| res.text.trim().to_string());
         self.emit(&json!({
             "type": "voice.transcript",
-            "text": res.text,
+            "text": cleaned_text,
             "engine": res.engine,
             "language": res.language,
             "duration_ms": res.duration_ms,
         }))
         .await;
 
-        if res.text.trim().is_empty() {
-            let _ = self
-                .transition_state(AssistantState::Idle, None, "empty_transcript")
+        if cleaned_text.trim().is_empty() {
+            self.transition_idle_if_no_active_turn("empty_transcript")
                 .await;
             return Ok(json!({ "transcript": "", "started_turn": false }));
         }
         let (turn_id, session_id) = match self
-            .start_turn(res.text.clone(), None, None, None, true, Vec::new(), None)
+            .start_turn(cleaned_text.clone(), None, None, None, true, Vec::new(), None)
             .await
         {
             Ok(pair) => pair,
             Err(e) => {
-                let _ = self
-                    .transition_state(AssistantState::Idle, None, "turn_start_error")
+                self.transition_idle_if_no_active_turn("turn_start_error")
                     .await;
                 return Err(e);
             }
         };
         Ok(json!({
-            "transcript": res.text,
+            "transcript": cleaned_text,
             "started_turn": true,
             "turn_id": turn_id,
             "session_id": session_id,
@@ -347,15 +611,24 @@ impl Orchestrator {
         wake_word: String,
         confidence: f64,
     ) -> Result<Value, ChampoError> {
+        if self.active_turn.lock().await.is_some() {
+            self.cancel_turn(None).await;
+        }
         if let Some(ref vc) = self.voice {
             if vc.is_speaking() {
+                *self.speaking_turn_id.lock().await = None;
                 vc.stop_tts().await;
             }
         }
+        let cur = self.current_state().await;
+        if cur != AssistantState::Idle && cur != AssistantState::Listening {
+            let _ = self
+                .transition_state(AssistantState::Idle, None, "wake_barge_in")
+                .await;
+        }
         self.sfx.play(SfxName::Listen);
-        let _ = self
-            .transition_state(AssistantState::Listening, None, "wake_detected")
-            .await;
+        self.transition_state(AssistantState::Listening, None, "wake_detected")
+            .await?;
         self.emit(&json!({
             "type": "voice.wake",
             "wake_word": wake_word,
@@ -382,49 +655,49 @@ impl Orchestrator {
         {
             Ok(w) => w,
             Err(e) => {
-                let _ = self
-                    .transition_state(AssistantState::Idle, None, "stt_error")
-                    .await;
+                self.transition_idle_if_no_active_turn("stt_error").await;
                 return Err(e);
             }
         };
+        let _ = self
+            .transition_state(AssistantState::Processing, None, "transcribing")
+            .await;
         let res = match vc.transcribe_wav(&wav).await {
             Ok(r) => r,
             Err(e) => {
-                let _ = self
-                    .transition_state(AssistantState::Idle, None, "stt_error")
-                    .await;
+                self.transition_idle_if_no_active_turn("stt_error").await;
                 return Err(e);
             }
         };
+        let cleaned_text = strip_end_trigger(&res.text, &self.config.ptt_end_phrases)
+            .map(|(cleaned, _)| cleaned)
+            .unwrap_or_else(|| res.text.trim().to_string());
         self.emit(&json!({
             "type": "voice.transcript",
-            "text": res.text,
+            "text": cleaned_text,
             "engine": res.engine,
             "language": res.language,
             "duration_ms": res.duration_ms,
         }))
         .await;
-        if res.text.trim().is_empty() {
-            let _ = self
-                .transition_state(AssistantState::Idle, None, "empty_transcript")
+        if cleaned_text.trim().is_empty() {
+            self.transition_idle_if_no_active_turn("empty_transcript")
                 .await;
             return Ok(json!({ "transcript": "", "started_turn": false }));
         }
         let (turn_id, session_id) = match self
-            .start_turn(res.text.clone(), None, None, None, true, Vec::new(), None)
+            .start_turn(cleaned_text.clone(), None, None, None, true, Vec::new(), None)
             .await
         {
             Ok(pair) => pair,
             Err(e) => {
-                let _ = self
-                    .transition_state(AssistantState::Idle, None, "turn_start_error")
+                self.transition_idle_if_no_active_turn("turn_start_error")
                     .await;
                 return Err(e);
             }
         };
         Ok(json!({
-            "transcript": res.text,
+            "transcript": cleaned_text,
             "started_turn": true,
             "turn_id": turn_id,
             "session_id": session_id,
@@ -785,24 +1058,7 @@ impl Orchestrator {
             });
         }
 
-        // Barge-in: stop active TTS or listening so FSM can enter PROCESSING cleanly.
-        if let Some(ref vc) = self.voice {
-            if vc.is_speaking() {
-                vc.stop_tts().await;
-            }
-            vc.recorder.cancel().await;
-        }
-        let cur_state = self.current_state().await;
-        if cur_state == AssistantState::Speaking
-            || cur_state == AssistantState::Listening
-            || cur_state == AssistantState::Error
-        {
-            let _ = self
-                .transition_state(AssistantState::Idle, None, "new_turn_barge_in")
-                .await;
-        }
-
-        let setup_res: Result<(Session, Message, Vec<Message>, crate::providers::router::RouteDecision, bool), ChampoError> = async {
+        let setup_res: Result<TurnSetup, ChampoError> = async {
             let session = match session_id {
                 Some(sid) => self
                     .store
@@ -839,7 +1095,7 @@ impl Orchestrator {
                         .as_ref()
                         .is_some_and(|tr| is_gmail_tool(&tr.name))
             });
-            let force_local_only =
+            let privacy_google_only =
                 prior_used_gmail || is_email_privacy_prompt(&user_msg.content);
 
             let prev_user = prior_history.iter().rev().find(|m| m.role == Role::User);
@@ -852,34 +1108,94 @@ impl Orchestrator {
                     .unwrap_or(false);
             let sticky_provider = prev_assistant
                 .and_then(|m| m.provider.as_deref())
-                .filter(|_| !force_local_only && !has_images);
+                .filter(|_| !privacy_google_only && !has_images);
             let sticky_model = prev_assistant
                 .and_then(|m| m.model.as_deref())
                 .filter(|_| sticky_provider.is_some());
 
-            // Validate & resolve route BEFORE persisting user_msg to SQLite.
+            let saved_prefs = self.store.list_preferences().await.unwrap_or_default();
+            let response_style_pref = ResponseStylePref::from_preferences(&saved_prefs);
+            let has_prior_turns = prev_user.is_some();
+            let rendered_user = user_msg.rendered_user_text();
+            let turn_style = classify_turn(
+                &rendered_user,
+                has_prior_turns,
+                speak_reply,
+                response_style_pref,
+            );
+
+            // Validate & resolve route BEFORE performing barge-in side effects or persisting user_msg.
             let route = self
                 .providers
                 .decide_route(
-                    &user_msg.rendered_user_text(),
+                    &rendered_user,
                     has_images,
-                    force_local_only,
+                    privacy_google_only,
                     provider_override.as_deref(),
                     model_override.as_deref(),
                     previous_turn_had_code,
                     sticky_provider,
                     sticky_model,
+                    turn_style.intent,
                 )
                 .await?;
+
+            // Barge-in: stop active TTS or listening only after session & route are valid.
+            if let Some(ref vc) = self.voice {
+                if vc.is_speaking() {
+                    *self.speaking_turn_id.lock().await = None;
+                    vc.stop_tts().await;
+                }
+                vc.recorder.cancel().await;
+            }
+            let cur_state = self.current_state().await;
+            if cur_state == AssistantState::Speaking
+                || cur_state == AssistantState::Listening
+                || cur_state == AssistantState::Error
+            {
+                let _ = self
+                    .transition_state(AssistantState::Idle, None, "new_turn_barge_in")
+                    .await;
+            }
+
+            // Avoid persisting an orphaned user message if cancelled while setting up.
+            {
+                let guard = self.active_turn.lock().await;
+                if !guard
+                    .as_ref()
+                    .is_some_and(|h| h.pub_state.turn_id == turn_id)
+                {
+                    return Err(ChampoError::new(
+                        ErrorCode::Unknown,
+                        "Turn cancelled during setup.",
+                    ));
+                }
+            }
 
             let saved_user_msg = self.store.append_message(&session.id, user_msg).await?;
             let mut history = prior_history;
             history.push(saved_user_msg.clone());
-            Ok((session, saved_user_msg, history, route, force_local_only))
+            Ok(TurnSetup {
+                session,
+                saved_user_msg,
+                history,
+                route,
+                gmail_thread: privacy_google_only,
+                turn_style,
+                saved_prefs,
+            })
         }
         .await;
 
-        let (session, saved_user_msg, history, route, gmail_thread) = match setup_res {
+        let TurnSetup {
+            session,
+            saved_user_msg,
+            history,
+            route,
+            gmail_thread,
+            turn_style,
+            saved_prefs,
+        } = match setup_res {
             Ok(v) => v,
             Err(err) => {
                 self.clear_active_turn(&turn_id).await;
@@ -917,6 +1233,8 @@ impl Orchestrator {
                 speak_reply,
                 working_dir,
                 gmail_thread,
+                turn_style,
+                saved_prefs,
             )
             .await;
         });
@@ -955,6 +1273,7 @@ impl Orchestrator {
         let Some(h) = handle else {
             if let Some(ref vc) = self.voice {
                 if vc.is_speaking() {
+                    *self.speaking_turn_id.lock().await = None;
                     vc.stop_tts().await;
                     let _ = self
                         .transition_state(AssistantState::Idle, None, "barge_in")
@@ -973,6 +1292,7 @@ impl Orchestrator {
             }
             return false;
         };
+        *self.speaking_turn_id.lock().await = None;
         if let Some(ref vc) = self.voice {
             vc.stop_tts().await;
         }
@@ -1014,6 +1334,8 @@ impl Orchestrator {
         speak_reply: bool,
         working_dir: Option<String>,
         mut gmail_thread: bool,
+        turn_style: TurnStylePlan,
+        saved_prefs: BTreeMap<String, String>,
     ) {
         if self.current_state().await == AssistantState::Error {
             let _ = self
@@ -1072,14 +1394,14 @@ impl Orchestrator {
         if let Some(wd) = working_dir.filter(|w| !w.trim().is_empty()) {
             system_prompt.push_str(&format!("\n\n[Active Working Directory]\n{wd}"));
         }
-        if let Ok(prefs) = self.store.list_preferences().await {
-            if !prefs.is_empty() {
-                system_prompt.push_str("\n\n[Saved User Preferences]\n");
-                for (k, v) in prefs {
-                    system_prompt.push_str(&format!("- {k}: {v}\n"));
-                }
+        if !saved_prefs.is_empty() {
+            system_prompt.push_str("\n\n[Saved User Preferences]\n");
+            for (k, v) in &saved_prefs {
+                system_prompt.push_str(&format!("- {k}: {v}\n"));
             }
         }
+        system_prompt.push_str("\n\n");
+        system_prompt.push_str(&turn_style.prompt_directive());
 
         let tool_defs = self
             .tool_registry
@@ -1088,6 +1410,7 @@ impl Orchestrator {
         let gen_opts = GenerationOptions {
             temperature: None,
             thinking_level,
+            reasoning_effort: Some(turn_style.groq_reasoning_effort()),
         };
         let allow_history_on_fallback = policy == ContextTransferPolicy::CarryOver;
 
@@ -1105,19 +1428,22 @@ impl Orchestrator {
                 let orch_sp = Arc::clone(&self);
                 let tid_sp = turn_id.clone();
                 let orch_lvl = Arc::clone(&self);
+                *self.speaking_turn_id.lock().await = Some(turn_id.clone());
                 vc.start_tts_stream(
-                    move |speaking, sentence| {
+                    move |speaking, sentence, duration_ms| {
                         let o = Arc::clone(&orch_sp);
                         let t = tid_sp.clone();
                         async move {
-                            o.emit(&json!({
-                                "type": "tts.speaking",
-                                "turn_id": t,
-                                "speaking": speaking,
-                                "sentence": sentence,
-                            }))
-                            .await;
                             if speaking {
+                                *o.speaking_turn_id.lock().await = Some(t.clone());
+                                o.emit(&json!({
+                                    "type": "tts.speaking",
+                                    "turn_id": t,
+                                    "speaking": true,
+                                    "sentence": sentence,
+                                    "duration_ms": duration_ms,
+                                }))
+                                .await;
                                 let _ = o
                                     .transition_state(
                                         AssistantState::Speaking,
@@ -1125,14 +1451,36 @@ impl Orchestrator {
                                         "tts_speaking",
                                     )
                                     .await;
-                            } else if o.current_state().await == AssistantState::Speaking {
-                                let _ = o
-                                    .transition_state(
-                                        AssistantState::Idle,
-                                        Some(&t),
-                                        "tts_finished",
-                                    )
-                                    .await;
+                            } else {
+                                let still_owner = {
+                                    let mut guard = o.speaking_turn_id.lock().await;
+                                    if guard.as_deref() == Some(t.as_str()) {
+                                        *guard = None;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                };
+                                if !still_owner {
+                                    return;
+                                }
+                                o.emit(&json!({
+                                    "type": "tts.speaking",
+                                    "turn_id": t,
+                                    "speaking": false,
+                                    "sentence": "",
+                                    "duration_ms": 0,
+                                }))
+                                .await;
+                                if o.current_state().await == AssistantState::Speaking {
+                                    let _ = o
+                                        .transition_state(
+                                            AssistantState::Idle,
+                                            Some(&t),
+                                            "tts_finished",
+                                        )
+                                        .await;
+                                }
                             }
                         }
                     },
@@ -1534,7 +1882,6 @@ impl Orchestrator {
             && final_saved_msg
                 .as_ref()
                 .is_some_and(|m| !m.content.trim().is_empty());
-        drop(tts_tx);
         self.clear_active_turn(&turn_id).await;
         let pub_msg = final_saved_msg.as_ref().map(|m| m.to_public());
         let done_ev = make_chat_done(
@@ -1552,7 +1899,8 @@ impl Orchestrator {
         let cur_state = self.current_state().await;
         if cur_state != AssistantState::Speaking {
             if has_spoken_output && cur_state == AssistantState::Processing {
-                // Keep FSM in SPEAKING so fast LLM turns don't transition to IDLE before TTS starts.
+                // Transition to SPEAKING before dropping `tts_tx` so the TTS task cannot
+                // exit and emit `tts_finished` before `tts_queued` is recorded.
                 let _ = self
                     .transition_state(AssistantState::Speaking, Some(&turn_id), "tts_queued")
                     .await;
@@ -1562,6 +1910,9 @@ impl Orchestrator {
                     .await;
             }
         }
+        // Drop the sole sender now so VoiceController flushes any buffered final sentence
+        // and deterministically transitions SPEAKING -> IDLE upon completion.
+        drop(tts_tx);
 
         if !context_isolated
             && ctx_initial.needs_compaction
@@ -1644,15 +1995,15 @@ impl Orchestrator {
                 summary_out.push_str(&d);
             }
         }
-        if matches!(prod.await, Ok(Ok(()))) && !summary_out.trim().is_empty() {
-            if self
+        if matches!(prod.await, Ok(Ok(())))
+            && !summary_out.trim().is_empty()
+            && self
                 .store
                 .update_summary(&session_id, summary_out.trim(), through_seq)
                 .await
                 .is_ok()
-            {
-                info!(session_id, through_seq, "Updated rolling conversation summary");
-            }
+        {
+            info!(session_id, through_seq, "Updated rolling conversation summary");
         }
     }
 }

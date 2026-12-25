@@ -89,6 +89,7 @@ pub struct ChampoConfig {
     pub kokoro_speed: f64,
     pub whisper_model_path: Option<PathBuf>,
     pub whisper_binary: String,
+    pub ptt_end_phrases: Vec<String>,
 }
 
 impl Default for ChampoConfig {
@@ -127,6 +128,7 @@ impl Default for ChampoConfig {
             kokoro_speed: 1.05,
             whisper_model_path: None,
             whisper_binary: "whisper-cli".to_string(),
+            ptt_end_phrases: Vec::new(),
         }
     }
 }
@@ -353,11 +355,15 @@ pub fn load_dotenv_files(paths: &[PathBuf]) {
                 continue;
             };
             let key = raw_key.trim();
-            let val = raw_val
-                .trim()
-                .trim_matches('"')
-                .trim_matches('\'')
-                .trim();
+            let raw_v = raw_val.trim();
+            let unquoted = if (raw_v.len() >= 2 && raw_v.starts_with('"') && raw_v.ends_with('"'))
+                || (raw_v.len() >= 2 && raw_v.starts_with('\'') && raw_v.ends_with('\''))
+            {
+                &raw_v[1..raw_v.len() - 1]
+            } else {
+                raw_v
+            };
+            let val = unquoted.trim();
             if !key.is_empty() && !val.is_empty() && env::var_os(key).is_none() {
                 env::set_var(key, val);
             }
@@ -372,4 +378,33 @@ pub fn default_dotenv_paths() -> Vec<PathBuf> {
         home.join(".config").join("champo").join("secrets.env"),
         home.join(".config").join("llama-xd").join("env"),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn load_dotenv_strips_only_matching_outer_quotes() {
+        let dir = tempdir().unwrap();
+        let env_path = dir.path().join("test.env");
+        fs::write(
+            &env_path,
+            "CHAMPO_TEST_Q1=\"hello'world\"\nCHAMPO_TEST_Q2='single\"inner'\nCHAMPO_TEST_Q3=\"mismatched'\n",
+        )
+        .unwrap();
+        env::remove_var("CHAMPO_TEST_Q1");
+        env::remove_var("CHAMPO_TEST_Q2");
+        env::remove_var("CHAMPO_TEST_Q3");
+
+        load_dotenv_files(&[env_path]);
+        assert_eq!(env::var("CHAMPO_TEST_Q1").unwrap(), "hello'world");
+        assert_eq!(env::var("CHAMPO_TEST_Q2").unwrap(), "single\"inner");
+        assert_eq!(env::var("CHAMPO_TEST_Q3").unwrap(), "\"mismatched'");
+
+        env::remove_var("CHAMPO_TEST_Q1");
+        env::remove_var("CHAMPO_TEST_Q2");
+        env::remove_var("CHAMPO_TEST_Q3");
+    }
 }

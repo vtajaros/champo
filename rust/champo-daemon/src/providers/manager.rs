@@ -1,4 +1,5 @@
 use crate::providers::quota::{get_quota_baseline, next_daily_reset_ms};
+use crate::intent::TurnIntent;
 use crate::providers::router::{decide_route, RouteDecision, RouteInputs};
 use crate::providers::{
     AiProvider, GenerationOptions, RateLimitSnapshot, StreamEvent, ToolDefinition,
@@ -321,12 +322,13 @@ impl ProviderManager {
         &self,
         user_text: &str,
         has_attachments: bool,
-        force_local_only: bool,
+        privacy_google_only: bool,
         provider_override: Option<&str>,
         model_override: Option<&str>,
         previous_turn_had_code: bool,
         sticky_provider: Option<&str>,
         sticky_model: Option<&str>,
+        turn_intent: TurnIntent,
     ) -> Result<RouteDecision, ChampoError> {
         let mut available_keys = self.provider_availability().await;
         let now = now_ms();
@@ -379,13 +381,14 @@ impl ProviderManager {
                 default_groq_model: &default_groq,
                 default_gemini_model: &default_gemini,
                 has_attachments,
-                force_local_only,
+                privacy_google_only,
                 available_keys: Some(&available_keys),
                 balance_turn_index: None,
                 balanced_pool: &balanced_pool,
                 previous_turn_had_code: false,
                 sticky_provider: None,
                 sticky_model: None,
+                turn_intent,
             }));
         }
 
@@ -420,13 +423,14 @@ impl ProviderManager {
             default_groq_model: &default_groq,
             default_gemini_model: &default_gemini,
             has_attachments,
-            force_local_only,
+            privacy_google_only,
             available_keys: Some(&available_keys),
             balance_turn_index: balance_idx,
             balanced_pool: &balanced_pool,
             previous_turn_had_code,
             sticky_provider: resolved_sticky_provider,
             sticky_model: resolved_sticky_model.as_deref(),
+            turn_intent,
         }))
     }
 
@@ -472,6 +476,7 @@ impl ProviderManager {
         Some(GenerationOptions {
             temperature: opts.temperature,
             thinking_level: thinking,
+            reasoning_effort: opts.reasoning_effort,
         })
     }
 

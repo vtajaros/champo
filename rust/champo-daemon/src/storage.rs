@@ -243,6 +243,7 @@ impl SqliteMemoryStore {
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA foreign_keys=ON;
+             PRAGMA recursive_triggers=ON;
              PRAGMA synchronous=NORMAL;
              PRAGMA busy_timeout=5000;",
         )
@@ -298,13 +299,13 @@ impl SqliteMemoryStore {
 
     async fn run<F, T>(&self, f: F) -> Result<T, ChampoError>
     where
-        F: FnOnce(&Connection) -> Result<T, ChampoError> + Send + 'static,
+        F: FnOnce(&mut Connection) -> Result<T, ChampoError> + Send + 'static,
         T: Send + 'static,
     {
         let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
-            let guard = conn.lock().unwrap_or_else(|e| e.into_inner());
-            f(&guard)
+            let mut guard = conn.lock().unwrap_or_else(|e| e.into_inner());
+            f(&mut guard)
         })
         .await
         .map_err(|e| ChampoError::unknown(format!("DB task join error: {e}")))?
@@ -427,7 +428,8 @@ impl SqliteMemoryStore {
             )));
         }
         self.run(move |conn| {
-            let current_title: Option<String> = conn
+            let tx = conn.transaction().map_err(db_err)?;
+            let current_title: Option<String> = tx
                 .query_row(
                     "SELECT title FROM sessions WHERE id = ?1",
                     params![sid],
@@ -439,7 +441,7 @@ impl SqliteMemoryStore {
                 return Err(ChampoError::not_found(format!("Session not found: {sid}")));
             };
 
-            let next_seq: i64 = conn
+            let next_seq: i64 = tx
                 .query_row(
                     "SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE session_id = ?1",
                     params![sid],
@@ -458,7 +460,7 @@ impl SqliteMemoryStore {
             let metadata_json = serde_json::to_string(&message.provider_metadata)
                 .unwrap_or_else(|_| "{}".to_string());
 
-            conn.execute(
+            tx.execute(
                 "INSERT INTO messages (
                     id, session_id, seq, role, content,
                     tool_calls_json, tool_result_json,
@@ -488,19 +490,20 @@ impl SqliteMemoryStore {
                 && !message.content.trim().is_empty()
             {
                 let new_title = derive_session_title(&message.content);
-                conn.execute(
+                tx.execute(
                     "UPDATE sessions SET title = ?1, updated_at_ms = ?2 WHERE id = ?3",
                     params![new_title, now, sid],
                 )
                 .map_err(db_err)?;
             } else {
-                conn.execute(
+                tx.execute(
                     "UPDATE sessions SET updated_at_ms = ?1 WHERE id = ?2",
                     params![now, sid],
                 )
                 .map_err(db_err)?;
             }
 
+            tx.commit().map_err(db_err)?;
             message.seq = next_seq;
             Ok(message)
         })
@@ -582,6 +585,7 @@ impl SqliteMemoryStore {
 
     pub async fn reset_session(&self, provider_scope: Option<String>) -> Result<Session, ChampoError> {
         self.run(move |conn| {
+            let tx = conn.transaction().map_err(db_err)?;
             let now = now_ms();
             let session = Session {
                 id: new_id("sess"),
@@ -591,9 +595,9 @@ impl SqliteMemoryStore {
                 created_at_ms: now,
                 updated_at_ms: now,
             };
-            conn.execute("UPDATE sessions SET is_active = 0 WHERE is_active = 1", [])
+            tx.execute("UPDATE sessions SET is_active = 0 WHERE is_active = 1", [])
                 .map_err(db_err)?;
-            conn.execute(
+            tx.execute(
                 "INSERT INTO sessions (id, title, provider_scope, created_at_ms, updated_at_ms, is_active)
                  VALUES (?1, '', ?2, ?3, ?4, 1)",
                 params![
@@ -604,6 +608,7 @@ impl SqliteMemoryStore {
                 ],
             )
             .map_err(db_err)?;
+            tx.commit().map_err(db_err)?;
             Ok(session)
         })
         .await
@@ -686,7 +691,8 @@ impl SqliteMemoryStore {
     pub async fn switch_session(&self, session_id: &str) -> Result<Session, ChampoError> {
         let sid = session_id.to_string();
         self.run(move |conn| {
-            let target = conn
+            let tx = conn.transaction().map_err(db_err)?;
+            let target = tx
                 .query_row(
                     "SELECT id, provider_scope, summary, summary_through_seq, created_at_ms, updated_at_ms
                      FROM sessions WHERE id = ?1",
@@ -698,13 +704,14 @@ impl SqliteMemoryStore {
             let Some(target) = target else {
                 return Err(ChampoError::not_found(format!("Session not found: {sid}")));
             };
-            conn.execute("UPDATE sessions SET is_active = 0 WHERE is_active = 1", [])
+            tx.execute("UPDATE sessions SET is_active = 0 WHERE is_active = 1", [])
                 .map_err(db_err)?;
-            conn.execute(
+            tx.execute(
                 "UPDATE sessions SET is_active = 1 WHERE id = ?1",
                 params![sid],
             )
             .map_err(db_err)?;
+            tx.commit().map_err(db_err)?;
             Ok(target)
         })
         .await
@@ -713,7 +720,8 @@ impl SqliteMemoryStore {
     pub async fn delete_session(&self, session_id: &str) -> Result<bool, ChampoError> {
         let sid = session_id.to_string();
         self.run(move |conn| {
-            let was_active: Option<i64> = conn
+            let tx = conn.transaction().map_err(db_err)?;
+            let was_active: Option<i64> = tx
                 .query_row(
                     "SELECT is_active FROM sessions WHERE id = ?1",
                     params![sid],
@@ -724,11 +732,11 @@ impl SqliteMemoryStore {
             let Some(was_active) = was_active else {
                 return Ok(false);
             };
-            conn.execute("DELETE FROM sessions WHERE id = ?1", params![sid])
+            tx.execute("DELETE FROM sessions WHERE id = ?1", params![sid])
                 .map_err(db_err)?;
 
             if was_active != 0 {
-                let next_id: Option<String> = conn
+                let next_id: Option<String> = tx
                     .query_row(
                         "SELECT id FROM sessions ORDER BY updated_at_ms DESC, rowid DESC LIMIT 1",
                         [],
@@ -737,7 +745,7 @@ impl SqliteMemoryStore {
                     .optional()
                     .map_err(db_err)?;
                 if let Some(nid) = next_id {
-                    conn.execute(
+                    tx.execute(
                         "UPDATE sessions SET is_active = 1 WHERE id = ?1",
                         params![nid],
                     )
@@ -745,7 +753,7 @@ impl SqliteMemoryStore {
                 } else {
                     let now = now_ms();
                     let new_sid = new_id("sess");
-                    conn.execute(
+                    tx.execute(
                         "INSERT INTO sessions (id, title, provider_scope, created_at_ms, updated_at_ms, is_active)
                          VALUES (?1, '', NULL, ?2, ?3, 1)",
                         params![new_sid, now, now],
@@ -753,6 +761,7 @@ impl SqliteMemoryStore {
                     .map_err(db_err)?;
                 }
             }
+            tx.commit().map_err(db_err)?;
             Ok(true)
         })
         .await
@@ -974,5 +983,13 @@ mod tests {
         let sessions = db.list_sessions(20).await.unwrap();
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].title, "Hello Champo, remember my Rust port!");
+
+        // Deleting a session must cascade-delete messages AND purge FTS5 index via recursive_triggers.
+        assert!(db.delete_session(&sess.id).await.unwrap());
+        let after_del = db.search_messages("Rust port", 10).await.unwrap();
+        assert!(
+            after_del.is_empty(),
+            "FTS5 index should be purged when session is deleted"
+        );
     }
 }

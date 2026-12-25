@@ -117,7 +117,7 @@ impl IpcHub {
         }
     }
 
-    async fn dispatch(&self, client_id: &str, req: ClientRequest) {
+    async fn dispatch(self: &Arc<Self>, client_id: &str, req: ClientRequest) {
         let req_id = req.req_id().map(ToString::to_string);
         let result: Result<(), ChampoError> = match req {
             ClientRequest::ClientHello {
@@ -472,14 +472,30 @@ impl IpcHub {
                 }
                 Err(err) => Err(err),
             },
-            ClientRequest::VoicePttStop { req_id } => match self.orchestrator.stop_ptt().await {
-                Ok(data) => {
-                    let resp = make_response(req_id.as_deref(), true, Some(data), None, None);
-                    self.send_to_client(client_id, &resp).await;
-                    Ok(())
-                }
-                Err(err) => Err(err),
-            },
+            ClientRequest::VoicePttStop { req_id } => {
+                let hub = Arc::clone(self);
+                let cid = client_id.to_string();
+                tokio::spawn(async move {
+                    match hub.orchestrator.stop_ptt().await {
+                        Ok(data) => {
+                            let resp =
+                                make_response(req_id.as_deref(), true, Some(data), None, None);
+                            hub.send_to_client(&cid, &resp).await;
+                        }
+                        Err(err) => {
+                            let resp = make_response(
+                                req_id.as_deref(),
+                                false,
+                                None,
+                                Some(&err.message),
+                                Some(err.code),
+                            );
+                            hub.send_to_client(&cid, &resp).await;
+                        }
+                    }
+                });
+                Ok(())
+            }
             ClientRequest::VoiceWake {
                 req_id,
                 wake_word,
@@ -500,33 +516,65 @@ impl IpcHub {
                 req_id,
                 audio_wav_b64,
                 duration_ms,
-            } => match self
-                .orchestrator
-                .handle_voice_speech_end(audio_wav_b64, duration_ms)
-                .await
-            {
-                Ok(data) => {
-                    let resp = make_response(req_id.as_deref(), true, Some(data), None, None);
-                    self.send_to_client(client_id, &resp).await;
-                    Ok(())
-                }
-                Err(err) => Err(err),
-            },
+            } => {
+                let hub = Arc::clone(self);
+                let cid = client_id.to_string();
+                tokio::spawn(async move {
+                    match hub
+                        .orchestrator
+                        .handle_voice_speech_end(audio_wav_b64, duration_ms)
+                        .await
+                    {
+                        Ok(data) => {
+                            let resp =
+                                make_response(req_id.as_deref(), true, Some(data), None, None);
+                            hub.send_to_client(&cid, &resp).await;
+                        }
+                        Err(err) => {
+                            let resp = make_response(
+                                req_id.as_deref(),
+                                false,
+                                None,
+                                Some(&err.message),
+                                Some(err.code),
+                            );
+                            hub.send_to_client(&cid, &resp).await;
+                        }
+                    }
+                });
+                Ok(())
+            }
             ClientRequest::VoiceSpeechPartial {
                 req_id,
                 audio_wav_b64,
-            } => match self
-                .orchestrator
-                .handle_voice_speech_partial(audio_wav_b64)
-                .await
-            {
-                Ok(data) => {
-                    let resp = make_response(req_id.as_deref(), true, Some(data), None, None);
-                    self.send_to_client(client_id, &resp).await;
-                    Ok(())
-                }
-                Err(err) => Err(err),
-            },
+            } => {
+                let hub = Arc::clone(self);
+                let cid = client_id.to_string();
+                tokio::spawn(async move {
+                    match hub
+                        .orchestrator
+                        .handle_voice_speech_partial(audio_wav_b64)
+                        .await
+                    {
+                        Ok(data) => {
+                            let resp =
+                                make_response(req_id.as_deref(), true, Some(data), None, None);
+                            hub.send_to_client(&cid, &resp).await;
+                        }
+                        Err(err) => {
+                            let resp = make_response(
+                                req_id.as_deref(),
+                                false,
+                                None,
+                                Some(&err.message),
+                                Some(err.code),
+                            );
+                            hub.send_to_client(&cid, &resp).await;
+                        }
+                    }
+                });
+                Ok(())
+            }
             ClientRequest::TtsStop { req_id } => {
                 let data = self.orchestrator.stop_tts().await;
                 let resp = make_response(req_id.as_deref(), true, Some(data), None, None);
@@ -936,9 +984,11 @@ mod tests {
         let sock_path = dir.path().join("champo.sock");
         let db_path = dir.path().join("champo.db");
 
-        let mut cfg = ChampoConfig::default();
-        cfg.socket_path = sock_path.clone();
-        cfg.db_path = db_path.clone();
+        let cfg = ChampoConfig {
+            socket_path: sock_path.clone(),
+            db_path: db_path.clone(),
+            ..Default::default()
+        };
 
         let store = SqliteMemoryStore::open(&db_path).unwrap();
         let fake_groq: Arc<dyn AiProvider> = Arc::new(FakeProvider {
@@ -1026,6 +1076,216 @@ mod tests {
         assert_eq!(tr["type"], "context.transfer_required");
         assert_eq!(tr["from_provider"], "groq");
         assert_eq!(tr["to_provider"], "gemini");
+
+        let _ = tx_stop.send(true);
+        srv.await.unwrap();
+    }
+
+    type CapturedTurnLog =
+        Arc<tokio::sync::Mutex<Vec<(String, Option<crate::providers::ReasoningEffort>)>>>;
+
+    struct CapturingProvider {
+        id: &'static str,
+        model: &'static str,
+        reply: &'static str,
+        captured: CapturedTurnLog,
+    }
+
+    #[async_trait]
+    impl AiProvider for CapturingProvider {
+        fn provider_id(&self) -> &'static str {
+            self.id
+        }
+        fn label(&self) -> &'static str {
+            self.id
+        }
+        fn default_model(&self) -> &str {
+            self.model
+        }
+        fn capabilities(&self) -> ProviderCapabilities {
+            ProviderCapabilities {
+                streaming: true,
+                tool_calling: true,
+                vision: true,
+                max_context_tokens: 128_000,
+            }
+        }
+        fn model_specs(&self) -> Vec<ModelSpec> {
+            vec![ModelSpec::simple(self.model)]
+        }
+        async fn stream_turn(
+            &self,
+            _messages: &[Message],
+            system_prompt: &str,
+            _model: &str,
+            _tools: &[ToolDefinition],
+            options: Option<&GenerationOptions>,
+            tx: mpsc::Sender<StreamEvent>,
+        ) -> Result<(), ChampoError> {
+            self.captured.lock().await.push((
+                system_prompt.to_string(),
+                options.and_then(|o| o.reasoning_effort),
+            ));
+            let _ = tx
+                .send(StreamEvent::TextDelta(self.reply.to_string()))
+                .await;
+            let _ = tx
+                .send(StreamEvent::TurnComplete {
+                    finish_reason: FinishReason::Stop,
+                    usage: Usage {
+                        prompt_tokens: 12,
+                        completion_tokens: 4,
+                    },
+                    provider_metadata: Map::new(),
+                })
+                .await;
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn end_to_end_turn_shaping_routes_injects_directives_and_sets_reasoning_effort() {
+        use crate::providers::ReasoningEffort;
+
+        let dir = tempdir().unwrap();
+        let sock_path = dir.path().join("champo_shaping.sock");
+        let db_path = dir.path().join("champo_shaping.db");
+
+        let cfg = ChampoConfig {
+            socket_path: sock_path.clone(),
+            db_path: db_path.clone(),
+            routing_mode: RoutingMode::Auto,
+            ..Default::default()
+        };
+
+        let store = SqliteMemoryStore::open(&db_path).unwrap();
+        let groq_log = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let gemini_log = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+
+        let cap_groq: Arc<dyn AiProvider> = Arc::new(CapturingProvider {
+            id: "groq",
+            model: "openai/gpt-oss-120b",
+            reply: "No, `is` checks identity.",
+            captured: Arc::clone(&groq_log),
+        });
+        let cap_gemini: Arc<dyn AiProvider> = Arc::new(CapturingProvider {
+            id: "gemini",
+            model: "gemini-3.5-flash-lite",
+            reply: "Yes, assign `d[k] = v`.",
+            captured: Arc::clone(&gemini_log),
+        });
+        let pm = Arc::new(ProviderManager::new(
+            vec![cap_groq, cap_gemini],
+            "groq".into(),
+            "openai/gpt-oss-120b".into(),
+            RoutingMode::Auto,
+            true,
+            ContextTransferPolicy::CarryOver,
+            None,
+        ));
+        let tool_registry = Arc::new(crate::tools::registry::ToolRegistry::new());
+        crate::tools::builtin::register_builtin_tools(&tool_registry);
+        let orch = Orchestrator::new(
+            cfg,
+            store.clone(),
+            SecretStore::env_only(),
+            pm,
+            tool_registry,
+            None,
+            crate::voice::sfx::SoundEffectsPlayer::new(false),
+        );
+        let hub = IpcHub::new(Arc::clone(&orch)).await;
+        let bound = BoundSocket::bind(&sock_path).unwrap();
+        let (tx_stop, rx_stop) = tokio::sync::watch::channel(false);
+        let srv = tokio::spawn(serve_ipc(bound, Arc::clone(&hub), rx_stop));
+
+        let stream = UnixStream::connect(&sock_path).await.unwrap();
+        let (r, mut w) = stream.into_split();
+        let mut reader = BufReader::new(r);
+        let mut line = String::new();
+        // Skip handshake snapshot
+        reader.read_line(&mut line).await.unwrap();
+
+        async fn send_and_wait_idle(
+            w: &mut tokio::net::unix::OwnedWriteHalf,
+            reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
+            req_json: &str,
+        ) {
+            w.write_all(format!("{req_json}\n").as_bytes())
+                .await
+                .unwrap();
+            let mut line = String::new();
+            let mut saw_done = false;
+            for _ in 0..30 {
+                line.clear();
+                reader.read_line(&mut line).await.unwrap();
+                let msg: Value = serde_json::from_str(line.trim()).unwrap();
+                match msg["type"].as_str().unwrap_or("") {
+                    "chat.done" => saw_done = true,
+                    "state.changed" if saw_done && msg["state"] == "IDLE" => return,
+                    _ => {}
+                }
+            }
+            panic!("timed out waiting for turn completion: {req_json}");
+        }
+
+        // Turn 1: Quick coding Yes/No -> routes to gemini-3.5-flash-lite with Yes/No directive & Low effort
+        send_and_wait_idle(
+            &mut w,
+            &mut reader,
+            r#"{"op":"chat.send","req_id":"t-1","text":"can you edit values in a dict"}"#,
+        )
+        .await;
+        {
+            let gl = gemini_log.lock().await;
+            assert_eq!(gl.len(), 1, "turn 1 should route to gemini");
+            assert!(gl[0].0.contains("Turn type: Yes/No question"));
+            assert_eq!(gl[0].1, Some(ReasoningEffort::Low));
+            assert_eq!(groq_log.lock().await.len(), 0);
+        }
+
+        // Turn 2: Deep coding follow-up -> escalates UP from sticky gemini to groq 120b with Medium effort
+        send_and_wait_idle(
+            &mut w,
+            &mut reader,
+            r#"{"op":"chat.send","req_id":"t-2","text":"rate this python code in detail"}"#,
+        )
+        .await;
+        {
+            let gql = groq_log.lock().await;
+            assert_eq!(gql.len(), 1, "turn 2 should escalate up to groq 120b");
+            assert!(gql[0].0.contains("Turn type: Detailed / analytical request"));
+            assert_eq!(gql[0].1, Some(ReasoningEffort::Medium));
+        }
+
+        // Turn 3: Quick yes/no follow-up on sticky 120b -> stays on groq 120b with Yes/No directive & Low effort
+        send_and_wait_idle(
+            &mut w,
+            &mut reader,
+            r#"{"op":"chat.send","req_id":"t-3","text":"does the word is mean the == operator?"}"#,
+        )
+        .await;
+        {
+            let gql = groq_log.lock().await;
+            assert_eq!(gql.len(), 2, "turn 3 should stay sticky on groq 120b");
+            assert!(gql[1].0.contains("Turn type: Yes/No question"));
+            assert_eq!(gql[1].1, Some(ReasoningEffort::Low));
+        }
+
+        // Turn 4: Voice/TTS turn -> injects spoken overlay and forces Low effort even for 'in detail'
+        send_and_wait_idle(
+            &mut w,
+            &mut reader,
+            r#"{"op":"chat.send","req_id":"t-4","text":"explain python dicts in detail","speak_reply":true}"#,
+        )
+        .await;
+        {
+            let gql = groq_log.lock().await;
+            assert_eq!(gql.len(), 3);
+            assert!(gql[2].0.contains("Voice/TTS turn"));
+            assert!(gql[2].0.contains("zero Markdown tables"));
+            assert_eq!(gql[2].1, Some(ReasoningEffort::Low));
+        }
 
         let _ = tx_stop.send(true);
         srv.await.unwrap();

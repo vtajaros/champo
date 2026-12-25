@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 async-trait = "0.1"
 base64.workspace = true
+champo-audio.workspace = true
 champo-proto.workspace = true
 chrono = "0.4"
 chrono-tz = "0.10"

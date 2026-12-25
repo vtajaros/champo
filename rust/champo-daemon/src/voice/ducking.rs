@@ -199,7 +199,12 @@ impl PipeWireDucker {
             if is_champo_or_tts_stream(&entry.labels) {
                 continue;
             }
-            let target_pct = ((entry.volume_pct as f64 * clamped) as u32).max(5);
+            let target_pct = ((entry.volume_pct as f64 * clamped) as u32)
+                .max(5)
+                .min(entry.volume_pct);
+            if target_pct >= entry.volume_pct {
+                continue;
+            }
             let ducked = DuckedStream {
                 sink_input_id: entry.sink_input_id,
                 orig_pct: entry.volume_pct,
@@ -234,8 +239,11 @@ impl PipeWireDucker {
         } else {
             Self::load_persisted_state()
         };
-        let _ = fs::remove_file(state_path());
-        if saved.is_empty() || which("pactl").is_none() {
+        if saved.is_empty() {
+            let _ = fs::remove_file(state_path());
+            return;
+        }
+        if which("pactl").is_none() {
             return;
         }
 
@@ -259,6 +267,7 @@ impl PipeWireDucker {
         }
 
         if missing.is_empty() {
+            let _ = fs::remove_file(state_path());
             return;
         }
         // Fallback for apps (e.g., Firefox) that recreate Sink Inputs while ducked.
@@ -299,6 +308,7 @@ impl PipeWireDucker {
                 }
             }
         }
+        let _ = fs::remove_file(state_path());
     }
 
     pub async fn recover(&self) {

@@ -159,7 +159,7 @@ fn extract_stored_zip_member(zip_bytes: &[u8], target_name: &str) -> Result<Vec<
 
     let mut cursor = cd_offset;
     for _ in 0..cd_entries {
-        if cursor + 46 > zip_bytes.len() || &zip_bytes[cursor..cursor + 4] != [0x50, 0x4b, 0x01, 0x02] {
+        if cursor + 46 > zip_bytes.len() || zip_bytes[cursor..cursor + 4] != [0x50, 0x4b, 0x01, 0x02] {
             break;
         }
         let method = u16::from_le_bytes(zip_bytes[cursor + 10..cursor + 12].try_into().unwrap());
@@ -216,8 +216,8 @@ fn parse_npy_f32(npy: &[u8]) -> Result<Vec<f32>, String> {
     }
     let payload = &npy[payload_start..];
     let mut out = Vec::with_capacity(payload.len() / 4);
-    for chunk in payload.chunks_exact(4) {
-        out.push(f32::from_le_bytes(chunk.try_into().unwrap()));
+    for chunk in payload.as_chunks::<4>().0 {
+        out.push(f32::from_le_bytes(*chunk));
     }
     Ok(out)
 }
@@ -299,7 +299,8 @@ pub struct TtsEngine {
     idle_unload: Duration,
     kokoro: Arc<std::sync::Mutex<Option<LoadedKokoro>>>,
     unload_task: Mutex<Option<JoinHandle<()>>>,
-    active_player: Mutex<Option<Child>>,
+    next_player_id: std::sync::atomic::AtomicU64,
+    active_player: Mutex<Option<(u64, Child)>>,
 }
 
 impl TtsEngine {
@@ -318,6 +319,7 @@ impl TtsEngine {
             idle_unload: Duration::from_secs(idle_unload_sec),
             kokoro: Arc::new(std::sync::Mutex::new(None)),
             unload_task: Mutex::new(None),
+            next_player_id: std::sync::atomic::AtomicU64::new(0),
             active_player: Mutex::new(None),
         }
     }
@@ -415,7 +417,7 @@ impl TtsEngine {
         let speed = self.kokoro_speed;
         let kokoro_arc = Arc::clone(&self.kokoro);
 
-        let pcm = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
+        let pcm_res = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
             let env = get_ort_env()?;
             let mut guard = kokoro_arc.lock().unwrap_or_else(|e| e.into_inner());
             if guard.is_none() {
@@ -483,10 +485,12 @@ impl TtsEngine {
         })
         .await
         .map_err(|e| ChampoError::unknown(format!("Kokoro task join error: {e}")))?
-        .map_err(|e| ChampoError::unknown(e))?;
+        .map_err(ChampoError::unknown);
 
-        self.schedule_idle_unload().await;
-        Ok(pcm)
+        if self.kokoro.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+            self.schedule_idle_unload().await;
+        }
+        pcm_res
     }
 
     async fn play_pcm_streaming<F, Fut>(&self, pcm: &[u8], sample_rate: u32, on_level: F) -> Result<(), ChampoError>
@@ -524,12 +528,28 @@ impl TtsEngine {
             .take()
             .ok_or_else(|| ChampoError::unknown("pw-play stdin missing"))?;
 
-        *self.active_player.lock().await = Some(child);
+        let play_id = self
+            .next_player_id
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        {
+            let mut guard = self.active_player.lock().await;
+            if let Some((_, mut prev)) = guard.replace((play_id, child)) {
+                let _ = prev.kill().await;
+                let _ = prev.wait().await;
+            }
+        }
 
         // Stream in 40ms frames so live RMS level events stay smooth and barge-in is instant
         let frame_bytes = ((sample_rate as usize) * 2 * 40 / 1000).max(960);
         for chunk in pcm.chunks(frame_bytes) {
-            if self.active_player.lock().await.is_none() {
+            let still_active = self
+                .active_player
+                .lock()
+                .await
+                .as_ref()
+                .is_some_and(|(id, _)| *id == play_id);
+            if !still_active {
                 break;
             }
             let rms = compute_pcm16_rms(chunk);
@@ -541,14 +561,37 @@ impl TtsEngine {
         drop(stdin);
         on_level(0.0).await;
 
-        let child_opt = self.active_player.lock().await.take();
+        let child_opt = {
+            let mut guard = self.active_player.lock().await;
+            if guard.as_ref().is_some_and(|(id, _)| *id == play_id) {
+                guard.take().map(|(_, c)| c)
+            } else {
+                None
+            }
+        };
         if let Some(mut c) = child_opt {
             let _ = c.wait().await;
         }
         Ok(())
     }
 
-    async fn speak_piper(&self, text: &str) -> Result<(), ChampoError> {
+    async fn speak_piper<FCancel, FStart, FutStart, FLevel, FutLevel>(
+        &self,
+        text: &str,
+        is_cancelled: FCancel,
+        on_start: FStart,
+        on_level: FLevel,
+    ) -> Result<(), ChampoError>
+    where
+        FCancel: Fn() -> bool,
+        FStart: FnOnce(u64) -> FutStart,
+        FutStart: std::future::Future<Output = ()>,
+        FLevel: Fn(f32) -> FutLevel,
+        FutLevel: std::future::Future<Output = ()>,
+    {
+        if is_cancelled() {
+            return Ok(());
+        }
         let piper = which("piper")
             .or_else(|| which("piper-tts"))
             .ok_or_else(|| ChampoError::not_found("piper binary not found"))?;
@@ -570,25 +613,49 @@ impl TtsEngine {
             let _ = stdin.write_all(text.as_bytes()).await;
             drop(stdin);
         }
-        let out = child
-            .wait_with_output()
+        let out = tokio::time::timeout(Duration::from_secs(30), child.wait_with_output())
             .await
+            .map_err(|_| ChampoError::unknown("Piper synthesis timed out"))?
             .map_err(|e| ChampoError::unknown(format!("Piper wait failed: {e}")))?;
         if !out.status.success() {
             return Err(ChampoError::unknown("Piper synthesis failed"));
         }
-        self.play_pcm_streaming(&out.stdout, sr, |_| async {}).await
+        if is_cancelled() {
+            return Ok(());
+        }
+        let dur_ms = pcm16_duration_ms(out.stdout.len(), sr);
+        on_start(dur_ms).await;
+        self.play_pcm_streaming(&out.stdout, sr, on_level).await
     }
 
     /// Speak a single cleaned sentence via Kokoro primary with Piper fallback.
-    pub async fn speak_sentence<F, Fut>(&self, text: &str, on_level: F) -> Result<(), ChampoError>
+    /// Drops synthesized PCM without spawning `pw-play` if `is_cancelled()` became true during synthesis.
+    /// Invokes `on_start(duration_ms)` right as synthesized PCM playback begins.
+    pub async fn speak_sentence<FCancel, FStart, FutStart, FLevel, FutLevel>(
+        &self,
+        text: &str,
+        is_cancelled: FCancel,
+        on_start: FStart,
+        on_level: FLevel,
+    ) -> Result<(), ChampoError>
     where
-        F: Fn(f32) -> Fut,
-        Fut: std::future::Future<Output = ()>,
+        FCancel: Fn() -> bool,
+        FStart: FnOnce(u64) -> FutStart,
+        FutStart: std::future::Future<Output = ()>,
+        FLevel: Fn(f32) -> FutLevel,
+        FutLevel: std::future::Future<Output = ()>,
     {
+        if is_cancelled() {
+            return Ok(());
+        }
         if self.kokoro_available() {
             match self.synthesize_kokoro_pcm(text).await {
                 Ok(pcm) => {
+                    if is_cancelled() {
+                        return Ok(());
+                    }
+                    let dur_ms = pcm16_duration_ms(pcm.len(), KOKORO_SAMPLE_RATE);
+                    on_start(dur_ms).await;
                     return self
                         .play_pcm_streaming(&pcm, KOKORO_SAMPLE_RATE, on_level)
                         .await;
@@ -598,15 +665,23 @@ impl TtsEngine {
                 }
             }
         }
-        self.speak_piper(text).await
+        self.speak_piper(text, is_cancelled, on_start, on_level)
+            .await
     }
 
     pub async fn stop(&self) {
-        if let Some(mut child) = self.active_player.lock().await.take() {
+        if let Some((_, mut child)) = self.active_player.lock().await.take() {
             let _ = child.kill().await;
             let _ = child.wait().await;
         }
     }
+}
+
+fn pcm16_duration_ms(pcm_bytes: usize, sample_rate: u32) -> u64 {
+    if pcm_bytes == 0 || sample_rate == 0 {
+        return 0;
+    }
+    ((pcm_bytes as u64) * 1000) / ((sample_rate as u64) * 2)
 }
 
 fn compute_pcm16_rms(pcm: &[u8]) -> f32 {
@@ -615,8 +690,8 @@ fn compute_pcm16_rms(pcm: &[u8]) -> f32 {
     }
     let mut sum_sq = 0.0f64;
     let mut count = 0usize;
-    for pair in pcm.chunks_exact(2) {
-        let s = i16::from_le_bytes([pair[0], pair[1]]) as f64 / 32768.0;
+    for pair in pcm.as_chunks::<2>().0 {
+        let s = i16::from_le_bytes(*pair) as f64 / 32768.0;
         sum_sq += s * s;
         count += 1;
     }

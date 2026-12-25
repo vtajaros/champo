@@ -37,11 +37,30 @@ impl ModelSpec {
     }
 }
 
+/// Provider-agnostic reasoning effort hint (used by Groq `openai/gpt-oss-*` models).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReasoningEffort {
+    Low,
+    Medium,
+    High,
+}
+
+impl ReasoningEffort {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+}
+
 /// Optional per-turn generation parameters.
 #[derive(Debug, Clone, Default)]
 pub struct GenerationOptions {
     pub temperature: Option<f64>,
     pub thinking_level: Option<ThinkingLevel>,
+    pub reasoning_effort: Option<ReasoningEffort>,
 }
 
 /// Provider-agnostic tool schema passed to LLM adapters.
